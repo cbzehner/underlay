@@ -1,34 +1,55 @@
 # Stratum
 
-Stratum is a native macOS (`arm64`, macOS 14+) live desktop telemetry app. It sits directly above the macOS wallpaper and below Finder desktop icons, showing calm CPU, memory, and network telemetry with minimal memory and battery use.
+Stratum is a native macOS (`arm64`, macOS 14+) live desktop telemetry app. It sits above the macOS wallpaper and below Finder desktop icons, showing CPU, memory pressure, and primary-interface network telemetry with low memory and battery overhead.
 
-## Status
+## Architecture
 
-**Phase 1: Hardware Spike (`spike/`).** Before building the telemetry collector or release shell, we benchmark window geometry, compositor cost (`WindowServer` delta + app `phys_footprint`), rendering paths (`IOSurface` glyph atlas vs. Core Animation vs. naive `NSView.draw(_:)` vs. `CAMetalLayer`), and 20 Hz leak stability on real hardware.
+- **`TelemetryCore`** (`Sources/TelemetryCore/`): Pure synchronous state machine (`sample(at:)`) backed by Darwin/Mach/SystemConfiguration probes (`host_processor_info`, `host_statistics64` with runtime `vm_kernel_page_size`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`, and 64-bit `NET_RT_IFLIST2` on the primary interface). Zero timers, zero AppKit, zero TCC permissions.
+- **`StratumRuntime`** (`Sources/StratumRuntime/`): Plain-text config parser, atomic writer, parent-directory file watcher (`~/.config/stratum/config`), and deterministic power/occlusion cadence policy.
+- **`Stratum`** (`Sources/StratumApp/`): Pure AppKit menu-bar app (`NSStatusItem` + `NSMenu`, no SwiftUI) rendering live telemetry via double-buffered `IOSurface` glyph-atlas surfaces.
+- **`stratum-cli`** (`Sources/StratumCLI/`): Headless CLI exercising `TelemetryCore` directly (`--once`, `--watch`, `--bench`, `--json`).
+- **Phase 1 hardware spike** (`spike/`): Benchmark suite and results in [docs/phase1-benchmark.md](docs/phase1-benchmark.md).
 
-See [docs/architecture.md](docs/architecture.md) for the full design and engineering contract.
+See [docs/architecture.md](docs/architecture.md) for the full engineering contract.
 
 ## Quick start
 
-Run the automated benchmark suite on your currently attached displays:
+Run the full check suite (Python spike tests, Swift Testing suites, and spike smoke build):
+
+```sh
+devenv test
+```
+
+Run the headless CLI:
+
+```sh
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run stratum-cli --once
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run stratum-cli --watch --json
+```
+
+Launch the menu-bar desktop app:
+
+```sh
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run Stratum
+```
+
+Run the Phase 1 hardware benchmark across attached displays:
 
 ```sh
 python3 spike/bench.py
 ```
 
-Launch the interactive menu-bar preview to test layouts, desktop icons, widgets, and Dock interaction live:
+## Configuration
 
-```sh
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swiftc -O -swift-version 5 \
-  -framework AppKit -framework CoreGraphics -framework CoreText \
-  -framework CoreVideo -framework IOSurface -framework Metal -framework QuartzCore \
-  spike/DesktopSpike.swift -o spike/DesktopSpike
+Stratum reads `~/.config/stratum/config` (falling back to `$XDG_CONFIG_HOME/stratum/config`, or override with `STRATUM_CONFIG` or `--config <path>`) and reloads automatically on atomic editor saves. Menu-bar changes write back to the same file using the canonical serializer (comments and unknown keys are not preserved).
 
-./spike/DesktopSpike --mode horizon-iosurface --interval-ms 2000
-```
-
-Run checks:
-
-```sh
-devenv test
+```ini
+interval_ac_ms = 2000
+interval_battery_ms = 15000
+pause_on_low_power = true
+hide_in_screen_capture = false
+layout.built-in = horizon
+layout.external = horizon
+# Optional per-display override (takes precedence over built-in/external; written by menu-bar selection):
+# layout.<DISPLAY-UUID> = canvas
 ```
