@@ -19,7 +19,7 @@ python3 spike/bench.py
 Launch the interactive menu-bar preview to test layouts, desktop icons, widgets, and Dock interaction live:
 
 ```sh
-/usr/bin/swiftc -O -swift-version 5 \
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swiftc -O -swift-version 5 \
   -framework AppKit -framework CoreGraphics -framework CoreText \
   -framework CoreVideo -framework IOSurface -framework Metal -framework QuartzCore \
   spike/DesktopSpike.swift -o spike/DesktopSpike

@@ -216,7 +216,7 @@ final class GlyphAtlas {
         self.scale = scale
         self.fontSizePt = fontSizePt
         let pxSize = fontSizePt * scale
-        let font = CTFontCreateWithName("SFMono-Medium" as CFString, pxSize, nil)
+        let font = NSFont.monospacedSystemFont(ofSize: pxSize, weight: .medium) as CTFont
         let ascent = CTFontGetAscent(font)
         let descent = CTFontGetDescent(font)
         let leading = CTFontGetLeading(font)
@@ -1139,7 +1139,9 @@ final class SpikeCoordinator: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let wasOccluded = c.isOccluded
             c.isOccluded = !win.occlusionState.contains(.visible)
             if wasOccluded && !c.isOccluded {
-                _ = c.render(engine: engine, force: true)
+                if case .completed(let us) = c.render(engine: engine, force: true) {
+                    recordCompletedRender(us)
+                }
             }
         }
     }
@@ -1168,18 +1170,20 @@ final class SpikeCoordinator: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 sharingNone: cfg.sharingNone
             )
             ctrl.onDeferredDrawComplete = { [weak self] us in
-                guard let self = self else { return }
-                self.blits += 1
-                if self.renderUsSamples.count < 10_000 {
-                    self.renderUsSamples.append(us)
-                }
+                self?.recordCompletedRender(us)
             }
             ctrl.show()
             if case .completed(let us) = ctrl.render(engine: engine, force: true) {
-                blits += 1
-                renderUsSamples.append(us)
+                recordCompletedRender(us)
             }
             controllers.append(ctrl)
+        }
+    }
+
+    private func recordCompletedRender(_ us: Double) {
+        blits += 1
+        if renderUsSamples.count < 10_000 {
+            renderUsSamples.append(us)
         }
     }
 
@@ -1217,10 +1221,7 @@ final class SpikeCoordinator: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 switch c.render(engine: self.engine, force: false) {
                 case .completed(let us):
-                    self.blits += 1
-                    if self.renderUsSamples.count < 10_000 {
-                        self.renderUsSamples.append(us)
-                    }
+                    self.recordCompletedRender(us)
                 case .deferred:
                     break
                 case .skipped:
