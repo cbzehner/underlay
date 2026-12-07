@@ -1,0 +1,63 @@
+import Foundation
+
+public final class TelemetryEngine {
+    private let probe: SystemProbe
+    private let maxGap: Double
+    private let idleFloor: Double
+    private var previousCPU: [CoreCPUTicks]?
+    private var previousNetwork: (RawNetworkStats, UInt64)?
+    public private(set) var cpuHistory: RingBuffer<Double>
+    public private(set) var memoryHistory: RingBuffer<Double>
+    public private(set) var netRxHistory: RingBuffer<Double>
+    public private(set) var netTxHistory: RingBuffer<Double>
+    public private(set) var lastSnapshot: TelemetrySnapshot?
+    public init(probe: SystemProbe, historyCapacity: Int = 120, maxSampleGapSeconds: Double = 60, networkIdleFloorBytesPerSec: Double = 1024) {
+        precondition(maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && networkIdleFloorBytesPerSec.isFinite && networkIdleFloorBytesPerSec >= 0)
+        self.probe = probe; maxGap = maxSampleGapSeconds; idleFloor = networkIdleFloorBytesPerSec
+        cpuHistory = RingBuffer(capacity: historyCapacity); memoryHistory = RingBuffer(capacity: historyCapacity); netRxHistory = RingBuffer(capacity: historyCapacity); netTxHistory = RingBuffer(capacity: historyCapacity)
+    }
+    public func sample(at monotonicNs: UInt64) -> TelemetrySnapshot {
+        let raw = probe.readSample()
+        var perCore = [Double](repeating: 0, count: raw.cpuTicks.count)
+        var user: UInt64 = 0, system: UInt64 = 0, idle: UInt64 = 0
+        if let previous = previousCPU, previous.count == raw.cpuTicks.count {
+            for (index, pair) in zip(previous, raw.cpuTicks).enumerated() {
+                let (p, c) = pair
+                let u = UInt64(c.user &- p.user) + UInt64(c.nice &- p.nice)
+                let s = UInt64(c.system &- p.system), i = UInt64(c.idle &- p.idle)
+                let total = u + s + i
+                if total > 0 { perCore[index] = Double(u + s) / Double(total) }
+                user += u; system += s; idle += i
+            }
+        }
+        previousCPU = raw.cpuTicks
+        let total = user + system + idle
+        let cpu = CPUSnapshot(totalBusy: total == 0 ? 0 : min(1, Double(user + system) / Double(total)), user: total == 0 ? 0 : Double(user) / Double(total), system: total == 0 ? 0 : Double(system) / Double(total), idle: total == 0 ? 1 : Double(idle) / Double(total), perCoreBusy: perCore, perfLevels: raw.perfLevels)
+        let m = raw.memory
+        let app = (m.internalPages > m.purgeablePages ? m.internalPages - m.purgeablePages : 0) &* m.pageSize
+        let wired = m.wiredPages &* m.pageSize, compressed = m.compressorPages &* m.pageSize
+        let used = app &+ wired &+ compressed
+        let memory = MemorySnapshot(pressure: m.pressure, totalBytes: m.totalBytes, usedBytes: used, appBytes: app, wiredBytes: wired, compressedBytes: compressed, cachedFilesBytes: (m.externalPages &+ m.purgeablePages) &* m.pageSize, swapUsedBytes: m.swapUsedBytes, swapTotalBytes: m.swapTotalBytes, pageSize: m.pageSize, usedFraction: m.totalBytes == 0 ? 0 : min(1, max(0, Double(used) / Double(m.totalBytes))))
+        var network = NetworkSnapshot(interfaceName: raw.network?.interfaceName ?? "none", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: true)
+        if let current = raw.network {
+            if let (previous, time) = previousNetwork, monotonicNs > time, previous.interfaceName == current.interfaceName, current.rxBytes >= previous.rxBytes, current.txBytes >= previous.txBytes {
+                let dt = Double(monotonicNs - time) / 1e9
+                if dt <= maxGap {
+                    network.rxBytesPerSec = Double(current.rxBytes - previous.rxBytes) / dt
+                    network.txBytesPerSec = Double(current.txBytes - previous.txBytes) / dt
+                    network.isBaseline = false
+                }
+            }
+            previousNetwork = (current, monotonicNs)
+        } else { previousNetwork = nil }
+        func kb(_ rate: Double) -> Int {
+            guard rate >= idleFloor else { return 0 }
+            let value = (rate / 1024).rounded()
+            return value >= Double(Int.max) ? Int.max : Int(value)
+        }
+        let quantized = QuantizedTelemetry(cpuPercent: Int((cpu.totalBusy * 100).rounded()), memoryPercent: Int((memory.usedFraction * 100).rounded()), memoryPressure: m.pressure, networkInterface: network.interfaceName, rxKBPerSec: kb(network.rxBytesPerSec), txKBPerSec: kb(network.txBytesPerSec))
+        let snapshot = TelemetrySnapshot(monotonicNs: monotonicNs, cpu: cpu, memory: memory, network: network, quantized: quantized)
+        cpuHistory.append(cpu.totalBusy); memoryHistory.append(memory.usedFraction); netRxHistory.append(network.rxBytesPerSec); netTxHistory.append(network.txBytesPerSec); lastSnapshot = snapshot
+        return snapshot
+    }
+}

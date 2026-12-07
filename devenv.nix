@@ -14,6 +14,15 @@
     python3 -m unittest discover -s spike -p 'test_*.py' -v
 
     if [ "$(uname -s)" = "Darwin" ] && command -v /usr/bin/swiftc >/dev/null 2>&1; then
+      testing_plugins="$(env -u SDKROOT -u DEVELOPER_DIR /usr/bin/xcode-select -p)/usr/lib/swift/host/plugins/testing"
+      if [ -d "$testing_plugins" ]; then
+        env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET \
+          /usr/bin/swift test -Xswiftc -plugin-path -Xswiftc "$testing_plugins"
+      else
+        env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET \
+          /usr/bin/swift test
+      fi
+
       tmp_bin="$(mktemp -t stratum-spike.XXXXXX)"
       trap 'rm -f "$tmp_bin"' EXIT
       env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET \
