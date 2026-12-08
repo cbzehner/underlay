@@ -14,7 +14,7 @@ final class GlyphAtlas {
     let baselinePx: Int
     private var masks: [UInt8]
     private let firstChar: UInt8 = 32
-    private let charCount: Int = 95
+    private let charCount: Int = 96 // ASCII 32..126 + U+00B7 middle dot at slot 95
 
     init(fontSizePt: CGFloat, scale: CGFloat) {
         self.scale = scale
@@ -42,7 +42,7 @@ final class GlyphAtlas {
 
         for idx in 0..<charCount {
             for b in 0..<scratch.count { scratch[b] = 0 }
-            var uni = UniChar(Int(firstChar) + idx)
+            var uni: UniChar = idx == 95 ? 0x00B7 : UniChar(Int(firstChar) + idx)
             var glyph: CGGlyph = 0
             if CTFontGetGlyphsForCharacters(font, &uni, &glyph, 1) {
                 scratch.withUnsafeMutableBytes { raw in
@@ -73,8 +73,14 @@ final class GlyphAtlas {
         var cursorX = x
         let baseAlpha = UInt32(color.a)
         for scalar in ascii.unicodeScalars {
-            let byte: UInt8 = (scalar.value >= 32 && scalar.value < 127) ? UInt8(scalar.value) : 63 // '?'
-            let glyphIdx = Int(byte - firstChar)
+            let glyphIdx: Int
+            if scalar.value == 0x00B7 {
+                glyphIdx = 95
+            } else if scalar.value >= 32 && scalar.value < 127 {
+                glyphIdx = Int(scalar.value) - Int(firstChar)
+            } else {
+                glyphIdx = 63 - Int(firstChar)
+            }
             let srcBase = glyphIdx * cellW * cellH
             for gy in 0..<cellH {
                 let dy = y + gy
@@ -111,7 +117,7 @@ final class GlyphAtlasCache {
         let clamped = min(48, max(9, (size * 2).rounded() / 2))
         let key = "\(Int((clamped * 10).rounded()))-\(Int((scale * 100).rounded()))"
         if let existing = atlases[key] { return existing }
-        if atlases.count >= 24 { atlases.removeAll() }
+        if atlases.count >= 28 { atlases.removeAll() }
         let created = GlyphAtlas(fontSizePt: clamped, scale: scale)
         atlases[key] = created
         return created
@@ -186,8 +192,9 @@ final class ChromeTemplates {
     }
 }
 
-private func cgColor(_ c: RGBA8) -> CGColor {
-    CGColor(red: CGFloat(c.r) / 255, green: CGFloat(c.g) / 255, blue: CGFloat(c.b) / 255, alpha: CGFloat(c.a) / 255)
+private func cgColor(_ c: RGBA8, alphaScale: Double = 1.0) -> CGColor {
+    let a = min(1, max(0, (Double(c.a) / 255.0) * alphaScale))
+    return CGColor(red: CGFloat(c.r) / 255, green: CGFloat(c.g) / 255, blue: CGFloat(c.b) / 255, alpha: CGFloat(a))
 }
 
 private func blendColor(_ a: RGBA8, _ b: RGBA8, t: Double) -> RGBA8 {
@@ -201,28 +208,27 @@ private func blendColor(_ a: RGBA8, _ b: RGBA8, t: Double) -> RGBA8 {
 }
 
 @inline(__always)
-private func setPixelBGRA(_ ptr: UnsafeMutablePointer<UInt8>, bpr: Int, w: Int, h: Int, x: Int, y: Int, color: RGBA8) {
-    guard x >= 0, x < w, y >= 0, y < h else { return }
-    let off = y * bpr + x * 4
-    let a = UInt32(color.a)
-    ptr[off + 0] = UInt8((UInt32(color.b) * a) / 255)
-    ptr[off + 1] = UInt8((UInt32(color.g) * a) / 255)
-    ptr[off + 2] = UInt8((UInt32(color.r) * a) / 255)
-    ptr[off + 3] = color.a
-}
-
-private func drawLineBGRA(_ ptr: UnsafeMutablePointer<UInt8>, bpr: Int, w: Int, h: Int, x0: Int, y0: Int, x1: Int, y1: Int, color: RGBA8) {
-    var x0 = x0, y0 = y0
-    let dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1
-    let dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1
-    var err = dx + dy
-    while true {
-        setPixelBGRA(ptr, bpr: bpr, w: w, h: h, x: x0, y: y0, color: color)
-        setPixelBGRA(ptr, bpr: bpr, w: w, h: h, x: x0, y: y0 + 1, color: color)
-        if x0 == x1 && y0 == y1 { break }
-        let e2 = 2 * err
-        if e2 >= dy { err += dy; x0 += sx }
-        if e2 <= dx { err += dx; y0 += sy }
+private func fillRectBGRA(
+    _ ptr: UnsafeMutablePointer<UInt8>, bpr: Int, bufW: Int, bufH: Int,
+    x: Int, y: Int, w: Int, h: Int, color: RGBA8
+) {
+    let x0 = max(0, x), y0 = max(0, y), x1 = min(bufW, x + w), y1 = min(bufH, y + h)
+    guard x0 < x1, y0 < y1 else { return }
+    let sa = UInt32(color.a), inv = 255 - sa
+    for row in y0..<y1 {
+        let rowPtr = ptr.advanced(by: row * bpr)
+        for col in x0..<x1 {
+            let off = col * 4
+            if sa == 255 {
+                rowPtr[off + 0] = color.b; rowPtr[off + 1] = color.g; rowPtr[off + 2] = color.r; rowPtr[off + 3] = 255
+            } else {
+                let db = UInt32(rowPtr[off + 0]), dg = UInt32(rowPtr[off + 1]), dr = UInt32(rowPtr[off + 2]), da = UInt32(rowPtr[off + 3])
+                rowPtr[off + 0] = UInt8((UInt32(color.b) * sa + db * inv) / 255)
+                rowPtr[off + 1] = UInt8((UInt32(color.g) * sa + dg * inv) / 255)
+                rowPtr[off + 2] = UInt8((UInt32(color.r) * sa + dr * inv) / 255)
+                rowPtr[off + 3] = UInt8(min(255, sa + (da * inv) / 255))
+            }
+        }
     }
 }
 
@@ -230,7 +236,7 @@ private func disableActions(_ layer: CALayer) {
     layer.actions = [
         "contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
         "backgroundColor": NSNull(), "borderColor": NSNull(), "strokeEnd": NSNull(),
-        "strokeColor": NSNull(), "contentsMultiplyColor": NSNull(), "hidden": NSNull()
+        "strokeColor": NSNull(), "hidden": NSNull()
     ]
 }
 
@@ -259,8 +265,9 @@ final class SurfaceSlot {
     let scale: CGFloat
     private var surfaces: [IOSurfaceRef]
     private var index = 0
+    static let rgbCS = CGColorSpaceCreateDeviceRGB()
 
-    init?(frame: CGRect, pixelWidth: Int, pixelHeight: Int, scale: CGFloat, nearest: Bool) {
+    init?(frame: CGRect, pixelWidth: Int, pixelHeight: Int, scale: CGFloat, nearest: Bool = false) {
         self.scale = scale
         self.width = max(1, pixelWidth)
         self.height = max(1, pixelHeight)
@@ -294,6 +301,23 @@ final class SurfaceSlot {
         index = 1 - index
         layer.contents = surface
     }
+
+    func drawCGAndPresent(_ body: (CGContext, Int, Int) -> Void) {
+        let surface = surfaces[index]
+        guard IOSurfaceLock(surface, [], nil) == KERN_SUCCESS else { return }
+        let base = IOSurfaceGetBaseAddress(surface)
+        let bpr = IOSurfaceGetBytesPerRow(surface)
+        memset(base, 0, bpr * height)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        if let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bpr, space: Self.rgbCS, bitmapInfo: bitmapInfo) {
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            body(ctx, width, height)
+        }
+        IOSurfaceUnlock(surface, [], nil)
+        index = 1 - index
+        layer.contents = surface
+    }
 }
 
 final class DesktopWindow: NSWindow {
@@ -301,17 +325,69 @@ final class DesktopWindow: NSWindow {
     override var canBecomeMain: Bool { false }
 }
 
+final class SteppedRateScale {
+    private static let steps: [Double] = [16_384, 65_536, 262_144, 1_048_576, 5_242_880, 26_214_400, 104_857_600, 524_288_000]
+    private(set) var ceiling: Double = 65_536
+    private var belowSinceNs: UInt64?
+
+    func update(visiblePeak: Double, nowNs: UInt64) -> Double {
+        if visiblePeak > ceiling {
+            ceiling = Self.steps.first(where: { $0 >= visiblePeak }) ?? (visiblePeak * 1.25)
+            belowSinceNs = nil
+            return ceiling
+        }
+        let lower: Double?
+        if let idx = Self.steps.firstIndex(of: ceiling) {
+            lower = idx > 0 ? Self.steps[idx - 1] : nil
+        } else if let top = Self.steps.last, ceiling > top {
+            lower = top
+        } else {
+            lower = nil
+        }
+        if let lower {
+            if visiblePeak <= ceiling * 0.35 && visiblePeak <= lower {
+                if let since = belowSinceNs {
+                    if nowNs > since && (nowNs - since) >= 30_000_000_000 {
+                        ceiling = lower
+                        belowSinceNs = nil
+                    }
+                } else {
+                    belowSinceNs = nowNs
+                }
+            } else {
+                belowSinceNs = nil
+            }
+        }
+        return ceiling
+    }
+
+    static func shortLabel(_ bytesPerSec: Double) -> String {
+        if bytesPerSec >= 1_048_576 {
+            let m = bytesPerSec / 1_048_576
+            return m >= 10 ? "\(Int(m.rounded()))M" : formatFixed(m, digits: 1) + "M"
+        }
+        return "\(Int((bytesPerSec / 1024).rounded()))K"
+    }
+}
+
 struct RenderFrame: Sendable {
     let snapshot: TelemetrySnapshot
     let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
     let packError: String?
 
+    var logicalCoreCount: Int {
+        max(1, snapshot.cpu.perCoreBusy.isEmpty ? ProcessInfo.processInfo.processorCount : snapshot.cpu.perCoreBusy.count)
+    }
+
     func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
+        let cores = logicalCoreCount
         switch id {
         case .cpuTotal: return .number(s.cpu.totalBusy)
         case .cpuUser: return .number(s.cpu.user)
         case .cpuSystem: return .number(s.cpu.system)
+        case .cpuCoreCount: return .number(Double(cores))
+        case .cpuBusyCores: return .number(s.cpu.totalBusy * Double(cores))
         case .memoryUsedFraction: return .number(s.memory.usedFraction)
         case .memoryUsedBytes: return .number(Double(s.memory.usedBytes))
         case .memoryTotalBytes: return .number(Double(s.memory.totalBytes))
@@ -340,14 +416,18 @@ struct RenderFrame: Sendable {
     }
 }
 
+private final class PlotAxisState {
+    let scale = SteppedRateScale()
+    var lastAxisKey: String?
+}
+
 private enum WidgetNode {
     case text(CompiledWidget, SurfaceSlot)
-    case dotPlot(CompiledWidget, SurfaceSlot)
-    case trace(CompiledWidget, SurfaceSlot)
+    case plot(CompiledWidget, SurfaceSlot, SurfaceSlot?, PlotAxisState)
     case table(CompiledWidget, SurfaceSlot)
     case arc(CompiledWidget, CAShapeLayer, CAShapeLayer)
     case segments(CompiledWidget, [CALayer])
-    case matrix(CompiledWidget, [(CALayer, CGFloat, CGFloat, Bool)])
+    case matrix(CompiledWidget, SurfaceSlot)
     case hazard(CompiledWidget, CALayer)
 }
 
@@ -407,7 +487,6 @@ final class DisplaySurfaceController {
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
         window.sharingType = hideInScreenCapture ? .none : .readOnly
 
-        // Documented Apple layer-hosting order (proven ~0 MB WindowServer delta in Step 0).
         let view = NSView(frame: NSRect(origin: .zero, size: winFrame.size))
         let root = CALayer()
         withDisabledActions {
@@ -478,8 +557,8 @@ final class DisplaySurfaceController {
                     let wFrame = toLocal(pw.rect, in: placed.rect)
                     switch w.kind {
                     case .text:
-                        let maxPtW = min(wFrame.width, 768.0 / scale)
-                        let maxPtH = min(wFrame.height, max(CGFloat(w.fontSize) * 1.6, 18))
+                        let maxPtW = w.fontSize >= 22 ? min(wFrame.width, 640) : wFrame.width
+                        let maxPtH = min(wFrame.height, max(CGFloat(w.fontSize) * 1.4, 18))
                         let slotX: CGFloat
                         switch w.align {
                         case .leading: slotX = wFrame.minX
@@ -487,26 +566,40 @@ final class DisplaySurfaceController {
                         case .trailing: slotX = wFrame.maxX - maxPtW
                         }
                         let slotFrame = CGRect(x: slotX, y: wFrame.midY - maxPtH / 2, width: maxPtW, height: maxPtH)
-                        let pwPx = max(1, Int((maxPtW * scale).rounded()))
-                        let phPx = max(1, Int((maxPtH * scale).rounded()))
-                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: scale, nearest: false) {
+                        let rawPx = max(1.0, Double(maxPtW * maxPtH) * Double(scale * scale))
+                        let tScale = rawPx > 260_000 ? max(0.5, CGFloat(Double(scale) * sqrt(260_000 / rawPx))) : scale
+                        let pwPx = max(1, Int((maxPtW * tScale).rounded()))
+                        let phPx = max(1, Int((maxPtH * tScale).rounded()))
+                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: tScale) {
                             scrim.addSublayer(slot.layer); nodes.append(.text(w, slot))
                         }
-                    case .dotPlot:
-                        if let slot = SurfaceSlot(frame: wFrame, pixelWidth: w.columns, pixelHeight: w.rows, scale: scale, nearest: true) {
-                            scrim.addSublayer(slot.layer); nodes.append(.dotPlot(w, slot))
-                        }
-                    case .trace:
-                        if let slot = SurfaceSlot(frame: wFrame, pixelWidth: w.columns, pixelHeight: w.rows, scale: scale, nearest: false) {
-                            scrim.addSublayer(slot.layer); nodes.append(.trace(w, slot))
+                    case .dotPlot, .trace:
+                        let hasAxis = wFrame.width >= 150 && wFrame.height >= 42
+                        let axisW: CGFloat = hasAxis ? 46 : 0
+                        let plotRect = CGRect(x: wFrame.minX, y: wFrame.minY, width: max(16, wFrame.width - axisW), height: wFrame.height)
+                        let plotPxW = min(760, max(32, Int(plotRect.width.rounded())))
+                        let plotPxH = min(260, max(16, Int(plotRect.height.rounded())))
+                        if let plotSlot = SurfaceSlot(frame: plotRect, pixelWidth: plotPxW, pixelHeight: plotPxH, scale: 1.0) {
+                            scrim.addSublayer(plotSlot.layer)
+                            var axisSlot: SurfaceSlot?
+                            if hasAxis {
+                                let aRect = CGRect(x: plotRect.maxX, y: wFrame.minY, width: axisW, height: wFrame.height)
+                                let aScale = min(scale, max(0.5, 640.0 / max(1.0, wFrame.height)))
+                                let aPxW = max(1, Int((axisW * aScale).rounded()))
+                                let aPxH = max(1, Int((wFrame.height * aScale).rounded()))
+                                if let a = SurfaceSlot(frame: aRect, pixelWidth: aPxW, pixelHeight: aPxH, scale: aScale) {
+                                    scrim.addSublayer(a.layer); axisSlot = a
+                                }
+                            }
+                            nodes.append(.plot(w, plotSlot, axisSlot, PlotAxisState()))
                         }
                     case .table:
-                        let maxPtW = min(wFrame.width, 768.0 / scale)
-                        let maxPtH = min(wFrame.height, CGFloat(w.rows + 1) * max(CGFloat(w.fontSize) * 1.45, 16))
+                        let maxPtW = min(wFrame.width, 780)
+                        let maxPtH = min(wFrame.height, CGFloat(w.rows + 1) * max(CGFloat(w.fontSize) * 1.55, 16) + 22)
                         let slotFrame = CGRect(x: wFrame.minX, y: wFrame.maxY - maxPtH, width: maxPtW, height: maxPtH)
                         let pwPx = max(1, Int((maxPtW * scale).rounded()))
                         let phPx = max(1, Int((maxPtH * scale).rounded()))
-                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: scale, nearest: false) {
+                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: scale) {
                             scrim.addSublayer(slot.layer); nodes.append(.table(w, slot))
                         }
                     case .arc:
@@ -550,31 +643,13 @@ final class DisplaySurfaceController {
                         }
                         nodes.append(.segments(w, segs))
                     case .matrix:
-                        let cols = max(1, w.columns), rows = max(1, w.rows)
-                        let gap: CGFloat = 4
-                        let cellW = max(2, (wFrame.width - gap * CGFloat(cols - 1)) / CGFloat(cols))
-                        let cellH = max(2, (wFrame.height - gap * CGFloat(rows - 1)) / CGFloat(rows))
-                        let horizontal = cellW > cellH * 1.4
-                        var cells: [(CALayer, CGFloat, CGFloat, Bool)] = []
-                        for r in 0..<rows {
-                            for c in 0..<cols {
-                                let x = wFrame.minX + CGFloat(c) * (cellW + gap)
-                                let y = wFrame.maxY - CGFloat(r + 1) * cellH - CGFloat(r) * gap
-                                let track = CALayer()
-                                track.frame = CGRect(x: x, y: y, width: cellW, height: cellH)
-                                track.backgroundColor = cgColor(RGBA8(r: 255, g: 255, b: 255, a: 22))
-                                track.cornerRadius = 2.5
-                                disableActions(track); scrim.addSublayer(track)
-
-                                let fill = CALayer()
-                                fill.frame = horizontal ? CGRect(x: 0, y: 0, width: 3, height: cellH) : CGRect(x: 0, y: 0, width: cellW, height: 3)
-                                fill.backgroundColor = cgColor(w.color)
-                                fill.cornerRadius = 2
-                                disableActions(fill); track.addSublayer(fill)
-                                cells.append((fill, cellW, cellH, horizontal))
-                            }
+                        let rawPx = max(1.0, Double(wFrame.width * wFrame.height) * Double(scale * scale))
+                        let mScale = rawPx > 380_000 ? max(0.25, CGFloat(Double(scale) * sqrt(380_000 / rawPx))) : scale
+                        let pwPx = max(1, Int((wFrame.width * mScale).rounded()))
+                        let phPx = max(1, Int((wFrame.height * mScale).rounded()))
+                        if let slot = SurfaceSlot(frame: wFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: mScale) {
+                            scrim.addSublayer(slot.layer); nodes.append(.matrix(w, slot))
                         }
-                        nodes.append(.matrix(w, cells))
                     case .hazard:
                         let hz = CALayer()
                         hz.frame = wFrame
@@ -603,8 +678,8 @@ final class DisplaySurfaceController {
             let memList = $0.topMem.prefix(10).map { "\($0.key.pid):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
             return "\($0.isBaseline)-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)"
         } ?? "none") : ""
-        let hasSeries = panelNodes.contains { $0.widgets.contains { if case .dotPlot = $0 { return true }; if case .trace = $0 { return true }; return false } }
-        let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 1_000_000_000)" : ""
+        let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
+        let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
         let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(seriesSig)"
@@ -642,113 +717,35 @@ final class DisplaySurfaceController {
                         let color = (w.color == pNode.base.accent ? (accentOverride ?? w.color) : w.color)
                         if !force, let prev = lastText[widgetIndex], prev.0 == rendered && prev.1 == color { continue }
                         lastText[widgetIndex] = (rendered, color)
-                        let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: scale)
+                        let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: slot.scale)
                         slot.drawAndPresent { ptr, bpr in
-                            let textWidth = rendered.unicodeScalars.count * atlas.cellW
-                            let drawX: Int
-                            switch w.align {
-                            case .leading: drawX = 0
-                            case .center: drawX = max(0, (slot.width - textWidth) / 2)
-                            case .trailing: drawX = max(0, slot.width - textWidth)
-                            }
-                            let drawY = max(0, (slot.height - atlas.cellH) / 2)
-                            atlas.drawText(rendered, x: drawX, y: drawY, color: color, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-                        }
-
-                    case .dotPlot(let w, let slot):
-                        let primary = accentOverride ?? w.color
-                        let secondary = w.secondaryColor ?? RGBA8(r: 255, g: 168, b: 76)
-                        let style = w.style ?? .braille
-                        let gridColor = RGBA8(r: 255, g: 255, b: 255, a: 22)
-                        if style == .mirror, w.bind.count == 2 {
-                            let rx = frame.resolveSeries(w.bind[0]), tx = frame.resolveSeries(w.bind[1])
-                            let maxRate = max(4096.0, max(rx.suffix(slot.width).max() ?? 0, tx.suffix(slot.width).max() ?? 0))
-                            slot.drawAndPresent { ptr, bpr in
-                                guard slot.height >= 2 else { return }
-                                let mid = slot.height / 2
-                                for g in [slot.height / 4, (slot.height * 3) / 4] {
-                                    for x in 0..<slot.width where x % 2 == 0 { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: g, color: gridColor) }
+                            if let tabIdx = rendered.firstIndex(of: "\t") {
+                                let left = String(rendered[..<tabIdx])
+                                let right = String(rendered[rendered.index(after: tabIdx)...])
+                                let drawY = max(0, (slot.height - atlas.cellH) / 2)
+                                atlas.drawText(left, x: 0, y: drawY, color: color, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                                let subSize = max(10.5, CGFloat(w.fontSize) - 3.5)
+                                let subAtlas = GlyphAtlasCache.shared.atlas(size: subSize, scale: slot.scale)
+                                let rightColor = RGBA8(r: 154, g: 164, b: 181, a: 235)
+                                let rightW = right.unicodeScalars.count * subAtlas.cellW
+                                let rx = max(left.unicodeScalars.count * atlas.cellW + atlas.cellW, slot.width - rightW)
+                                let ry = max(0, (slot.height - subAtlas.cellH) / 2)
+                                subAtlas.drawText(right, x: rx, y: ry, color: rightColor, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                            } else {
+                                let textWidth = rendered.unicodeScalars.count * atlas.cellW
+                                let drawX: Int
+                                switch w.align {
+                                case .leading: drawX = 0
+                                case .center: drawX = max(0, (slot.width - textWidth) / 2)
+                                case .trailing: drawX = max(0, slot.width - textWidth)
                                 }
-                                for x in 0..<slot.width { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: mid, color: RGBA8(r: 255, g: 255, b: 255, a: 48)) }
-                                let rxTail = rx.suffix(slot.width), txTail = tx.suffix(slot.width)
-                                let rxOff = max(0, slot.width - rxTail.count), txOff = max(0, slot.width - txTail.count)
-                                let topSpan = max(0, mid - 1)
-                                let botSpan = max(0, slot.height - mid - 1)
-                                for (i, v) in rxTail.enumerated() {
-                                    let h = max(v > 0 ? 1 : 0, Int((min(1, max(0, v / maxRate)) * Double(topSpan)).rounded()))
-                                    for dy in 0..<h where dy % 2 == 0 {
-                                        setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: rxOff + i, y: mid - 1 - dy, color: primary)
-                                    }
-                                }
-                                for (i, v) in txTail.enumerated() {
-                                    let h = max(v > 0 ? 1 : 0, Int((min(1, max(0, v / maxRate)) * Double(botSpan)).rounded()))
-                                    for dy in 0..<h where dy % 2 == 0 {
-                                        setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: txOff + i, y: mid + 1 + dy, color: secondary)
-                                    }
-                                }
-                            }
-                        } else if let metric = w.bind.first {
-                            let series = frame.resolveSeries(metric)
-                            let isRate = (metric == .networkRxHistory || metric == .networkTxHistory)
-                            let maxV = isRate ? max(4096.0, series.suffix(slot.width).max() ?? 0) : 1.0
-                            let tail = series.suffix(slot.width)
-                            let xOff = max(0, slot.width - tail.count)
-                            slot.drawAndPresent { ptr, bpr in
-                                for qg in 1..<4 {
-                                    let gy = slot.height * qg / 4
-                                    for x in 0..<slot.width where x % 2 == 0 { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: gy, color: gridColor) }
-                                }
-                                for (i, v) in tail.enumerated() {
-                                    let norm = min(1, max(0, v / maxV))
-                                    let lit = max(v > 0 ? 1 : 0, Int((norm * Double(slot.height)).rounded()))
-                                    let x = xOff + i
-                                    if style == .lagometer {
-                                        let barColor = norm > 0.78 ? secondary : (norm > 0.45 ? RGBA8(r: 255, g: 184, b: 64) : primary)
-                                        for row in 0..<lit { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: slot.height - 1 - row, color: barColor) }
-                                    } else {
-                                        for row in 0..<lit where (row % 2 == 0 || style != .braille) {
-                                            let frac = Double(row) / Double(max(1, slot.height))
-                                            setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: slot.height - 1 - row, color: blendColor(primary, secondary, t: frac))
-                                        }
-                                    }
-                                }
+                                let drawY = max(0, (slot.height - atlas.cellH) / 2)
+                                atlas.drawText(rendered, x: drawX, y: drawY, color: color, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
                             }
                         }
 
-                    case .trace(let w, let slot):
-                        guard let metric = w.bind.first else { continue }
-                        let series = frame.resolveSeries(metric)
-                        let isRate = (metric == .networkRxHistory || metric == .networkTxHistory)
-                        let maxV = isRate ? max(4096.0, series.suffix(slot.width).max() ?? 0) : 1.0
-                        let stroke = accentOverride ?? w.color
-                        let fill = RGBA8(r: stroke.r, g: stroke.g, b: stroke.b, a: 54)
-                        let grid = RGBA8(r: stroke.r, g: stroke.g, b: stroke.b, a: 36)
-                        slot.drawAndPresent { ptr, bpr in
-                            guard slot.height >= 2 else { return }
-                            for g in 1..<4 {
-                                let gy = slot.height * g / 4
-                                for x in 0..<slot.width where x % 3 == 0 { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: gy, color: grid) }
-                            }
-                            let tail = Array(series.suffix(slot.width))
-                            guard tail.count >= 2 else { return }
-                            let xOff = max(0, slot.width - tail.count)
-                            let usableH = max(0, slot.height - 4)
-                            let clampY = { (val: Double) -> Int in
-                                let raw = slot.height - 2 - Int((min(1, max(0, val / maxV)) * Double(usableH)).rounded())
-                                return min(slot.height - 1, max(0, raw))
-                            }
-                            var prevX = xOff
-                            var prevY = clampY(tail[0])
-                            for i in 1..<tail.count {
-                                let x = xOff + i
-                                let y = clampY(tail[i])
-                                if y < slot.height - 1 {
-                                    for fy in y..<(slot.height - 1) { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: fy, color: fill) }
-                                }
-                                drawLineBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x0: prevX, y0: prevY, x1: x, y1: y, color: stroke)
-                                prevX = x; prevY = y
-                            }
-                        }
+                    case .plot(let w, let plotSlot, let axisSlot, let axisState):
+                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: accentOverride)
 
                     case .arc(let w, _, let sweep):
                         guard let metric = w.bind.first, case .number(let n) = frame.resolveMetric(metric) else { continue }
@@ -759,7 +756,7 @@ final class DisplaySurfaceController {
                     case .segments(let w, let segs):
                         guard let metric = w.bind.first else { continue }
                         let primary = accentOverride ?? w.color
-                        let offColor = cgColor(RGBA8(r: 255, g: 255, b: 255, a: 22))
+                        let offColor = cgColor(RGBA8(r: 255, g: 255, b: 255, a: 20))
                         if metric == .memorySegments {
                             let m = frame.snapshot.memory
                             let total = Double(max(1, m.totalBytes))
@@ -767,8 +764,8 @@ final class DisplaySurfaceController {
                             let wirEnd = appEnd + Int((Double(m.wiredBytes) / total * Double(segs.count)).rounded())
                             let cmpEnd = wirEnd + Int((Double(m.compressedBytes) / total * Double(segs.count)).rounded())
                             let cApp = cgColor(primary)
-                            let cWir = cgColor(w.secondaryColor ?? RGBA8(r: 94, g: 183, b: 247))
-                            let cCmp = cgColor(RGBA8(r: 246, g: 128, b: 255))
+                            let cWir = cgColor(w.secondaryColor ?? RGBA8(r: 56, g: 189, b: 248))
+                            let cCmp = cgColor(RGBA8(r: 167, g: 139, b: 250))
                             for (i, seg) in segs.enumerated() {
                                 if i < appEnd { seg.backgroundColor = cApp }
                                 else if i < wirEnd { seg.backgroundColor = cWir }
@@ -777,7 +774,7 @@ final class DisplaySurfaceController {
                             }
                         } else if case .number(let val) = frame.resolveMetric(metric) {
                             let lit = Int((min(1, max(0, val)) * Double(segs.count)).rounded())
-                            let hot = w.secondaryColor ?? RGBA8(r: 255, g: 140, b: 64)
+                            let hot = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11)
                             for (i, seg) in segs.enumerated() {
                                 if i < lit {
                                     let frac = Double(i) / Double(max(1, segs.count - 1))
@@ -788,65 +785,11 @@ final class DisplaySurfaceController {
                             }
                         }
 
-                    case .matrix(let w, let cells):
-                        let cores = frame.snapshot.cpu.perCoreBusy
-                        let base = accentOverride ?? w.color
-                        let hot = w.secondaryColor ?? RGBA8(r: 240, g: 112, b: 112)
-                        let mid = RGBA8(r: 255, g: 198, b: 109)
-                        for (i, (fill, maxW, maxH, horizontal)) in cells.enumerated() {
-                            let v = i < cores.count ? min(1, max(0, cores[i])) : 0
-                            var f = fill.frame
-                            if horizontal {
-                                f.size.width = max(3, maxW * CGFloat(v))
-                                f.size.height = maxH
-                            } else {
-                                f.size.width = maxW
-                                f.size.height = max(3, maxH * CGFloat(v))
-                            }
-                            fill.frame = f
-                            let col = v > 0.78 ? hot : (v > 0.48 ? mid : base)
-                            fill.backgroundColor = cgColor(col)
-                        }
+                    case .matrix(let w, let slot):
+                        renderCoreMatrix(widget: w, slot: slot, cores: frame.snapshot.cpu.perCoreBusy, accentOverride: accentOverride)
 
                     case .table(let w, let slot):
-                        let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: scale)
-                        let maxChars = max(16, slot.width / atlas.cellW)
-                        let prefix = w.prefix ?? ""
-                        let isMem = (w.bind.first == .procTopMem)
-                        var lines: [(String, RGBA8)] = []
-                        if let procs = frame.snapshot.processes {
-                            if procs.isBaseline {
-                                lines.append(("\(prefix)Sampling processes...", w.color))
-                            } else {
-                                let src = isMem ? procs.topMem : procs.topCpu
-                                let showOther = !isMem && (procs.otherCpuPercent ?? 0) >= 0.5
-                                let rowBudget = max(1, w.rows - (showOther ? 1 : 0))
-                                for row in src.prefix(rowBudget) {
-                                    let cpuStr = formatFixed(row.cpuPercent, digits: 1) + "%"
-                                    let memStr = formatBytes(Double(row.footprintBytes))
-                                    let tail = " \(cpuStr.leftPad(6)) \(memStr.leftPad(6))"
-                                    let nameMax = max(4, maxChars - prefix.count - tail.count)
-                                    let name = row.name.truncated(to: nameMax).rightPad(nameMax)
-                                    let col = row.cpuPercent >= 35 ? (w.secondaryColor ?? w.color) : w.color
-                                    lines.append(("\(prefix)\(name)\(tail)", col))
-                                }
-                                if showOther, let other = procs.otherCpuPercent {
-                                    let cpuStr = formatFixed(other, digits: 1) + "%"
-                                    let tail = " \(cpuStr.leftPad(6))    sys"
-                                    let nameMax = max(4, maxChars - prefix.count - tail.count)
-                                    let label = "system / other".truncated(to: nameMax).rightPad(nameMax)
-                                    lines.append(("\(prefix)\(label)\(tail)", RGBA8(r: 160, g: 170, b: 185)))
-                                }
-                            }
-                        } else {
-                            lines.append(("\(prefix)Waiting for processes...", w.color))
-                        }
-                        slot.drawAndPresent { ptr, bpr in
-                            let rowH = max(atlas.cellH + 2, slot.height / max(1, w.rows))
-                            for (idx, (line, col)) in lines.prefix(w.rows).enumerated() {
-                                atlas.drawText(line, x: 0, y: idx * rowH, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-                            }
-                        }
+                        renderProcessTable(widget: w, slot: slot, frame: frame)
 
                     case .hazard(_, let layer):
                         let p = frame.snapshot.memory.pressure
@@ -859,6 +802,319 @@ final class DisplaySurfaceController {
         lastSignature = sig
         lastEvaluated = evaluated
         return Double(DispatchTime.now().uptimeNanoseconds - start) / 1000
+    }
+
+    private func renderPlot(
+        widget w: CompiledWidget, plotSlot: SurfaceSlot, axisSlot: SurfaceSlot?,
+        axisState: PlotAxisState, frame: RenderFrame, accentOverride: RGBA8?
+    ) {
+        let primary = accentOverride ?? w.color
+        let secondary = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11)
+        let style = w.kind == .trace ? .line : (w.style ?? .braille)
+        let maxSamples = min(256, max(48, w.columns))
+        let isMirror = (style == .mirror && w.bind.count == 2)
+        let isRate = w.bind.contains(.networkRxHistory) || w.bind.contains(.networkTxHistory)
+        let deadband = isRate ? 128.0 : 0.0
+
+        let rxSeries = w.bind.first.map { Array(frame.resolveSeries($0).suffix(maxSamples)) } ?? []
+        let txSeries = w.bind.count > 1 ? Array(frame.resolveSeries(w.bind[1]).suffix(maxSamples)) : []
+        let maxV: Double
+        if isRate {
+            let peak = max(rxSeries.max() ?? 0, txSeries.max() ?? 0)
+            maxV = axisState.scale.update(visiblePeak: peak, nowNs: frame.snapshot.monotonicNs)
+        } else {
+            maxV = 1.0
+        }
+
+        plotSlot.drawCGAndPresent { ctx, pw, ph in
+            let wF = CGFloat(pw), hF = CGFloat(ph)
+            guard wF >= 8, hF >= 8 else { return }
+
+            // Subtle 1px horizontal reference gridlines
+            ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.08))
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [2, 3])
+            for frac in [0.25, 0.5, 0.75] as [CGFloat] {
+                let gy = (hF * frac).rounded() + 0.5
+                ctx.beginPath(); ctx.move(to: CGPoint(x: 0, y: gy)); ctx.addLine(to: CGPoint(x: wF, y: gy)); ctx.strokePath()
+            }
+            ctx.setLineDash(phase: 0, lengths: [])
+
+            if isMirror {
+                let midY = (hF * 0.5).rounded() + 0.5
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.18))
+                ctx.beginPath(); ctx.move(to: CGPoint(x: 0, y: midY)); ctx.addLine(to: CGPoint(x: wF, y: midY)); ctx.strokePath()
+                let halfH = hF * 0.5 - 3
+                drawCurve(ctx: ctx, samples: rxSeries, maxSamples: maxSamples, maxV: maxV, deadband: deadband,
+                          w: wF, baseY: midY, spanY: halfH, upward: true, color: primary, brailleDots: false)
+                drawCurve(ctx: ctx, samples: txSeries, maxSamples: maxSamples, maxV: maxV, deadband: deadband,
+                          w: wF, baseY: midY, spanY: halfH, upward: false, color: secondary, brailleDots: false)
+            } else if style == .lagometer {
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
+                ctx.beginPath(); ctx.move(to: CGPoint(x: 0, y: 0.5)); ctx.addLine(to: CGPoint(x: wF, y: 0.5)); ctx.strokePath()
+                let pitch: CGFloat = 4
+                let slots = max(1, Int(wF / pitch))
+                let tail = Array(rxSeries.suffix(slots))
+                let startX = wF - CGFloat(tail.count) * pitch
+                for (i, val) in tail.enumerated() {
+                    let norm = isRate && val < 128 ? 0 : min(1, max(0, val / maxV))
+                    let bh = CGFloat(norm) * (hF - 3)
+                    guard bh >= 1 else { continue }
+                    let barCol = norm > 0.78 ? secondary : (norm > 0.45 ? RGBA8(r: 245, g: 158, b: 11) : primary)
+                    ctx.setFillColor(cgColor(barCol))
+                    ctx.fill(CGRect(x: startX + CGFloat(i) * pitch, y: 1, width: pitch - 1, height: bh))
+                }
+            } else {
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
+                ctx.beginPath(); ctx.move(to: CGPoint(x: 0, y: 0.5)); ctx.addLine(to: CGPoint(x: wF, y: 0.5)); ctx.strokePath()
+                drawCurve(ctx: ctx, samples: rxSeries, maxSamples: maxSamples, maxV: maxV, deadband: isRate ? 128 : 0,
+                          w: wF, baseY: 1.5, spanY: hF - 4, upward: true, color: primary, brailleDots: style == .braille)
+            }
+        }
+
+        if let axisSlot {
+            let axisKey = (isMirror ? "m-" : "s-") + (isRate ? "net-\(Int(maxV))" : "pct")
+            if axisState.lastAxisKey != axisKey {
+                axisState.lastAxisKey = axisKey
+                let atlas = GlyphAtlasCache.shared.atlas(size: 9.5, scale: axisSlot.scale)
+                let muted = RGBA8(r: 130, g: 140, b: 158, a: 225)
+                let topLabel: String
+                let midLabel: String
+                let botLabel: String
+                if isMirror {
+                    topLabel = isRate ? "DN \(SteppedRateScale.shortLabel(maxV))" : "100%"
+                    midLabel = "0"
+                    botLabel = isRate ? "UP \(SteppedRateScale.shortLabel(maxV))" : "100%"
+                } else if isRate {
+                    topLabel = SteppedRateScale.shortLabel(maxV)
+                    midLabel = SteppedRateScale.shortLabel(maxV * 0.5)
+                    botLabel = "0"
+                } else {
+                    topLabel = "100%"
+                    midLabel = "50%"
+                    botLabel = "0%"
+                }
+                axisSlot.drawAndPresent { ptr, bpr in
+                    func drawRight(_ text: String, y: Int) {
+                        let tw = text.unicodeScalars.count * atlas.cellW
+                        let x = max(2, axisSlot.width - tw - 2)
+                        atlas.drawText(text, x: x, y: max(0, min(axisSlot.height - atlas.cellH, y)), color: muted, into: ptr, bufW: axisSlot.width, bufH: axisSlot.height, bytesPerRow: bpr)
+                    }
+                    drawRight(topLabel, y: 0)
+                    drawRight(midLabel, y: (axisSlot.height - atlas.cellH) / 2)
+                    drawRight(botLabel, y: axisSlot.height - atlas.cellH)
+                }
+            }
+        }
+    }
+
+    private func drawCurve(
+        ctx: CGContext, samples: [Double], maxSamples: Int, maxV: Double, deadband: Double,
+        w: CGFloat, baseY: CGFloat, spanY: CGFloat, upward: Bool, color: RGBA8, brailleDots: Bool
+    ) {
+        guard !samples.isEmpty else { return }
+        let count = samples.count
+        let stepX = w / CGFloat(max(1, maxSamples - 1))
+        let startX = w - CGFloat(max(0, count - 1)) * stepX
+        let dir: CGFloat = upward ? 1 : -1
+
+        var points: [CGPoint] = []
+        points.reserveCapacity(count)
+        for (i, raw) in samples.enumerated() {
+            let v = raw < deadband ? 0 : min(1, max(0, raw / maxV))
+            let x = count == 1 ? w - 2 : startX + CGFloat(i) * stepX
+            let y = baseY + dir * CGFloat(v) * spanY
+            points.append(CGPoint(x: x, y: y))
+        }
+
+        if points.count == 1 {
+            ctx.setFillColor(cgColor(color))
+            ctx.fillEllipse(in: CGRect(x: points[0].x - 2, y: points[0].y - 2, width: 4, height: 4))
+            return
+        }
+
+        let area = CGMutablePath()
+        area.move(to: CGPoint(x: points[0].x, y: baseY))
+        for pt in points { area.addLine(to: pt) }
+        area.addLine(to: CGPoint(x: points.last!.x, y: baseY))
+        area.closeSubpath()
+
+        ctx.saveGState()
+        ctx.addPath(area)
+        ctx.clip()
+        if brailleDots {
+            // Subtle crisp screen-space micro-dot stippling inside the curve area
+            let topGrad = cgColor(color, alphaScale: 0.10)
+            let botGrad = cgColor(color, alphaScale: 0.01)
+            if let grad = CGGradient(colorsSpace: SurfaceSlot.rgbCS, colors: [topGrad, botGrad] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: baseY + dir * spanY), end: CGPoint(x: 0, y: baseY), options: [])
+            }
+            ctx.setFillColor(cgColor(color, alphaScale: 0.42))
+            let minX = max(0, Int(points[0].x / 4) * 4)
+            let minY = max(0, Int(min(baseY, baseY + dir * spanY)))
+            let maxY = Int(max(baseY, baseY + dir * spanY))
+            var x = minX
+            while x < Int(w) {
+                var y = minY
+                while y < maxY {
+                    ctx.fill(CGRect(x: CGFloat(x), y: CGFloat(y), width: 1.8, height: 1.8))
+                    y += 4
+                }
+                x += 4
+            }
+        } else {
+            let topGrad = cgColor(color, alphaScale: 0.22)
+            let botGrad = cgColor(color, alphaScale: 0.0)
+            if let grad = CGGradient(colorsSpace: SurfaceSlot.rgbCS, colors: [topGrad, botGrad] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: baseY + dir * spanY), end: CGPoint(x: 0, y: baseY), options: [])
+            }
+        }
+        ctx.restoreGState()
+
+        ctx.setStrokeColor(cgColor(color))
+        ctx.setLineWidth(1.5)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.beginPath()
+        ctx.move(to: points[0])
+        for pt in points.dropFirst() { ctx.addLine(to: pt) }
+        ctx.strokePath()
+    }
+
+    private func renderCoreMatrix(widget w: CompiledWidget, slot: SurfaceSlot, cores: [Double], accentOverride: RGBA8?) {
+        let count = max(1, cores.isEmpty ? ProcessInfo.processInfo.processorCount : cores.count)
+        let s = slot.scale
+        let ptW = CGFloat(slot.width) / s, ptH = CGFloat(slot.height) / s
+        let rows: Int, cols: Int
+        if ptW > 560 && ptH < 110 {
+            rows = count > 10 ? 2 : 1
+            cols = (count + rows - 1) / rows
+        } else {
+            cols = max(2, min(4, Int(ceil(sqrt(Double(count))))))
+            rows = (count + cols - 1) / cols
+        }
+        let gapPx = Int((5 * s).rounded())
+        let cellW = max(8, (slot.width - gapPx * (cols - 1)) / cols)
+        let cellH = max(8, (slot.height - gapPx * (rows - 1)) / rows)
+        let base = accentOverride ?? w.color
+        let amber = RGBA8(r: 245, g: 158, b: 11)
+        let hot = w.secondaryColor ?? RGBA8(r: 251, g: 113, b: 133)
+        let trackBg = RGBA8(r: 255, g: 255, b: 255, a: 15)
+        let borderCol = RGBA8(r: 255, g: 255, b: 255, a: 28)
+        let labelCol = RGBA8(r: 145, g: 156, b: 175, a: 235)
+        let pctCol = RGBA8(r: 238, g: 242, b: 248, a: 245)
+        let atlas = GlyphAtlasCache.shared.atlas(size: cellH >= Int(28 * s) ? 10.5 : 9.5, scale: s)
+
+        slot.drawAndPresent { ptr, bpr in
+            for idx in 0..<count {
+                let r = idx / cols, c = idx % cols
+                let x = c * (cellW + gapPx)
+                let y = r * (cellH + gapPx)
+                let v = idx < cores.count ? min(1, max(0, cores[idx])) : 0
+                let tone = v >= 0.85 ? hot : (v >= 0.55 ? amber : base)
+                let fillTint = RGBA8(r: tone.r, g: tone.g, b: tone.b, a: 76)
+
+                fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: x, y: y, w: cellW, h: cellH, color: trackBg)
+                let fillW = Int((Double(cellW) * v).rounded())
+                if fillW > 0 {
+                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: x, y: y, w: fillW, h: cellH, color: fillTint)
+                    let edgeW = min(fillW, max(2, Int(2 * s)))
+                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: x + fillW - edgeW, y: y, w: edgeW, h: cellH, color: tone)
+                }
+                // Crisp 1px top & bottom border
+                fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: x, y: y, w: cellW, h: 1, color: borderCol)
+                fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: x, y: y + cellH - 1, w: cellW, h: 1, color: borderCol)
+
+                let padX = max(3, Int(6 * s))
+                let textY = y + max(0, (cellH - atlas.cellH) / 2)
+                let lbl = idx < 10 ? "C0\(idx)" : "C\(idx)"
+                if cellH >= atlas.cellH && cellW >= Int(36 * s) {
+                    atlas.drawText(lbl, x: x + padX, y: textY, color: labelCol, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                }
+                if cellH >= atlas.cellH && cellW >= Int(62 * s) {
+                    let pct = "\(Int((v * 100).rounded()))%"
+                    let pw = pct.unicodeScalars.count * atlas.cellW
+                    atlas.drawText(pct, x: x + cellW - pw - padX, y: textY, color: pctCol, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                }
+            }
+        }
+    }
+
+    private func renderProcessTable(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame) {
+        let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: scale)
+        let hdrAtlas = GlyphAtlasCache.shared.atlas(size: max(9.5, CGFloat(w.fontSize) - 1.5), scale: scale)
+        let maxChars = max(24, slot.width / atlas.cellW)
+        let prefix = w.prefix ?? ""
+        let isMem = (w.bind.first == .procTopMem)
+        let coreCount = Double(frame.logicalCoreCount)
+        let normalInk = w.color
+        let mutedInk = RGBA8(r: 132, g: 142, b: 160, a: 230)
+        let dividerCol = RGBA8(r: 255, g: 255, b: 255, a: 24)
+
+        let showCoresCol = maxChars >= 34
+        let tailWidth = showCoresCol ? 21 : 14 // " 100.0%  1.00c   420M" vs " 100.0%   420M"
+        let nameWidth = max(6, maxChars - prefix.count - tailWidth)
+
+        var rowsToDraw: [(String, RGBA8)] = []
+        if let procs = frame.snapshot.processes {
+            if procs.isBaseline {
+                rowsToDraw.append(("\(prefix)Sampling processes...", mutedInk))
+            } else {
+                let src = isMem ? procs.topMem : procs.topCpu
+                let showOther = !isMem && (procs.otherCpuPercent ?? 0) >= 0.5
+                let rowBudget = max(1, w.rows - (showOther ? 1 : 0))
+                for row in src.prefix(rowBudget) {
+                    let macPct = row.cpuPercent / coreCount
+                    let cpuStr = formatFixed(macPct, digits: 1) + "%"
+                    let coresVal = row.cpuPercent / 100.0
+                    let coresStr = formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c"
+                    let memStr = formatBytes(Double(row.footprintBytes))
+                    let tail = showCoresCol
+                        ? " \(cpuStr.leftPad(6)) \(coresStr.leftPad(6)) \(memStr.leftPad(6))"
+                        : " \(cpuStr.leftPad(6)) \(memStr.leftPad(6))"
+                    let name = row.name.truncated(to: nameWidth).rightPad(nameWidth)
+                    rowsToDraw.append(("\(prefix)\(name)\(tail)", normalInk))
+                }
+                if showOther, let other = procs.otherCpuPercent {
+                    let macPct = other / coreCount
+                    let cpuStr = formatFixed(macPct, digits: 1) + "%"
+                    let coresVal = other / 100.0
+                    let coresStr = formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c"
+                    let tail = showCoresCol
+                        ? " \(cpuStr.leftPad(6)) \(coresStr.leftPad(6))    sys"
+                        : " \(cpuStr.leftPad(6))    sys"
+                    let label = "system / other".truncated(to: nameWidth).rightPad(nameWidth)
+                    rowsToDraw.append(("\(prefix)\(label)\(tail)", mutedInk))
+                }
+            }
+        } else {
+            rowsToDraw.append(("\(prefix)Waiting for processes...", mutedInk))
+        }
+
+        slot.drawAndPresent { ptr, bpr in
+            // Row 0: Pixel-aligned column headers matching body column right-edges + 1px divider
+            let nameEndX = (prefix.count + nameWidth) * atlas.cellW
+            let cpuRightX = nameEndX + 7 * atlas.cellW
+            let coresRightX = nameEndX + 14 * atlas.cellW
+            let memRightX = nameEndX + (showCoresCol ? 21 : 14) * atlas.cellW
+            hdrAtlas.drawText("PROCESS", x: prefix.count * atlas.cellW, y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+            hdrAtlas.drawText("CPU", x: max(0, cpuRightX - 3 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+            if showCoresCol {
+                hdrAtlas.drawText("CORES", x: max(0, coresRightX - 5 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+            }
+            hdrAtlas.drawText("MEM", x: max(0, memRightX - 3 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+            let divY = hdrAtlas.cellH + Int(3 * scale)
+            fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: divY, w: slot.width, h: max(1, Int(scale * 0.5)), color: dividerCol)
+
+            let bodyTop = divY + Int(5 * scale)
+            let availH = max(1, slot.height - bodyTop)
+            let rowH = max(atlas.cellH + Int(3 * scale), min(Int(24 * scale), availH / max(1, w.rows)))
+            for (idx, (line, col)) in rowsToDraw.prefix(w.rows).enumerated() {
+                let y = bodyTop + idx * rowH
+                if y + atlas.cellH > slot.height { break }
+                atlas.drawText(line, x: 0, y: y, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+            }
+        }
     }
 }
 

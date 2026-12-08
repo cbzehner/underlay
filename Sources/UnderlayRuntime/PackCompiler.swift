@@ -511,19 +511,35 @@ public enum PackCompiler {
                         }) {
                             warnings.append("Low text contrast in '\(panel.id)'")
                         }
-                        let tw = min(w.width * backingScale, 768)
-                        let th = min(max(widget.fontSize * 1.6, 18) * backingScale, max(1, w.height * backingScale))
-                        let stride = ((Int(ceil(max(1, tw))) * 4 + 63) / 64) * 64
-                        resources.ownedRasterBytes += stride * Int(ceil(max(1, th))) * 2
+                        let maxPtW = widget.fontSize >= 22 ? min(w.width, 640.0) : w.width
+                        let maxPtH = min(max(widget.fontSize * 1.4, 18), max(1, w.height))
+                        let rawPx = max(1.0, maxPtW * maxPtH * backingScale * backingScale)
+                        let tScale = rawPx > 260_000 ? max(0.5, backingScale * sqrt(260_000 / rawPx)) : backingScale
+                        let tw = max(1, Int(ceil(maxPtW * tScale)))
+                        let th = max(1, Int(ceil(maxPtH * tScale)))
+                        let stride = ((tw * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * th * 2
                     case .dotPlot, .trace:
-                        resources.expandedLayers += 1
-                        resources.plotTexels += widget.columns * widget.rows
-                        let stride = ((widget.columns * 4 + 63) / 64) * 64
-                        resources.ownedRasterBytes += stride * widget.rows * 2
+                        let hasAxis = w.width >= 150 && w.height >= 42
+                        resources.expandedLayers += hasAxis ? 2 : 1
+                        let plotW = max(16, w.width - (hasAxis ? 46 : 0))
+                        let pw = min(760, max(32, Int(ceil(plotW))))
+                        let ph = min(260, max(16, Int(ceil(max(1, w.height)))))
+                        resources.plotTexels += pw * ph
+                        let pStride = ((pw * 4 + 63) / 64) * 64
+                        var bytes = pStride * ph * 2
+                        if hasAxis {
+                            let aScale = min(backingScale, max(0.5, 640.0 / max(1.0, w.height)))
+                            let axisW = max(1, Int(ceil(46 * aScale)))
+                            let axisH = max(1, Int(ceil(w.height * aScale)))
+                            let aStride = ((axisW * 4 + 63) / 64) * 64
+                            bytes += aStride * axisH * 2
+                        }
+                        resources.ownedRasterBytes += bytes
                     case .table:
                         resources.expandedLayers += 1
-                        let tw = min(w.width * backingScale, 768)
-                        let th = min(Double(widget.rows + 1) * max(widget.fontSize * 1.45, 16) * backingScale, max(1, w.height * backingScale))
+                        let tw = min(w.width, 780) * backingScale
+                        let th = min(Double(widget.rows + 1) * max(widget.fontSize * 1.55, 16) + 22, max(1, w.height)) * backingScale
                         let stride = ((Int(ceil(max(1, tw))) * 4 + 63) / 64) * 64
                         resources.ownedRasterBytes += stride * Int(ceil(max(1, th))) * 2
                     case .arc:
@@ -534,16 +550,22 @@ public enum PackCompiler {
                     case .segments:
                         resources.expandedLayers += widget.columns
                     case .matrix:
-                        resources.expandedLayers += widget.columns * widget.rows
+                        resources.expandedLayers += 1
+                        let rawPx = max(1.0, w.width * w.height * backingScale * backingScale)
+                        let mScale = rawPx > 380_000 ? max(0.25, backingScale * sqrt(380_000 / rawPx)) : backingScale
+                        let mw = max(1, Int(ceil(w.width * mScale)))
+                        let mh = max(1, Int(ceil(w.height * mScale)))
+                        let stride = ((mw * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * mh * 2
                     case .hazard:
                         resources.expandedLayers += 2
                     }
 
                     guard resources.expandedLayers <= 1500,
-                          resources.plotTexels <= 512_000,
+                          resources.plotTexels <= 1_200_000,
                           resources.shapeAreaPx <= 4_000_000,
-                          resources.ownedRasterBytes <= 8 * 1024 * 1024 else {
-                        throw PackValidationError("Resource budget exceeded in panel '\(panel.id)'")
+                          resources.ownedRasterBytes <= 24 * 1024 * 1024 else {
+                        throw PackValidationError("Resource budget exceeded in panel '\(panel.id)' (layers=\(resources.expandedLayers), texels=\(resources.plotTexels), shapePx=\(resources.shapeAreaPx), raster=\(formatBytes(Double(resources.ownedRasterBytes))))")
                     }
                 }
                 placed.append(PlacedPanel(panel: panel, rect: frame, widgets: widgets))

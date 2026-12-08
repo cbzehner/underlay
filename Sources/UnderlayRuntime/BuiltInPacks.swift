@@ -16,71 +16,70 @@ public enum BuiltInPacks {
         Source(
             id: "ricer",
             name: "Ricer TUI",
-            description: "Full-desktop btop-style 4-pane wall + Waybar compact strip",
+            description: "Calm instrument-grade 4-pane desktop telemetry + compact strip",
             json5: """
             {
-              // Ricer TUI: native homage to btop-wall & idle-toes
+              // Ricer TUI: quiet neutral chrome, crisp waveforms, labeled cores & ledger processes
               schemaVersion: 1,
               id: 'ricer',
               name: 'Ricer TUI',
-              description: 'Full-desktop btop-style 4-pane wall + Waybar compact strip',
+              description: 'Calm instrument-grade 4-pane desktop telemetry + compact strip',
               tokens: {
-                bg: '#0c0e139c',
-                ink: '#eef1f6ff',
-                green: '#7fe173ff',
-                amber: '#ffc66dff',
-                blue: '#5eb7f7ff',
-                purple: '#f680ffff',
-                coral: '#f07070ff',
-                borderGreen: '#7fe17366',
-                borderAmber: '#ffc66d66',
-                borderBlue: '#5eb7f766',
-                borderPurple: '#f680ff66',
+                bg: '#0b0d12c6',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff1e',
               },
               panels: {
                 cpu: {
-                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$borderGreen', accent: '$green',
-                  cornerRadius: 6, inset: 12, gap: 8, stack: 'v',
+                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 10, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'CPU {cpu.total:pct0}   USR {cpu.user:pct0}  SYS {cpu.system:pct0}  LOAD {host.load1m:float2}', color: '$ink', fontSize: 16, size: '26pt' },
-                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 84, rows: 36, color: '$green', secondaryColor: '$amber', size: '3fr' },
-                    { kind: 'matrix', bind: 'cpu.cores', columns: 12, rows: 1, color: '$green', secondaryColor: '$coral', size: '18pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · USR {cpu.user:pct0} · SYS {cpu.system:pct0} · LOAD {host.load1m:float2}', color: '$ink', fontSize: 16, size: '24pt' },
+                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 120, rows: 48, color: '$green', secondaryColor: '$amber', size: '3fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
                   ],
                 },
                 mem: {
-                  title: 'MEM', chrome: 'box', scrim: '$bg', border: '$borderAmber', accent: '$amber',
-                  cornerRadius: 6, inset: 12, gap: 6, stack: 'v',
+                  title: 'MEM', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'MEM {memory.usedFraction:pct0}  {memory.pressure:state}', color: '$ink', fontSize: 15, size: '24pt' },
-                    { kind: 'text', text: 'APP {memory.appBytes:gib1}  WIR {memory.wiredBytes:gib1}  CMP {memory.compressedBytes:gib1}  SWP {memory.swapUsedBytes:gib1}', color: '$amber', fontSize: 10.5, size: '18pt' },
-                    { kind: 'segments', bind: 'memory.segments', columns: 28, color: '$amber', secondaryColor: '$blue', size: '14pt' },
-                    { kind: 'dotPlot', bind: 'memory.history', style: 'braille', columns: 56, rows: 28, color: '$amber', secondaryColor: '$coral', size: '2fr' },
+                    { kind: 'text', text: 'MEMORY {memory.usedFraction:pct0}\\t{memory.pressure:state}', color: '$ink', fontSize: 15, size: '22pt' },
+                    { kind: 'text', text: 'APP {memory.appBytes:gib1} · WIR {memory.wiredBytes:gib1} · CMP {memory.compressedBytes:gib1} · SWP {memory.swapUsedBytes:gib1}', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'segments', bind: 'memory.segments', columns: 28, color: '$slate', secondaryColor: '$sky', size: '12pt' },
+                    { kind: 'trace', bind: 'memory.history', style: 'line', columns: 120, rows: 32, color: '$slate', size: '2fr' },
                   ],
                 },
                 net: {
-                  title: 'NET', chrome: 'box', scrim: '$bg', border: '$borderBlue', accent: '$blue',
-                  cornerRadius: 6, inset: 12, gap: 6, stack: 'v',
+                  title: 'NET', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'NET {network.interface:str}  DN {network.rxRate:rate}  UP {network.txRate:rate}', color: '$ink', fontSize: 13.5, size: '22pt' },
-                    { kind: 'dotPlot', bind: ['network.rxHistory', 'network.txHistory'], style: 'mirror', columns: 56, rows: 32, color: '$blue', secondaryColor: '$purple', size: '1fr' },
+                    { kind: 'text', text: 'NETWORK {network.interface:str}\\tDN {network.rxRate:rate} · UP {network.txRate:rate}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'dotPlot', bind: ['network.rxHistory', 'network.txHistory'], style: 'mirror', columns: 120, rows: 40, color: '$sky', secondaryColor: '$violet', size: '1fr' },
                   ],
                 },
                 proc: {
-                  title: 'PROC', chrome: 'box', scrim: '$bg', border: '$borderPurple', accent: '$purple',
-                  cornerRadius: 6, inset: 12, gap: 6, stack: 'v',
+                  title: 'PROC', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$ink',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'TOP PROCESSES', color: '$purple', fontSize: 13.5, size: '22pt' },
+                    { kind: 'text', text: 'PROCESSES\\t{cpu.coreCount:int} CORES', color: '$ink', fontSize: 14, size: '22pt' },
                     { kind: 'table', bind: 'proc.topCpu', rows: 10, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
                   ],
                 },
                 strip: {
-                  chrome: 'box', scrim: '#101216d6', border: '$borderBlue', accent: '$green',
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$green',
                   cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
                   widgets: [
                     { kind: 'text', text: 'CPU {cpu.total:pct0}', color: '$green', fontSize: 12, size: '78pt' },
                     { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 64, rows: 16, color: '$green', secondaryColor: '$amber', size: '84pt' },
-                    { kind: 'text', text: 'MEM {memory.usedFraction:pct0} {memory.pressure:state}', color: '$amber', fontSize: 12, size: '126pt' },
-                    { kind: 'text', text: '{network.interface:str} DN {network.rxRate:rate} UP {network.txRate:rate}', color: '$blue', fontSize: 11.5, size: '1fr' },
+                    { kind: 'text', text: 'MEM {memory.usedFraction:pct0} {memory.pressure:state}', color: '$slate', fontSize: 12, size: '126pt' },
+                    { kind: 'text', text: '{network.interface:str} DN {network.rxRate:rate} UP {network.txRate:rate}', color: '$sky', fontSize: 11.5, size: '1fr' },
                   ],
                 },
               },
@@ -88,7 +87,7 @@ public enum BuiltInPacks {
                 full: {
                   regions: [{
                     anchor: 'fill', inset: 14, gap: 10,
-                    cols: ['1fr', '1fr', '1.2fr'], rows: ['1.15fr', '1fr'],
+                    cols: ['0.95fr', '0.95fr', '1.35fr'], rows: ['1.15fr', '1fr'],
                     cells: [
                       { panel: 'cpu', cell: [0, 0, 3, 1] },
                       { panel: 'mem', cell: [0, 1, 1, 1] },
@@ -576,34 +575,34 @@ public enum BuiltInPacks {
               panels: {
                 scopeCpu: {
                   title: 'CH.01 // CPU', chrome: 'box', scrim: '$bg', border: '$edge', accent: '$orange',
-                  cornerRadius: 2, inset: 12, gap: 6, stack: 'v',
+                  cornerRadius: 2, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'CH.01 // CPU {cpu.total:pct0}   USR {cpu.user:pct0}   SYS {cpu.system:pct0}', color: '$ivory', fontSize: 12, size: '20pt' },
+                    { kind: 'text', text: 'CH.01 // CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · USR {cpu.user:pct0} · SYS {cpu.system:pct0}', color: '$ivory', fontSize: 13, size: '22pt' },
                     { kind: 'trace', bind: 'cpu.history', style: 'line', columns: 160, rows: 48, color: '$orange', lineWidth: 2, size: '1fr' },
                   ],
                 },
                 coreBank: {
                   title: 'CORE MATRIX', chrome: 'box', scrim: '$bg', border: '$edge', accent: '$emerald',
-                  cornerRadius: 2, inset: 12, gap: 6, stack: 'v',
+                  cornerRadius: 2, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'CORE MATRIX // {memory.pressure:state}', color: '$emerald', fontSize: 11.5, size: '18pt' },
-                    { kind: 'matrix', bind: 'cpu.cores', columns: 4, rows: 3, color: '$emerald', secondaryColor: '$orange', size: '1fr' },
+                    { kind: 'text', text: 'CORE MATRIX\\t{memory.pressure:state}', color: '$emerald', fontSize: 12.5, size: '20pt' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 4, rows: 4, color: '$emerald', secondaryColor: '$orange', size: '1fr' },
                   ],
                 },
                 scopeNet: {
                   title: 'CH.02 // MEM & BUS', chrome: 'box', scrim: '$bg', border: '$edge', accent: '$emerald',
-                  cornerRadius: 2, inset: 12, gap: 6, stack: 'v',
+                  cornerRadius: 2, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'MEM {memory.usedFraction:pct0}  APP {memory.appBytes:gib1}  WIR {memory.wiredBytes:gib1}', color: '$ivory', fontSize: 11.5, size: '18pt' },
+                    { kind: 'text', text: 'MEM {memory.usedFraction:pct0}\\tAPP {memory.appBytes:gib1} · WIR {memory.wiredBytes:gib1}', color: '$ivory', fontSize: 12.5, size: '20pt' },
                     { kind: 'trace', bind: 'network.rxHistory', style: 'line', columns: 140, rows: 40, color: '$emerald', lineWidth: 2, size: '1fr' },
-                    { kind: 'text', text: '{network.interface:str}  RX {network.rxRate:rate}  TX {network.txRate:rate}', color: '$emerald', fontSize: 10.5, size: '16pt' },
+                    { kind: 'text', text: '{network.interface:str}\\tRX {network.rxRate:rate} · TX {network.txRate:rate}', color: '$emerald', fontSize: 11, size: '18pt' },
                   ],
                 },
                 dossier: {
                   title: 'DOSSIER // PROC', chrome: 'box', scrim: '$bg', border: '$edge', accent: '$orange',
-                  cornerRadius: 2, inset: 12, gap: 6, stack: 'v',
+                  cornerRadius: 2, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: 'ACTIVE PROCESSES', color: '$orange', fontSize: 11.5, size: '18pt' },
+                    { kind: 'text', text: 'ACTIVE PROCESSES\\t{cpu.coreCount:int} CORES', color: '$orange', fontSize: 12.5, size: '20pt' },
                     { kind: 'table', bind: 'proc.topCpu', rows: 8, color: '$ivory', secondaryColor: '$orange', fontSize: 11, size: '1fr' },
                   ],
                 },

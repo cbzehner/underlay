@@ -48,6 +48,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
             var simMode = PackMode.full
             var overrides: [MetricID: MetricValue] = [
                 .cpuTotal: .number(0.24), .cpuUser: .number(0.18), .cpuSystem: .number(0.06),
+                .cpuCoreCount: .number(16), .cpuBusyCores: .number(3.84),
                 .memoryUsedFraction: .number(0.68), .memoryAppBytes: .number(21.4 * 1_073_741_824),
                 .memoryWiredBytes: .number(8.6 * 1_073_741_824), .memoryCompressedBytes: .number(13.8 * 1_073_741_824),
                 .memorySwapUsedBytes: .number(2.1 * 1_073_741_824), .networkRxRate: .number(420 * 1024),

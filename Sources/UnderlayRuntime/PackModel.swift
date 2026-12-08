@@ -12,7 +12,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
 
 public enum MetricID: String, CaseIterable, Codable, Sendable {
-    case cpuTotal = "cpu.total", cpuUser = "cpu.user", cpuSystem = "cpu.system"
+    case cpuTotal = "cpu.total", cpuUser = "cpu.user", cpuSystem = "cpu.system", cpuCoreCount = "cpu.coreCount", cpuBusyCores = "cpu.busyCores"
     case memoryUsedFraction = "memory.usedFraction", memoryUsedBytes = "memory.usedBytes", memoryTotalBytes = "memory.totalBytes"
     case memoryAppBytes = "memory.appBytes", memoryWiredBytes = "memory.wiredBytes", memoryCompressedBytes = "memory.compressedBytes", memorySwapUsedBytes = "memory.swapUsedBytes"
     case networkRxRate = "network.rxRate", networkTxRate = "network.txRate", networkInterface = "network.interface"
@@ -47,6 +47,8 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .cpuTotal: return "Aggregate CPU busy fraction (0..1)"
         case .cpuUser: return "User-space CPU fraction (0..1)"
         case .cpuSystem: return "Kernel/system CPU fraction (0..1)"
+        case .cpuCoreCount: return "Logical CPU core count"
+        case .cpuBusyCores: return "Aggregate busy core-equivalents"
         case .memoryUsedFraction: return "Used memory fraction (0..1)"
         case .memoryUsedBytes: return "Used memory bytes"
         case .memoryTotalBytes: return "Total physical RAM bytes"

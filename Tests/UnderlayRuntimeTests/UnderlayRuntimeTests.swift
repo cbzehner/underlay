@@ -123,9 +123,9 @@ import Testing
                         #expect(!plan.requiredGroups.contains(.processes), "Compact \(source.id) should not require process scanning")
                     }
                     #expect(plan.resources.expandedLayers <= 1500)
-                    #expect(plan.resources.plotTexels <= 512_000)
+                    #expect(plan.resources.plotTexels <= 1_200_000)
                     #expect(plan.resources.shapeAreaPx <= 4_000_000)
-                    #expect(plan.resources.ownedRasterBytes <= 8 * 1024 * 1024)
+                    #expect(plan.resources.ownedRasterBytes <= 24 * 1024 * 1024)
                 }
             }
         }
@@ -178,16 +178,18 @@ import Testing
     @Test func safeTemplates() throws {
         let template = try TextTemplate("%s %@ %n {cpu.total:pct0}")
         #expect(template.render { _ in .number(0.5) } == "%s %@ %n 50%")
+        let split = try TextTemplate("CPU {cpu.total:pct0}\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores")
+        #expect(split.render { $0 == .cpuTotal ? .number(0.25) : ($0 == .cpuBusyCores ? .number(4.0) : .number(16)) } == "CPU 25%\t4.0 of 16 cores")
         #expect(throws: PackValidationError.self) { try TextTemplate("{cpu.totl}") }
     }
 
     @Test func limits() throws {
         if case .success = PackCompiler.compile(data: Data(repeating: 32, count: 256 * 1024 + 1)) { Issue.record("Expected file size error") }
         let source = try #require(BuiltInPacks.all.first)
-        for text in [source.json5.replacingOccurrences(of: "columns: 84", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
+        for text in [source.json5.replacingOccurrences(of: "columns: 120", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
             if case .success = PackCompiler.compile(data: Data(text.utf8)) { Issue.record("Expected validation error") }
         }
-        let lowAlpha = source.json5.replacingOccurrences(of: "#eef1f6ff", with: "#eef1f640")
+        let lowAlpha = source.json5.replacingOccurrences(of: "#f2f4f8ff", with: "#f2f4f840")
         let pack = try PackCompiler.compile(data: Data(lowAlpha.utf8)).get(), fixture = PackCompiler.standardDisplayFixtures[0]
         #expect(throws: PackValidationError.self) { try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale) }
     }
@@ -203,7 +205,7 @@ import Testing
 
     @Test func contrastWarning() throws {
         let source = try #require(BuiltInPacks.all.first)
-        let text = source.json5.replacingOccurrences(of: "#eef1f6ff", with: "#181a1eff")
+        let text = source.json5.replacingOccurrences(of: "#f2f4f8ff", with: "#181a1eff")
         let pack = try PackCompiler.compile(data: Data(text.utf8)).get(), fixture = PackCompiler.standardDisplayFixtures[0]
         let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
         #expect(!plan.warnings.isEmpty)
