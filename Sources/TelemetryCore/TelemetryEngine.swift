@@ -5,28 +5,51 @@ public final class TelemetryEngine {
     private let processSampler: ProcessSampler?
     private var lastProcesses: ProcessSnapshot?
     private var lastPower: PowerSnapshot?
+    private var lastStorage: StorageSnapshot?
     private let maxGap: Double
     private let idleFloor: Double
     private var previousCPU: [CoreCPUTicks]?
     private var previousNetwork: (RawNetworkStats, UInt64)?
+    private var previousBlockDevices: ([UInt64: RawBlockDeviceStats], UInt64)?
+    private var cachedPurgeable: (bytes: UInt64, volumeUUID: String?, volumeName: String?)?
+    private var lastHeadroom: StorageHeadroomLevel?
     public private(set) var cpuHistory: RingBuffer<Double>
     public private(set) var memoryHistory: RingBuffer<Double>
     public private(set) var netRxHistory: RingBuffer<Double>
     public private(set) var netTxHistory: RingBuffer<Double>
     public private(set) var powerWattsHistory: RingBuffer<Double>
     public private(set) var powerSystemWattsHistory: RingBuffer<Double>
+    public private(set) var diskReadHistory: RingBuffer<Double>
+    public private(set) var diskWriteHistory: RingBuffer<Double>
     public private(set) var lastSnapshot: TelemetrySnapshot?
     public init(probe: SystemProbe, historyCapacity: Int = 120, maxSampleGapSeconds: Double = 60, networkIdleFloorBytesPerSec: Double = 1024, processSampler: ProcessSampler? = nil) {
         precondition(maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && networkIdleFloorBytesPerSec.isFinite && networkIdleFloorBytesPerSec >= 0)
         self.probe = probe; self.processSampler = processSampler; maxGap = maxSampleGapSeconds; idleFloor = networkIdleFloorBytesPerSec
         cpuHistory = RingBuffer(capacity: historyCapacity); memoryHistory = RingBuffer(capacity: historyCapacity); netRxHistory = RingBuffer(capacity: historyCapacity); netTxHistory = RingBuffer(capacity: historyCapacity)
         powerWattsHistory = RingBuffer(capacity: historyCapacity); powerSystemWattsHistory = RingBuffer(capacity: historyCapacity)
+        diskReadHistory = RingBuffer(capacity: historyCapacity); diskWriteHistory = RingBuffer(capacity: historyCapacity)
     }
     public func sample(at monotonicNs: UInt64, wallUnixSeconds: Double? = nil) -> TelemetrySnapshot {
         sample(at: monotonicNs, wallUnixSeconds: wallUnixSeconds, capabilities: [.coreFast, .perCore, .network])
     }
     public func resetProcessBaselines() { processSampler?.reset(); lastProcesses = nil }
     public func resetPowerBaselines() { lastPower = nil }
+    public func resetStorageBaselines() {
+        lastStorage = nil
+        previousBlockDevices = nil
+        cachedPurgeable = nil
+        lastHeadroom = nil
+    }
+    public func clearPurgeableCache() {
+        cachedPurgeable = nil
+        if var snap = lastStorage {
+            snap.purgeableBytes = nil
+            snap.nonPurgeableUsedBytes = snap.usedBytes
+            snap.availableBytes = snap.freeBytes
+            snap.availableFraction = snap.freeFraction
+            lastStorage = snap
+        }
+    }
     public func sample(
         at monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         capabilities: SampleCapabilities, isOnBattery: Bool = false
@@ -66,6 +89,176 @@ public final class TelemetryEngine {
            Double(monotonicNs - updated) / 1e9 > maxGap {
             cached.status.freshness = .stale
             power = cached
+        }
+        if capabilities.contains(.storage) {
+            if let rawStorage = raw.storage {
+                let spaceAvailable: Bool
+                var volumeName = cachedPurgeable?.volumeName ?? "Volume"
+                var volumeUUID: String?
+                var totalBytes: UInt64 = 0
+                var usedBytes: UInt64 = 0
+                var nonPurgeableUsedBytes: UInt64 = 0
+                var freeBytes: UInt64 = 0
+                var effectivePurgeable: UInt64?
+                var availableBytes: UInt64 = 0
+                var usedFraction = 0.0
+                var freeFraction = 0.0
+                var availableFraction = 0.0
+                var headroom: StorageHeadroomLevel?
+
+                if let sp = rawStorage.space, sp.totalBytes > 0 {
+                    spaceAvailable = true
+                    totalBytes = sp.totalBytes
+                    freeBytes = min(sp.freeBytes, sp.totalBytes)
+                    usedBytes = totalBytes - freeBytes
+                    volumeUUID = sp.volumeUUID ?? cachedPurgeable?.volumeUUID
+                    if let name = sp.volumeName, !name.isEmpty {
+                        volumeName = StorageProbeLogic.sanitize(name)
+                    }
+                    if let prevUUID = cachedPurgeable?.volumeUUID, let newUUID = sp.volumeUUID, prevUUID != newUUID {
+                        cachedPurgeable = nil
+                        lastHeadroom = nil
+                    }
+                    if capabilities.contains(.storagePurgeable) {
+                        if let p = sp.purgeableBytes {
+                            cachedPurgeable = (bytes: p, volumeUUID: sp.volumeUUID, volumeName: sp.volumeName)
+                        } else {
+                            // Failed purgeable refresh clears stale estimate so we never overstate headroom.
+                            cachedPurgeable = nil
+                        }
+                    }
+                    if let cachedP = cachedPurgeable?.bytes {
+                        let clampedP = min(cachedP, usedBytes)
+                        effectivePurgeable = clampedP
+                        nonPurgeableUsedBytes = usedBytes - clampedP
+                        availableBytes = min(totalBytes, freeBytes &+ clampedP)
+                    } else {
+                        effectivePurgeable = nil
+                        nonPurgeableUsedBytes = usedBytes
+                        availableBytes = freeBytes
+                    }
+                    usedFraction = min(1, max(0, Double(usedBytes) / Double(totalBytes)))
+                    freeFraction = min(1, max(0, Double(freeBytes) / Double(totalBytes)))
+                    availableFraction = min(1, max(0, Double(availableBytes) / Double(totalBytes)))
+                    headroom = StorageProbeLogic.evaluateHeadroom(freeBytes: freeBytes, totalBytes: totalBytes, previous: lastHeadroom)
+                    lastHeadroom = headroom
+                } else {
+                    spaceAvailable = false
+                    cachedPurgeable = nil
+                    lastHeadroom = nil
+                }
+
+                let ioAvailable: Bool
+                var isIOBaseline = true
+                var readRate = 0.0, writeRate = 0.0, readIOPS = 0.0, writeIOPS = 0.0
+                var deviceCount = 0
+                var primaryDeviceName = ""
+
+                if let devices = rawStorage.devices {
+                    ioAvailable = true
+                    deviceCount = devices.count
+                    if let internalDev = devices.first(where: { $0.isInternal && !$0.name.isEmpty }) {
+                        primaryDeviceName = internalDev.name
+                    } else if let anyNamed = devices.first(where: { !$0.name.isEmpty }) {
+                        primaryDeviceName = anyNamed.name
+                    }
+                    var currentMap: [UInt64: RawBlockDeviceStats] = [:]
+                    currentMap.reserveCapacity(devices.count)
+                    for d in devices { currentMap[d.entryID] = d }
+
+                    if let (prevMap, prevTime) = previousBlockDevices, monotonicNs > prevTime {
+                        let dt = Double(monotonicNs - prevTime) / 1e9
+                        if dt <= maxGap {
+                            var dReadBytes: UInt64 = 0, dWriteBytes: UInt64 = 0
+                            var dReadOps: UInt64 = 0, dWriteOps: UInt64 = 0
+                            var comparable = 0
+                            for (id, cur) in currentMap {
+                                guard let old = prevMap[id],
+                                      cur.readBytes >= old.readBytes,
+                                      cur.writeBytes >= old.writeBytes,
+                                      cur.readOps >= old.readOps,
+                                      cur.writeOps >= old.writeOps else {
+                                    continue
+                                }
+                                comparable += 1
+                                dReadBytes &+= (cur.readBytes - old.readBytes)
+                                dWriteBytes &+= (cur.writeBytes - old.writeBytes)
+                                dReadOps &+= (cur.readOps - old.readOps)
+                                dWriteOps &+= (cur.writeOps - old.writeOps)
+                            }
+                            if comparable > 0 || currentMap.isEmpty {
+                                isIOBaseline = false
+                                readRate = Double(dReadBytes) / dt
+                                writeRate = Double(dWriteBytes) / dt
+                                readIOPS = Double(dReadOps) / dt
+                                writeIOPS = Double(dWriteOps) / dt
+                            }
+                        }
+                    }
+                    previousBlockDevices = (currentMap, monotonicNs)
+                    if !isIOBaseline {
+                        diskReadHistory.append(readRate)
+                        diskWriteHistory.append(writeRate)
+                    }
+                } else {
+                    ioAvailable = false
+                    previousBlockDevices = nil
+                }
+
+                let freshness: SampleFreshness
+                if !ioAvailable && !spaceAvailable {
+                    freshness = .unavailable
+                } else if !spaceAvailable && isIOBaseline {
+                    freshness = .baseline
+                } else {
+                    freshness = .live
+                }
+                lastStorage = StorageSnapshot(
+                    volumeName: volumeName,
+                    volumeUUID: volumeUUID,
+                    totalBytes: totalBytes,
+                    usedBytes: usedBytes,
+                    nonPurgeableUsedBytes: nonPurgeableUsedBytes,
+                    freeBytes: freeBytes,
+                    purgeableBytes: effectivePurgeable,
+                    availableBytes: availableBytes,
+                    usedFraction: usedFraction,
+                    freeFraction: freeFraction,
+                    availableFraction: availableFraction,
+                    headroom: headroom,
+                    readBytesPerSec: readRate,
+                    writeBytesPerSec: writeRate,
+                    readIOPS: readIOPS,
+                    writeIOPS: writeIOPS,
+                    deviceCount: deviceCount,
+                    primaryDeviceName: primaryDeviceName,
+                    isIOBaseline: isIOBaseline,
+                    ioAvailable: ioAvailable,
+                    spaceAvailable: spaceAvailable,
+                    status: DomainStatus(freshness: freshness, updatedMonotonicNs: monotonicNs)
+                )
+            } else {
+                previousBlockDevices = nil
+                cachedPurgeable = nil
+                lastHeadroom = nil
+                lastStorage = StorageSnapshot(
+                    volumeName: "Volume",
+                    totalBytes: 0, usedBytes: 0, nonPurgeableUsedBytes: 0,
+                    freeBytes: 0, purgeableBytes: nil, availableBytes: 0,
+                    usedFraction: 0, freeFraction: 0, availableFraction: 0,
+                    headroom: nil, isIOBaseline: true, ioAvailable: false, spaceAvailable: false,
+                    status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: monotonicNs)
+                )
+            }
+        }
+        var storage = lastStorage
+        if !capabilities.contains(.storage), var cached = storage,
+           cached.status.freshness == .live,
+           let updated = cached.status.updatedMonotonicNs,
+           monotonicNs > updated,
+           Double(monotonicNs - updated) / 1e9 > maxGap {
+            cached.status.freshness = .stale
+            storage = cached
         }
         let sampleCPU = capabilities.contains(.coreFast) || capabilities.contains(.perCore)
         let cpu: CPUSnapshot
@@ -131,7 +324,7 @@ public final class TelemetryEngine {
         let snapshot = TelemetrySnapshot(
             monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds,
             cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host,
-            processes: processes, power: power
+            processes: processes, power: power, storage: storage
         )
         lastSnapshot = snapshot
         return snapshot

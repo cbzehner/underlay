@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 9)
+        #expect(BuiltInPacks.all.count == 10)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -239,7 +239,7 @@ import Testing
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PackStore(packsDirectory: dir.appendingPathComponent("packs"), sentinelDirectory: dir)
-        #expect(store.allDescriptors().count == 9)
+        #expect(store.allDescriptors().count == 10)
         let (dupID, url) = try store.duplicatePack(id: "ricer")
         #expect(dupID == "my-ricer")
         #expect(store.pack(id: dupID)?.isUserPack == true)
@@ -626,6 +626,117 @@ import Testing
         #expect(unavailAssertsFrame.resolveMetric(.powerSleepLockCount) == .unavailable)
         let unavailAssertsProj = TableProjector.project(widget: lockWidget, availableWidthPt: 480, frame: unavailAssertsFrame)
         #expect(unavailAssertsProj.statusMessage == "Sleep assertions unavailable" && unavailAssertsProj.statusTone == .warning)
+    }
+
+    @Test func forgePackStorageMetricsTopDiskAndHeadroomRules() throws {
+        let forgeSrc = try #require(BuiltInPacks.source(id: "forge"))
+        let forge = try PackCompiler.compile(data: Data(forgeSrc.json5.utf8)).get()
+        #expect(forge.requiredGroups.contains(.storage))
+        #expect(forge.requiredGroups.contains(.storagePurgeable))
+        #expect(forge.requiredGroups.contains(.processes))
+
+        // Validate forge across every standard display fixture and mode with zero warnings.
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: forge, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                if mode == .compact {
+                    #expect(!plan.requiredGroups.contains(.storagePurgeable), "Compact forge should not require CacheDelete purgeable XPC")
+                    #expect(!plan.requiredGroups.contains(.processes))
+                }
+            }
+        }
+
+        // GiB/s rate formatting for NVMe throughput.
+        #expect(formatRate(1_073_741_824 * 2.5) == "2.5 G/s")
+        #expect(formatRate(524_288_000) == "500.0 M/s")
+
+        // Validation rejects invalid headroom state and allows disk.headroomState on hazard widgets.
+        let badHeadroom = forgeSrc.json5.replacingOccurrences(of: "value: 'low'", with: "value: 'full'")
+        if case .failure(let err) = PackCompiler.compile(data: Data(badHeadroom.utf8)) {
+            #expect(err.message.contains("Invalid state 'full' for 'disk.headroomState'"))
+        } else { Issue.record("Expected invalid disk.headroomState error") }
+
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'disk-hz', name: 'Disk Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'disk.headroomState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 10), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let baselineDisk = StorageSnapshot(
+            volumeName: "Macintosh HD", totalBytes: 1_000 * giB, usedBytes: 980 * giB, nonPurgeableUsedBytes: 980 * giB,
+            freeBytes: 20 * giB, purgeableBytes: nil, availableBytes: 20 * giB,
+            usedFraction: 0.98, freeFraction: 0.02, availableFraction: 0.02,
+            headroom: .low, isIOBaseline: true, ioAvailable: true, spaceAvailable: true,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let baseFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, storage: baselineDisk),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        // Baseline I/O hides bogus zeros (.unavailable), unknown purgeable stays .unavailable, space metrics stay live.
+        #expect(baseFrame.resolveMetric(.diskReadRate) == .unavailable)
+        #expect(baseFrame.resolveMetric(.diskIops) == .unavailable)
+        #expect(baseFrame.resolveMetric(.diskPurgeableBytes) == .unavailable)
+        #expect(baseFrame.resolveMetric(.diskFreeBytes) == .number(Double(20 * giB)))
+        #expect(baseFrame.resolveMetric(.diskVolumeName) == .string("Macintosh HD"))
+        #expect(baseFrame.resolveMetric(.diskHeadroomState) == .state("LOW"))
+
+        let writer = ProcessRow(key: ProcessKey(pid: 700, startAbstime: 50), name: "swift-frontend", cpuPercent: 80, footprintBytes: 512 * 1_048_576, diskReadBytesPerSec: 25_000_000, diskWriteBytesPerSec: 120_000_000)
+        let procs = ProcessSnapshot(
+            topCpu: [writer], topMem: [writer], deniedCount: 15, otherCpuPercent: 0, isBaseline: false,
+            topDisk: [writer], observedCount: 1,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 2_000, coverage: SampleCoverage(observedCount: 1, deniedCount: 15))
+        )
+        let liveDisk = StorageSnapshot(
+            volumeName: "Macintosh HD", totalBytes: 1_000 * giB, usedBytes: 992 * giB, nonPurgeableUsedBytes: 960 * giB,
+            freeBytes: 8 * giB, purgeableBytes: 32 * giB, availableBytes: 40 * giB,
+            usedFraction: 0.992, freeFraction: 0.008, availableFraction: 0.04,
+            headroom: .critical, readBytesPerSec: 250_000_000, writeBytesPerSec: 150_000_000,
+            readIOPS: 4_000, writeIOPS: 2_500, deviceCount: 1, primaryDeviceName: "APPLE SSD",
+            isIOBaseline: false, ioAvailable: true, spaceAvailable: true,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 2_000)
+        )
+        let liveFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 2_000, cpu: cpu, memory: mem, network: net, quantized: quant, processes: procs, storage: liveDisk),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [],
+            diskReadHistory: [250_000_000], diskWriteHistory: [150_000_000], packError: nil
+        )
+        #expect(liveFrame.resolveMetric(.diskReadRate) == .number(250_000_000))
+        #expect(liveFrame.resolveMetric(.diskIops) == .number(6_500))
+        #expect(liveFrame.resolveMetric(.diskPurgeableBytes) == .number(Double(32 * giB)))
+        #expect(liveFrame.resolveMetric(.diskAvailableBytes) == .number(Double(40 * giB)))
+        #expect(liveFrame.resolveSeries(.diskReadHistory) == [250_000_000])
+        #expect(liveFrame.resolveSeries(.diskWriteHistory) == [150_000_000])
+
+        let topDiskWidget = try #require(forge.panels["topDisk"]?.widgets.first { $0.kind == .table })
+        let diskProj = TableProjector.project(widget: topDiskWidget, availableWidthPt: 480, frame: liveFrame)
+        #expect(diskProj.rows.count == 1)
+        #expect(diskProj.rows[0].cells[0].text == "swift-frontend")
+        #expect(diskProj.rows[0].cells[1].tone == .warning)
+        #expect(diskProj.rows[0].cells[2].tone == .critical)
+
+        // Empty topDisk shows honest user-process disk I/O status.
+        let emptyProcs = ProcessSnapshot(topCpu: [], topMem: [], deniedCount: 10, otherCpuPercent: nil, isBaseline: false, topDisk: [], observedCount: 2, status: DomainStatus(freshness: .live, updatedMonotonicNs: 3_000))
+        let emptyFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 3_000, cpu: cpu, memory: mem, network: net, quantized: quant, processes: emptyProcs), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        let emptyProj = TableProjector.project(widget: topDiskWidget, availableWidthPt: 480, frame: emptyFrame)
+        #expect(emptyProj.rows.isEmpty && emptyProj.statusMessage == "0 user-process disk I/O observed")
+
+        // Forge rules escalate apfs panel to amber on LOW and hazard on CRITICAL.
+        let eval = RuleEvaluator()
+        let rLow = eval.evaluate(rules: forge.rules, sampleMonotonicNs: 1_000) { baseFrame.resolveMetric($0) }
+        #expect(rLow.perPanel["apfs"]?.chrome == nil && rLow.perPanel["apfs"]?.accent != nil)
+        let rCrit = eval.evaluate(rules: forge.rules, sampleMonotonicNs: 2_000) { liveFrame.resolveMetric($0) }
+        #expect(rCrit.perPanel["apfs"]?.chrome == .hazard)
     }
 
     @Test func multiDisplayAggregateResourceBudget() throws {

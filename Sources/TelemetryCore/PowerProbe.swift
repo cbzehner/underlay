@@ -12,7 +12,7 @@ public enum PowerProbeLogic {
             return .hardSystem
         case "PreventUserIdleSystemSleep", "NoIdleSleepAssertion":
             return .system
-        case "PreventDiskSleep":
+        case "PreventDiskSleep", "PreventDiskIdle":
             return .disk
         default:
             return nil
@@ -114,7 +114,16 @@ public enum PowerProbeLogic {
 }
 
 public enum DarwinPowerProbe {
+    private static let registerThermalObserverOnce: Void = {
+        _ = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in }
+    }()
+
     public static func readRawPower() -> RawPowerStats {
+        _ = registerThermalObserverOnce
         let thermal: ThermalLevel
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: thermal = .nominal
@@ -287,8 +296,13 @@ public enum DarwinPowerProbe {
 
     private static func readSleepAssertions() -> [RawSleepAssertion]? {
         var unmanaged: Unmanaged<CFDictionary>?
-        guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess,
-              let dict = unmanaged?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else {
+        guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess else {
+            return nil
+        }
+        guard let cfDict = unmanaged?.takeRetainedValue() else {
+            return []
+        }
+        guard let dict = cfDict as? [NSNumber: [[String: Any]]] else {
             return nil
         }
         var result: [RawSleepAssertion] = []

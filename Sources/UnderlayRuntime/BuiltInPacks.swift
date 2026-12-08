@@ -892,5 +892,124 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "forge",
+            name: "Storage Forge",
+            description: "Physical disk I/O mirror waveform, APFS free vs purgeable headroom, and process disk ledger",
+            json5: """
+            {
+              // Storage Forge: Physical disk R/W mirror trace, APFS space reality, and process disk I/O
+              schemaVersion: 1,
+              id: 'forge',
+              name: 'Storage Forge',
+              description: 'Physical disk I/O mirror waveform, APFS free vs purgeable headroom, and process disk ledger',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                diskIo: {
+                  title: 'PHYSICAL DISK I/O', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'DISK I/O · R {disk.readRate:rate} · W {disk.writeRate:rate}\\tIOPS {disk.iops:perSec} (R {disk.readIops:perSec} / W {disk.writeIops:perSec})', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'trace', bind: ['disk.readHistory', 'disk.writeHistory'], style: 'mirror', columns: 120, rows: 40, color: '$sky', secondaryColor: '$amber', size: '1fr' },
+                  ],
+                },
+                apfs: {
+                  title: 'APFS SPACE', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: '{disk.volumeName:str} · {disk.freeBytes:bytes} FREE\\t{disk.headroomState:state} · {disk.usedFraction:pct0} USED', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'AVAIL {disk.availableBytes:bytes} · PURGE {disk.purgeableBytes:bytes} · USED {disk.usedBytes:bytes} / {disk.totalBytes:bytes}', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'segments', bind: 'disk.segments', columns: 28, color: '$slate', secondaryColor: '$amber', size: '14pt' },
+                    { kind: 'text', text: 'MEMORY {memory.usedFraction:pct0} · {memory.pressure:state}\\tAPP {memory.appBytes:gib1} · SWP {memory.swapUsedBytes:gib1}', color: '$ink', fontSize: 12.5, size: '20pt' },
+                    { kind: 'segments', bind: 'memory.segments', columns: 28, color: '$slate', secondaryColor: '$sky', size: '12pt' },
+                  ],
+                },
+                topDisk: {
+                  title: 'PROCESS DISK I/O', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$amber',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'PROCESS DISK I/O\\t{proc.deniedCount:int} RESTRICTED', color: '$ink', fontSize: 14, size: '22pt' },
+                    {
+                      kind: 'table', bind: 'proc.topDisk', rows: 8, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr',
+                      columns: [
+                        { field: 'name', label: 'PROCESS', width: '1fr' },
+                        { field: 'diskRead', label: 'RD/s', align: 'trailing', width: '68pt' },
+                        { field: 'diskWrite', label: 'WR/s', align: 'trailing', width: '68pt' },
+                        { field: 'mem', label: 'MEM', align: 'trailing', width: '54pt' },
+                      ],
+                    },
+                  ],
+                },
+                cpu: {
+                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · LOAD {host.load1m:float2}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 120, rows: 36, color: '$green', secondaryColor: '$amber', size: '2fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$sky',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'DISK R {disk.readRate:rate} W {disk.writeRate:rate}', color: '$sky', fontSize: 11.5, size: '215pt' },
+                    { kind: 'text', text: 'FREE {disk.freeBytes:bytes} ({disk.headroomState:state})', color: '$ink', fontSize: 11.5, size: '165pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0} · MEM {memory.usedFraction:pct0}', color: '$green', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.2fr', '1fr'], rows: ['1fr', '1.1fr'],
+                    cells: [
+                      { panel: 'diskIo', cell: [0, 0, 1, 1] },
+                      { panel: 'apfs', cell: [1, 0, 1, 1] },
+                      { panel: 'topDisk', cell: [0, 1, 1, 1] },
+                      { panel: 'cpu', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1fr', '1fr', '1.1fr', '1fr'],
+                    cells: [
+                      { panel: 'diskIo', cell: [0, 0, 1, 1] },
+                      { panel: 'apfs', cell: [0, 1, 1, 1] },
+                      { panel: 'topDisk', cell: [0, 2, 1, 1] },
+                      { panel: 'cpu', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 560, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'apfs', metric: 'disk.headroomState', op: 'eq', value: 'low', holdTicks: 1, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'apfs', metric: 'disk.headroomState', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'apfs', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral' } },
+                { scope: 'cpu', metric: 'cpu.total', op: 'gt', value: 0.80, clearValue: 0.70, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

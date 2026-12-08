@@ -84,6 +84,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var budgetSkippedDisplays = 0
     private let capLock = NSLock()
     private var _activeCapabilities: SampleCapabilities = [.coreFast, .perCore, .network]
+    // Owned exclusively by `tickQueue` for coalesced CacheDelete purgeable refresh cadence.
+    private var purgeableNextDueNs: UInt64 = 0
+    private var lastPurgeableRunNs: UInt64 = 0
+    private var lastPurgeableFreeBytes: UInt64?
 
     private func getActiveCapabilities() -> SampleCapabilities {
         capLock.lock(); defer { capLock.unlock() }
@@ -138,6 +142,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         distributed.addObserver(self, selector: #selector(unlocked), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(powerModeChanged), name: .NSProcessInfoPowerStateDidChange, object: nil)
+        center.addObserver(self, selector: #selector(thermalStateChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         center.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(occlusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
 
@@ -187,14 +192,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func updatePower() { state.isOnBattery = readIsOnBattery(); reschedule() }
     @objc func sleeping() { state.isSleeping = true; reschedule() }
-    @objc func waking() { state.isSleeping = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines(); self?.engine.resetPowerBaselines() }; reschedule() }
+    @objc func waking() {
+        state.isSleeping = false
+        tickQueue.async { [weak self] in
+            self?.engine.resetProcessBaselines()
+            self?.engine.resetPowerBaselines()
+            self?.engine.resetStorageBaselines()
+            self?.purgeableNextDueNs = 0
+            self?.lastPurgeableRunNs = 0
+            self?.lastPurgeableFreeBytes = nil
+        }
+        reschedule()
+    }
     @objc func locked() { state.isScreenLocked = true; reschedule() }
-    @objc func unlocked() { state.isScreenLocked = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines(); self?.engine.resetPowerBaselines() }; reschedule() }
+    @objc func unlocked() {
+        state.isScreenLocked = false
+        tickQueue.async { [weak self] in
+            self?.engine.resetProcessBaselines()
+            self?.engine.resetPowerBaselines()
+            self?.engine.resetStorageBaselines()
+            self?.purgeableNextDueNs = 0
+            self?.lastPurgeableRunNs = 0
+            self?.lastPurgeableFreeBytes = nil
+        }
+        reschedule()
+    }
     @objc func powerModeChanged() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.state.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
             self.reschedule()
+        }
+    }
+    @objc func thermalStateChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.getActiveCapabilities().contains(.power),
+                  case .active = PowerPolicy.decide(state: self.state, config: self.config) else { return }
+            let gen = self.generation
+            let onBattery = self.state.isOnBattery
+            self.tickQueue.async { [weak self] in
+                self?.emitSample(runProcNow: false, allowPurgeable: false, gen: gen, onBattery: onBattery)
+            }
         }
     }
     @objc func screensChanged() {
@@ -221,6 +260,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.network) { caps.insert(.network) }
             if g.contains(.processes) { caps.insert(.processes) }
             if g.contains(.power) { caps.insert(.power) }
+            if g.contains(.storage) { caps.insert(.storage) }
+            if g.contains(.storagePurgeable) { caps.insert(.storage); caps.insert(.storagePurgeable) }
         }
         let prev = setActiveCapabilities(caps)
         if prev.contains(.processes) && !caps.contains(.processes) {
@@ -230,6 +271,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if prev.contains(.power) && !caps.contains(.power) {
             clearStalePowerSnapshot()
             tickQueue.async { [weak self] in self?.engine.resetPowerBaselines() }
+        }
+        if prev.contains(.storage) && !caps.contains(.storage) {
+            clearStaleStorageSnapshot()
+            tickQueue.async { [weak self] in
+                self?.engine.resetStorageBaselines()
+                self?.purgeableNextDueNs = 0
+                self?.lastPurgeableRunNs = 0
+                self?.lastPurgeableFreeBytes = nil
+            }
+        } else if prev.contains(.storagePurgeable) && !caps.contains(.storagePurgeable) {
+            tickQueue.async { [weak self] in
+                self?.engine.clearPurgeableCache()
+                self?.purgeableNextDueNs = 0
+                self?.lastPurgeableRunNs = 0
+                self?.lastPurgeableFreeBytes = nil
+            }
+        } else if !prev.contains(.storagePurgeable) && caps.contains(.storagePurgeable) {
+            tickQueue.async { [weak self] in
+                self?.purgeableNextDueNs = 0
+            }
         }
     }
 
@@ -242,6 +303,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -257,6 +319,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+    }
+
+    private func clearStaleStorageSnapshot() {
+        if let existing = lastFrame, existing.snapshot.storage != nil {
+            var snap = existing.snapshot
+            snap.storage = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -352,6 +430,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -392,19 +471,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cpuHistory: frame.cpuHistory, memoryHistory: frame.memoryHistory,
             netRxHistory: frame.netRxHistory, netTxHistory: frame.netTxHistory,
             powerWattsHistory: frame.powerWattsHistory, powerSystemWattsHistory: frame.powerSystemWattsHistory,
+            diskReadHistory: frame.diskReadHistory, diskWriteHistory: frame.diskWriteHistory,
             packError: frame.packError, ignoredProcessKeys: ignoredRunaways
         )
     }
 
-    private func emitSample(runProcNow: Bool, gen: Int, onBattery: Bool) {
+    private func emitSample(runProcNow: Bool, allowPurgeable: Bool = true, gen: Int, onBattery: Bool) {
         var caps = getActiveCapabilities()
         if !runProcNow { caps.remove(.processes) }
+        let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+        var ranPurgeable = false
+        if caps.contains(.storagePurgeable) {
+            if allowPurgeable && caps.contains(.storage) && (purgeableNextDueNs == 0 || nowNs >= purgeableNextDueNs) {
+                ranPurgeable = true
+            } else {
+                caps.remove(.storagePurgeable)
+            }
+        }
         let snapshot = engine.sample(
-            at: DarwinSystemProbe.monotonicContinuousNanoseconds(),
+            at: nowNs,
             wallUnixSeconds: Date().timeIntervalSince1970,
             capabilities: caps,
             isOnBattery: onBattery
         )
+        if ranPurgeable {
+            let cadenceNs: UInt64 = onBattery ? 120_000_000_000 : 60_000_000_000
+            lastPurgeableRunNs = nowNs
+            purgeableNextDueNs = nowNs &+ cadenceNs
+            lastPurgeableFreeBytes = (snapshot.storage?.spaceAvailable == true) ? snapshot.storage?.freeBytes : nil
+        } else if let prevFree = lastPurgeableFreeBytes, let st = snapshot.storage, st.spaceAvailable, st.totalBytes > 0 {
+            let delta = st.freeBytes > prevFree ? (st.freeBytes - prevFree) : (prevFree - st.freeBytes)
+            let triggerBytes = min(UInt64(1_073_741_824), max(UInt64(64 * 1_048_576), st.totalBytes / 100))
+            if delta >= triggerBytes {
+                // Bound delta-triggered CacheDelete refreshes to at most once per 10 seconds during sustained writes.
+                let minDue = lastPurgeableRunNs &+ 10_000_000_000
+                purgeableNextDueNs = min(purgeableNextDueNs, minDue)
+            }
+        }
         let rawFrame = RenderFrame(
             snapshot: snapshot,
             cpuHistory: engine.cpuHistory.orderedElements(),
@@ -413,6 +516,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             netTxHistory: engine.netTxHistory.orderedElements(),
             powerWattsHistory: engine.powerWattsHistory.orderedElements(),
             powerSystemWattsHistory: engine.powerSystemWattsHistory.orderedElements(),
+            diskReadHistory: engine.diskReadHistory.orderedElements(),
+            diskWriteHistory: engine.diskWriteHistory.orderedElements(),
             packError: packStore.lastErrorSummary()
         )
         DispatchQueue.main.async { [weak self] in
@@ -439,6 +544,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard case let .active(interval, leeway) = next else {
             clearStaleProcessSnapshot()
             clearStalePowerSnapshot()
+            clearStaleStorageSnapshot()
             return
         }
         let gen = generation
@@ -451,12 +557,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             let runProcNow = (tickIndex == 0 || tickIndex % procMod == 0)
             tickIndex += 1
-            self.emitSample(runProcNow: runProcNow, gen: gen, onBattery: onBattery)
+            self.emitSample(runProcNow: runProcNow, allowPurgeable: true, gen: gen, onBattery: onBattery)
         }
         self.timer = timer; timer.resume()
-        // Follow initial baseline with a quick 400ms delta so CPU, NET, and PROC populate immediately.
+        // Follow initial baseline with a quick 400ms delta so CPU, NET, DISK, and PROC populate immediately without duplicating CacheDelete XPC.
         let burst = DispatchWorkItem { [weak self] in
-            self?.emitSample(runProcNow: true, gen: gen, onBattery: onBattery)
+            self?.emitSample(runProcNow: true, allowPurgeable: false, gen: gen, onBattery: onBattery)
         }
         self.initialBurstWork = burst
         tickQueue.asyncAfter(deadline: .now() + .milliseconds(400), execute: burst)

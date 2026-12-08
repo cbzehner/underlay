@@ -26,6 +26,7 @@ public struct TelemetryFrame: Sendable {
     public let snapshot: TelemetrySnapshot
     public let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
     public let powerWattsHistory, powerSystemWattsHistory: [Double]
+    public let diskReadHistory, diskWriteHistory: [Double]
     public let packError: String?
     public let ignoredProcessKeys: Set<ProcessKey>
 
@@ -33,12 +34,14 @@ public struct TelemetryFrame: Sendable {
         snapshot: TelemetrySnapshot,
         cpuHistory: [Double], memoryHistory: [Double], netRxHistory: [Double], netTxHistory: [Double],
         powerWattsHistory: [Double] = [], powerSystemWattsHistory: [Double] = [],
+        diskReadHistory: [Double] = [], diskWriteHistory: [Double] = [],
         packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
     ) {
         self.snapshot = snapshot
         self.cpuHistory = cpuHistory; self.memoryHistory = memoryHistory
         self.netRxHistory = netRxHistory; self.netTxHistory = netTxHistory
         self.powerWattsHistory = powerWattsHistory; self.powerSystemWattsHistory = powerSystemWattsHistory
+        self.diskReadHistory = diskReadHistory; self.diskWriteHistory = diskWriteHistory
         self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
     }
 
@@ -91,6 +94,13 @@ public struct TelemetryFrame: Sendable {
     public var powerLowPowerModeLabel: String {
         guard let p = snapshot.power, p.status.freshness != .unavailable else { return "UNAVAILABLE" }
         return p.isLowPowerMode ? "ON" : "OFF"
+    }
+
+    public var diskHeadroomStateLabel: String {
+        guard let d = snapshot.storage, d.status.freshness != .unavailable, d.spaceAvailable, let h = d.headroom else {
+            return "UNAVAILABLE"
+        }
+        return h.label.uppercased()
     }
 
     public func resolveMetric(_ id: MetricID) -> MetricValue {
@@ -157,6 +167,53 @@ public struct TelemetryFrame: Sendable {
             return .state(powerThermalStateLabel)
         case .powerLowPowerMode:
             return .state(powerLowPowerModeLabel)
+        case .diskReadRate:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.ioAvailable, !d.isIOBaseline else { return .unavailable }
+            return .number(d.readBytesPerSec)
+        case .diskWriteRate:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.ioAvailable, !d.isIOBaseline else { return .unavailable }
+            return .number(d.writeBytesPerSec)
+        case .diskReadIops:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.ioAvailable, !d.isIOBaseline else { return .unavailable }
+            return .number(d.readIOPS)
+        case .diskWriteIops:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.ioAvailable, !d.isIOBaseline else { return .unavailable }
+            return .number(d.writeIOPS)
+        case .diskIops:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.ioAvailable, !d.isIOBaseline else { return .unavailable }
+            return .number(d.totalIOPS)
+        case .diskTotalBytes:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(Double(d.totalBytes))
+        case .diskUsedBytes:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(Double(d.usedBytes))
+        case .diskNonPurgeableUsedBytes:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(Double(d.nonPurgeableUsedBytes))
+        case .diskFreeBytes:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(Double(d.freeBytes))
+        case .diskPurgeableBytes:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable, let p = d.purgeableBytes else { return .unavailable }
+            return .number(Double(p))
+        case .diskAvailableBytes:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(Double(d.availableBytes))
+        case .diskUsedFraction:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(d.usedFraction)
+        case .diskFreeFraction:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(d.freeFraction)
+        case .diskAvailableFraction:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .number(d.availableFraction)
+        case .diskVolumeName:
+            guard let d = s.storage, d.status.freshness != .unavailable, d.spaceAvailable else { return .unavailable }
+            return .string(d.volumeName)
+        case .diskHeadroomState:
+            return .state(diskHeadroomStateLabel)
         default:
             return .unavailable
         }
@@ -170,6 +227,8 @@ public struct TelemetryFrame: Sendable {
         case .networkTxHistory: return netTxHistory
         case .powerWattsHistory: return powerWattsHistory
         case .powerSystemWattsHistory: return powerSystemWattsHistory
+        case .diskReadHistory: return diskReadHistory
+        case .diskWriteHistory: return diskWriteHistory
         default: return []
         }
     }
@@ -245,6 +304,21 @@ public enum TableProjector {
                     TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
                     TableColumnSpec(field: .wakeups, label: "WKUP", align: .trailing, width: .pt(56)),
                     TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(48)),
+                ]
+            }
+        case .procTopDisk:
+            if isWide {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .diskRead, label: "RD/s", align: .trailing, width: .pt(66)),
+                    TableColumnSpec(field: .diskWrite, label: "WR/s", align: .trailing, width: .pt(66)),
+                    TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(52)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .diskRead, label: "RD/s", align: .trailing, width: .pt(62)),
+                    TableColumnSpec(field: .diskWrite, label: "WR/s", align: .trailing, width: .pt(62)),
                 ]
             }
         case .procRunaways:
@@ -407,6 +481,8 @@ public enum TableProjector {
             ordered = Array(procs.topMem.prefix(rowBudget))
         case .procTopWakeups:
             ordered = Array(procs.topWakeups.prefix(rowBudget))
+        case .procTopDisk:
+            ordered = Array(procs.topDisk.prefix(rowBudget))
         case .procRunaways:
             ordered = Array(activeRunaways.prefix(rowBudget))
         case .procSentinel:
@@ -446,6 +522,14 @@ public enum TableProjector {
                 case .wakeups:
                     let tone: TableTone = row.pkgWakeupsPerSec >= 300 ? .critical : (row.pkgWakeupsPerSec >= 120 ? .warning : .muted)
                     return ProjectedTableCell(text: formatPerSec(row.pkgWakeupsPerSec), kind: col.kind, align: col.align, tone: tone)
+                case .diskRead:
+                    let v = row.diskReadBytesPerSec
+                    let tone: TableTone = v >= 104_857_600 ? .critical : (v >= 10_485_760 ? .warning : (v > 0 ? .neutral : .muted))
+                    return ProjectedTableCell(text: v > 0 ? formatRate(v) : "--", kind: col.kind, align: col.align, tone: tone)
+                case .diskWrite:
+                    let v = row.diskWriteBytesPerSec
+                    let tone: TableTone = v >= 104_857_600 ? .critical : (v >= 10_485_760 ? .warning : (v > 0 ? .neutral : .muted))
+                    return ProjectedTableCell(text: v > 0 ? formatRate(v) : "--", kind: col.kind, align: col.align, tone: tone)
                 case .flag:
                     if isFlagged {
                         return ProjectedTableCell(text: formatRunawayTag(row), kind: col.kind, align: col.align, tone: row.flag == .wakeups ? .warning : .critical)
@@ -491,6 +575,8 @@ public enum TableProjector {
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)NOMINAL · 0 idle wakeups/s", statusTone: .ok)
             case .procTopWakeups:
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)0 idle wakeups/s observed", statusTone: .muted)
+            case .procTopDisk:
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)0 user-process disk I/O observed", statusTone: .muted)
             default:
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)No process rows", statusTone: .muted)
             }

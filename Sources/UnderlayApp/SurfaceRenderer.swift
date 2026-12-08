@@ -327,6 +327,7 @@ final class DesktopWindow: NSWindow {
 
 final class SteppedRateScale {
     static let networkSteps: [Double] = [16_384, 65_536, 262_144, 1_048_576, 5_242_880, 26_214_400, 104_857_600, 524_288_000]
+    static let diskSteps: [Double] = [65_536, 262_144, 1_048_576, 10_485_760, 52_428_800, 262_144_000, 1_073_741_824, 4_294_967_296, 8_589_934_592]
     static let wattSteps: [Double] = [15, 30, 60, 100, 150, 240]
     private let steps: [Double]
     private(set) var ceiling: Double
@@ -369,6 +370,10 @@ final class SteppedRateScale {
     }
 
     static func shortLabel(_ bytesPerSec: Double) -> String {
+        if bytesPerSec >= 1_073_741_824 {
+            let g = bytesPerSec / 1_073_741_824
+            return g >= 10 ? "\(Int(g.rounded()))G" : formatFixed(g, digits: 1) + "G"
+        }
         if bytesPerSec >= 1_048_576 {
             let m = bytesPerSec / 1_048_576
             return m >= 10 ? "\(Int(m.rounded()))M" : formatFixed(m, digits: 1) + "M"
@@ -384,12 +389,18 @@ final class SteppedRateScale {
 typealias RenderFrame = TelemetryFrame
 
 private final class PlotAxisState {
+    enum ScaleKind { case network, disk, watts }
     let scale: SteppedRateScale
     var lastAxisKey: String?
-    init(isWatts: Bool = false) {
-        self.scale = isWatts
-            ? SteppedRateScale(steps: SteppedRateScale.wattSteps, initialCeiling: 30)
-            : SteppedRateScale(steps: SteppedRateScale.networkSteps, initialCeiling: 65_536)
+    init(kind: ScaleKind = .network) {
+        switch kind {
+        case .watts:
+            self.scale = SteppedRateScale(steps: SteppedRateScale.wattSteps, initialCeiling: 30)
+        case .disk:
+            self.scale = SteppedRateScale(steps: SteppedRateScale.diskSteps, initialCeiling: 1_048_576)
+        case .network:
+            self.scale = SteppedRateScale(steps: SteppedRateScale.networkSteps, initialCeiling: 65_536)
+        }
     }
 }
 
@@ -591,8 +602,15 @@ final class DisplaySurfaceController {
                                     scrim.addSublayer(a.layer); axisSlot = a
                                 }
                             }
-                            let isWattPlot = w.bind.contains(.powerWattsHistory) || w.bind.contains(.powerSystemWattsHistory)
-                            nodes.append(.plot(w, plotSlot, axisSlot, PlotAxisState(isWatts: isWattPlot)))
+                            let scaleKind: PlotAxisState.ScaleKind
+                            if w.bind.contains(.powerWattsHistory) || w.bind.contains(.powerSystemWattsHistory) {
+                                scaleKind = .watts
+                            } else if w.bind.contains(.diskReadHistory) || w.bind.contains(.diskWriteHistory) {
+                                scaleKind = .disk
+                            } else {
+                                scaleKind = .network
+                            }
+                            nodes.append(.plot(w, plotSlot, axisSlot, PlotAxisState(kind: scaleKind)))
                         }
                     case .table:
                         let maxPtW = min(wFrame.width, 780)
@@ -678,8 +696,20 @@ final class DisplaySurfaceController {
             let cpuList = $0.topCpu.prefix(10).map { "\($0.key.pid):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
             let memList = $0.topMem.prefix(10).map { "\($0.key.pid):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
             let wkList = $0.topWakeups.prefix(10).map { "\($0.key.pid):\(Int($0.pkgWakeupsPerSec.rounded())):\(Int($0.cpuPercent * 10))" }.joined(separator: ",")
+            let diskList = $0.topDisk.prefix(10).map { "\($0.key.pid):\(Int($0.diskReadBytesPerSec / 1024)):\(Int($0.diskWriteBytesPerSec / 1024))" }.joined(separator: ",")
             let runList = frame.activeRunaways.map { "\($0.key.pid):\(formatRunawayTag($0)):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
-            return "\($0.status.freshness.rawValue)-\($0.isBaseline)-\($0.observedCount)-\($0.deniedCount)-\(Int($0.totalPkgWakeupsPerSec.rounded()))-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)-\(wkList)-\(runList)"
+            return "\($0.status.freshness.rawValue)-\($0.isBaseline)-\($0.observedCount)-\($0.deniedCount)-\(Int($0.totalPkgWakeupsPerSec.rounded()))-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)-\(wkList)-\(diskList)-\(runList)"
+        } ?? "none") : ""
+        let diskSig = requiredGroups.contains(.storage) ? (frame.snapshot.storage.map {
+            let rK = Int(($0.readBytesPerSec / 1024).rounded())
+            let wK = Int(($0.writeBytesPerSec / 1024).rounded())
+            let rI = Int($0.readIOPS.rounded())
+            let wI = Int($0.writeIOPS.rounded())
+            let freeB = $0.freeBytes / 104_857_600
+            let usedB = $0.usedBytes / 104_857_600
+            let purgeB = $0.purgeableBytes.map { Int64($0 / 104_857_600) } ?? -1
+            let usedPct = Int(($0.usedFraction * 100).rounded())
+            return "\($0.status.freshness.rawValue)-\($0.isIOBaseline)-\($0.ioAvailable)-\($0.spaceAvailable)-\($0.headroom?.rawValue ?? -1)-\($0.volumeName)-\(rK)-\(wK)-\(rI)-\(wI)-\(freeB)-\(usedB)-\(purgeB)-\(usedPct)"
         } ?? "none") : ""
         let powerSig = requiredGroups.contains(.power) ? (frame.snapshot.power.map {
             let battPct = $0.batteryFraction.map { Int(($0 * 100).rounded()) } ?? -1
@@ -703,7 +733,7 @@ final class DisplaySurfaceController {
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
-        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(seriesSig)"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -793,6 +823,27 @@ final class DisplaySurfaceController {
                                 else if i < cmpEnd { seg.backgroundColor = cCmp }
                                 else { seg.backgroundColor = offColor }
                             }
+                        } else if metric == .diskSegments {
+                            if let d = frame.snapshot.storage, d.status.freshness != .unavailable, d.spaceAvailable, d.totalBytes > 0 {
+                                let total = Double(d.totalBytes)
+                                let usedEnd = Int((Double(d.usedBytes) / total * Double(segs.count)).rounded())
+                                let cUsed = cgColor(primary)
+                                if d.purgeableBytes != nil {
+                                    let nonPurgeEnd = min(usedEnd, Int((Double(d.nonPurgeableUsedBytes) / total * Double(segs.count)).rounded()))
+                                    let cPurge = cgColor(w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11))
+                                    for (i, seg) in segs.enumerated() {
+                                        if i < nonPurgeEnd { seg.backgroundColor = cUsed }
+                                        else if i < usedEnd { seg.backgroundColor = cPurge }
+                                        else { seg.backgroundColor = offColor }
+                                    }
+                                } else {
+                                    for (i, seg) in segs.enumerated() {
+                                        seg.backgroundColor = i < usedEnd ? cUsed : offColor
+                                    }
+                                }
+                            } else {
+                                for seg in segs { seg.backgroundColor = offColor }
+                            }
                         } else if case .number(let val) = frame.resolveMetric(metric) {
                             let lit = Int((min(1, max(0, val)) * Double(segs.count)).rounded())
                             let hot = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11)
@@ -820,6 +871,9 @@ final class DisplaySurfaceController {
                         case .powerThermalState:
                             let state = frame.powerThermalStateLabel
                             layer.isHidden = (state != "SERIOUS" && state != "CRITICAL")
+                        case .diskHeadroomState:
+                            let state = frame.diskHeadroomStateLabel
+                            layer.isHidden = (state != "LOW" && state != "CRITICAL")
                         case .memoryPressure, nil:
                             let p = frame.snapshot.memory.pressure
                             layer.isHidden = (p != .warning && p != .critical)
@@ -848,7 +902,7 @@ final class DisplaySurfaceController {
         let isSystemWatts = !isSignedWatts && w.bind.contains(.powerSystemWattsHistory)
         let isWatts = isSignedWatts || isSystemWatts
         let isMirror = (style == .mirror && w.bind.count == 2) || isSignedWatts
-        let isRate = w.bind.contains(.networkRxHistory) || w.bind.contains(.networkTxHistory)
+        let isRate = w.bind.contains { $0.seriesUnit == .bytesPerSec }
         let deadband = isRate ? 128.0 : 0.0
 
         let rxSeries: [Double]
@@ -916,7 +970,17 @@ final class DisplaySurfaceController {
         }
 
         if let axisSlot {
-            let modeKey = isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isRate ? (isMirror ? "nm-\(Int(maxV))" : "ns-\(Int(maxV))") : (isMirror ? "pm" : "ps")))
+            func ratePrefix(_ id: MetricID?) -> String {
+                switch id {
+                case .networkRxHistory: return "DN "
+                case .networkTxHistory: return "UP "
+                case .diskReadHistory: return "R "
+                case .diskWriteHistory: return "W "
+                default: return ""
+                }
+            }
+            let bindTag = w.bind.map(\.rawValue).joined(separator: ",")
+            let modeKey = isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isRate ? (isMirror ? "rm-\(bindTag)-\(Int(maxV))" : "rs-\(bindTag)-\(Int(maxV))") : (isMirror ? "pm" : "ps")))
             if axisState.lastAxisKey != modeKey {
                 axisState.lastAxisKey = modeKey
                 let atlas = GlyphAtlasCache.shared.atlas(size: 9.5, scale: axisSlot.scale)
@@ -939,9 +1003,17 @@ final class DisplaySurfaceController {
                         botLabel = "0W"
                     }
                 } else if isMirror {
-                    topLabel = isRate ? "DN \(SteppedRateScale.shortLabel(maxV))" : "100%"
-                    midLabel = "0"
-                    botLabel = isRate ? "UP \(SteppedRateScale.shortLabel(maxV))" : "100%"
+                    if isRate {
+                        let p0 = ratePrefix(w.bind.first)
+                        let p1 = ratePrefix(w.bind.count > 1 ? w.bind[1] : nil)
+                        topLabel = "\(p0)\(SteppedRateScale.shortLabel(maxV))"
+                        midLabel = "0"
+                        botLabel = "\(p1)\(SteppedRateScale.shortLabel(maxV))"
+                    } else {
+                        topLabel = "100%"
+                        midLabel = "0"
+                        botLabel = "100%"
+                    }
                 } else if isRate {
                     topLabel = SteppedRateScale.shortLabel(maxV)
                     midLabel = SteppedRateScale.shortLabel(maxV * 0.5)

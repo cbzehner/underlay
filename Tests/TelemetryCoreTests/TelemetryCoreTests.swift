@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 import Testing
 @testable import TelemetryCore
 
@@ -74,6 +75,11 @@ import Testing
         #expect(fastOnly.power == nil)
         let withPower = probe.readSample(capabilities: [.coreFast, .power])
         #expect(withPower.power != nil)
+        #expect(fastOnly.storage == nil)
+        let withStorage = probe.readSample(capabilities: [.coreFast, .storage, .storagePurgeable])
+        #expect(withStorage.storage?.space != nil)
+        #expect((withStorage.storage?.space?.totalBytes ?? 0) > 0)
+        #expect((withStorage.storage?.devices?.isEmpty == false))
         let procProbe = DarwinProcessProbe()
         let me = getpid()
         #expect(procProbe.listPIDs().contains(me))
@@ -126,8 +132,8 @@ import Testing
         func currentAbsoluteTime() -> UInt64 { abstimes.isEmpty ? 0 : abstimes[min(index, abstimes.count - 1)] }
         func advance() { index = min(index + 1, frames.count - 1) }
     }
-    func usage(_ start: UInt64, _ time: UInt64, _ memory: UInt64 = 1, wakeups: UInt64 = 0) -> ProcessReadResult {
-        .usage(RawProcessUsage(startAbstime: start, userTime: time, systemTime: 0, footprintBytes: memory, pkgIdleWakeups: wakeups))
+    func usage(_ start: UInt64, _ time: UInt64, _ memory: UInt64 = 1, wakeups: UInt64 = 0, diskRead: UInt64 = 0, diskWrite: UInt64 = 0) -> ProcessReadResult {
+        .usage(RawProcessUsage(startAbstime: start, userTime: time, systemTime: 0, footprintBytes: memory, pkgIdleWakeups: wakeups, diskReadBytes: diskRead, diskWriteBytes: diskWrite))
     }
     @Test func processWindowsAndErrors() {
         let trace = ProcessTrace([[1: usage(10, 0), 2: .denied, 3: .exited, 0: .denied], [1: usage(10, 24_000_000), 2: .denied, 3: .exited]])
@@ -345,6 +351,7 @@ import Testing
         emptyTrace.advance()
         let failedSnap = emptySampler.sample(at: 2 * sec, hostTicks: [tick(50, 0, 50)])
         #expect(failedSnap.status.freshness == .unavailable)
+        #expect(failedSnap.otherCpuPercent == nil)
         #expect(failedSnap.status.coverage == SampleCoverage(observedCount: 0, deniedCount: 0))
         emptyTrace.advance()
         let recoveredSnap = emptySampler.sample(at: 3 * sec, hostTicks: [tick(100, 0, 100)])
@@ -443,5 +450,155 @@ import Testing
         )
         let manySnap = PowerProbeLogic.buildSnapshot(raw: manyRaw, monotonicNs: 31 * sec, wallUnixSeconds: wall0)
         #expect(manySnap.assertionsAvailable && manySnap.sleepAssertions.count == 32 && manySnap.totalSleepAssertionCount == 35)
+        #expect(PowerProbeLogic.classifyAssertionType("PreventDiskIdle") == .disk)
+        #expect(PowerProbeLogic.classifyAssertionType("PreventDiskSleep") == .disk)
+    }
+
+    @Test func storageHeadroomClassificationPerDriverDeltasAndPurgeableCache() {
+        let giB: UInt64 = 1_073_741_824
+        let sec: UInt64 = 1_000_000_000
+
+        // AND-capped headroom thresholds across 64 GiB, 256 GiB, and 8 TiB volumes.
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 100, totalBytes: 0, previous: nil) == nil)
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 200 * giB, totalBytes: 8_192 * giB, previous: nil) == .nominal)
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 59 * giB, totalBytes: 1_024 * giB, previous: nil) == .tight)
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 24 * giB, totalBytes: 1_024 * giB, previous: nil) == .low)
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 9 * giB, totalBytes: 1_024 * giB, previous: nil) == .critical)
+        // On a 256 GiB volume, 25 GiB free is tight (< 38.4 GiB) rather than low (< 20.48 GiB).
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 25 * giB, totalBytes: 256 * giB, previous: nil) == .tight)
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 7 * giB, totalBytes: 256 * giB, previous: nil) == .critical)
+        // 10% exit hysteresis: stepping up from .critical on 1 TiB requires >= 11 GiB.
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 10 * giB + 500_000_000, totalBytes: 1_024 * giB, previous: .critical) == .critical)
+        #expect(StorageProbeLogic.evaluateHeadroom(freeBytes: 12 * giB, totalBytes: 1_024 * giB, previous: .critical) == .low)
+
+        // Block driver classification rules.
+        #expect(StorageProbeLogic.isVirtualBlockDevice(conformsToDiskImage: true, protocolCharacteristics: ["Physical Interconnect": "Apple Fabric"], deviceCharacteristics: nil) == true)
+        #expect(StorageProbeLogic.isVirtualBlockDevice(conformsToDiskImage: false, protocolCharacteristics: ["Physical Interconnect": "Virtual Interface", "Physical Interconnect Location": "File"], deviceCharacteristics: nil) == true)
+        #expect(StorageProbeLogic.isVirtualBlockDevice(conformsToDiskImage: false, protocolCharacteristics: ["Physical Interconnect": "Apple Fabric", "Physical Interconnect Location": "Internal"], deviceCharacteristics: ["Product Name": "APPLE SSD"]) == false)
+        #expect(StorageProbeLogic.isVirtualBlockDevice(conformsToDiskImage: false, protocolCharacteristics: nil, deviceCharacteristics: nil) == nil)
+
+        // Multi-tick per-entryID delta tracking, hotplug/eject isolation, purgeable cache & invalidation.
+        let ssd0 = RawBlockDeviceStats(entryID: 100, name: "APPLE SSD", isInternal: true, readBytes: 1_000_000, writeBytes: 500_000, readOps: 100, writeOps: 50)
+        let ssd1 = RawBlockDeviceStats(entryID: 100, name: "APPLE SSD", isInternal: true, readBytes: 21_000_000, writeBytes: 10_500_000, readOps: 1_100, writeOps: 550)
+        let ext1 = RawBlockDeviceStats(entryID: 200, name: "USB SSD", isInternal: false, readBytes: 99_000_000, writeBytes: 88_000_000, readOps: 900, writeOps: 800)
+        let ssd2 = RawBlockDeviceStats(entryID: 100, name: "APPLE SSD", isInternal: true, readBytes: 25_000_000, writeBytes: 12_500_000, readOps: 1_300, writeOps: 650)
+        let ext2 = RawBlockDeviceStats(entryID: 200, name: "USB SSD", isInternal: false, readBytes: 101_000_000, writeBytes: 89_000_000, readOps: 1_000, writeOps: 850)
+        let ssd3 = RawBlockDeviceStats(entryID: 100, name: "APPLE SSD", isInternal: true, readBytes: 27_000_000, writeBytes: 13_500_000, readOps: 1_400, writeOps: 700)
+
+        let sp0 = RawVolumeSpace(mountPath: "/System/Volumes/Data", volumeUUID: "UUID-A", volumeName: "Macintosh HD", totalBytes: 1_000 * giB, freeBytes: 400 * giB, purgeableBytes: nil)
+        let sp1 = RawVolumeSpace(mountPath: "/System/Volumes/Data", volumeUUID: "UUID-A", volumeName: "Macintosh HD", totalBytes: 1_000 * giB, freeBytes: 400 * giB, purgeableBytes: 40 * giB)
+        let sp2 = RawVolumeSpace(mountPath: "/System/Volumes/Data", volumeUUID: "UUID-A", volumeName: "Macintosh HD", totalBytes: 1_000 * giB, freeBytes: 980 * giB, purgeableBytes: nil)
+        let sp3Failed = RawVolumeSpace(mountPath: "/System/Volumes/Data", volumeUUID: "UUID-A", volumeName: "Macintosh HD", totalBytes: 1_000 * giB, freeBytes: 400 * giB, purgeableBytes: nil)
+
+        let trace = Trace([
+            RawSystemSample(cpuTicks: [tick(0, 0, 0)], perfLevels: [], memory: memory(), network: nil, storage: RawStorageStats(devices: [ssd0], space: sp0)),
+            RawSystemSample(cpuTicks: [tick(10, 0, 90)], perfLevels: [], memory: memory(), network: nil, storage: RawStorageStats(devices: [ssd1, ext1], space: sp1)),
+            RawSystemSample(cpuTicks: [tick(20, 0, 180)], perfLevels: [], memory: memory(), network: nil, storage: RawStorageStats(devices: [ssd2, ext2], space: sp2)),
+            RawSystemSample(cpuTicks: [tick(30, 0, 270)], perfLevels: [], memory: memory(), network: nil, storage: RawStorageStats(devices: [ssd3], space: sp3Failed)),
+        ])
+        let engine = TelemetryEngine(probe: trace, historyCapacity: 8, maxSampleGapSeconds: 10)
+
+        // Tick 0: I/O baseline (not appended to history), space live, purgeable unknown (nil).
+        let s0 = engine.sample(at: 1 * sec, capabilities: [.coreFast, .storage])
+        let d0 = s0.storage!
+        #expect(d0.status.freshness == .live && d0.isIOBaseline && d0.spaceAvailable && d0.purgeableBytes == nil)
+        #expect(d0.freeBytes == 400 * giB && d0.availableBytes == 400 * giB)
+        #expect(engine.diskReadHistory.isEmpty && engine.diskWriteHistory.isEmpty)
+
+        // Tick 1 (dt = 2s): ssd1 delta = 20MB read / 10MB write; newly hotplugged ext1 establishes its own baseline without skewing delta!
+        let s1 = engine.sample(at: 3 * sec, capabilities: [.coreFast, .storage, .storagePurgeable])
+        let d1 = s1.storage!
+        #expect(!d1.isIOBaseline && d1.deviceCount == 2 && d1.primaryDeviceName == "APPLE SSD")
+        #expect(abs(d1.readBytesPerSec - 10_000_000) < 0.01)
+        #expect(abs(d1.writeBytesPerSec - 5_000_000) < 0.01)
+        #expect(abs(d1.readIOPS - 500) < 0.01 && abs(d1.writeIOPS - 250) < 0.01 && abs(d1.totalIOPS - 750) < 0.01)
+        #expect(d1.purgeableBytes == 40 * giB && d1.availableBytes == 440 * giB && d1.nonPurgeableUsedBytes == 560 * giB)
+        #expect(engine.diskReadHistory.orderedElements() == [10_000_000])
+
+        // Tick 2 (dt = 2s, .storage only): both ssd + ext contribute deltas; cached 40 GiB purgeable clamps cleanly to 20 GiB used!
+        let s2 = engine.sample(at: 5 * sec, capabilities: [.coreFast, .storage])
+        let d2 = s2.storage!
+        #expect(abs(d2.readBytesPerSec - 3_000_000) < 0.01) // (4MB ssd + 2MB ext) / 2s
+        #expect(abs(d2.writeBytesPerSec - 1_500_000) < 0.01) // (2MB ssd + 1MB ext) / 2s
+        #expect(d2.purgeableBytes == 20 * giB && d2.nonPurgeableUsedBytes == 0 && d2.availableBytes == 1_000 * giB)
+
+        // Tick 3 (dt = 2s, ext ejected, .storagePurgeable requested but returns nil): ssd delta stays intact, failed purgeable clears cache!
+        let s3 = engine.sample(at: 7 * sec, capabilities: [.coreFast, .storage, .storagePurgeable])
+        let d3 = s3.storage!
+        #expect(!d3.isIOBaseline && d3.deviceCount == 1)
+        #expect(abs(d3.readBytesPerSec - 1_000_000) < 0.01)
+        #expect(d3.purgeableBytes == nil && d3.availableBytes == 400 * giB)
+
+        // Omitting .storage past maxGap marks cached storage stale.
+        let sStale = engine.sample(at: 25 * sec, capabilities: [.coreFast])
+        #expect(sStale.storage?.status.freshness == .stale)
+
+        engine.resetStorageBaselines()
+        #expect(engine.sample(at: 26 * sec, capabilities: [.coreFast]).storage == nil)
+
+        // clearPurgeableCache() drops only the purgeable estimate while preserving live space.
+        let clearEngine = TelemetryEngine(probe: Trace([
+            RawSystemSample(cpuTicks: [tick(0, 0, 0)], perfLevels: [], memory: memory(), network: nil, storage: RawStorageStats(devices: [ssd0], space: sp1)),
+        ]), maxSampleGapSeconds: 10)
+        let withP = clearEngine.sample(at: 1 * sec, capabilities: [.coreFast, .storage, .storagePurgeable])
+        #expect(withP.storage?.purgeableBytes == 40 * giB)
+        clearEngine.clearPurgeableCache()
+        let afterClear = clearEngine.sample(at: 2 * sec, capabilities: [.coreFast])
+        #expect(afterClear.storage?.purgeableBytes == nil && afterClear.storage?.freeBytes == 400 * giB && afterClear.storage?.availableBytes == 400 * giB)
+    }
+
+    @Test func legacyProcessSnapshotDecodesWithoutDiskFields() throws {
+        let legacyJSON = """
+        {
+          "deniedCount": 2,
+          "isBaseline": false,
+          "observedCount": 1,
+          "otherCpuPercent": 4.5,
+          "runaways": [],
+          "status": { "freshness": "live", "updatedMonotonicNs": 1000 },
+          "topCpu": [{
+            "awakeAgeSeconds": 120,
+            "cpuPercent": 45.0,
+            "flag": "none",
+            "footprintBytes": 1048576,
+            "key": { "pid": 42, "startAbstime": 99 },
+            "name": "worker",
+            "observedHotSeconds": 0,
+            "pkgWakeupsPerSec": 12.5
+          }],
+          "topMem": [],
+          "topWakeups": [],
+          "totalPkgWakeupsPerSec": 12.5
+        }
+        """
+        let decoded = try JSONDecoder().decode(ProcessSnapshot.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.topCpu.count == 1)
+        #expect(decoded.topCpu[0].diskReadBytesPerSec == 0 && decoded.topCpu[0].diskWriteBytesPerSec == 0)
+        #expect(decoded.topDisk.isEmpty)
+    }
+
+    @Test func processTopDiskFullScanRanking() {
+        let sec: UInt64 = 1_000_000_000
+        let f0: [Int32: ProcessReadResult] = [
+            10: usage(100, 0, 500, diskRead: 0, diskWrite: 0),
+            11: usage(100, 0, 400, diskRead: 1_000, diskWrite: 2_000),
+            12: usage(100, 0, 10, diskRead: 5_000_000, diskWrite: 10_000_000),
+        ]
+        let f1: [Int32: ProcessReadResult] = [
+            10: usage(100, 2 * sec, 500, diskRead: 0, diskWrite: 0), // top CPU & mem, 0 disk
+            11: usage(100, 1 * sec, 400, diskRead: 1_000, diskWrite: 2_002_000), // 1 MB/s write
+            12: usage(100, 0, 10, diskRead: 25_000_000, diskWrite: 30_000_000), // 10 MB/s read + 10 MB/s write (not in topCpu/topMem!)
+        ]
+        let trace = ProcessTrace([f0, f1])
+        let sampler = ProcessSampler(probe: trace, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 10, topLimit: 2, selfPid: 999_999)
+        let s0 = sampler.sample(at: 1 * sec, hostTicks: [])
+        #expect(s0.topDisk.isEmpty)
+        trace.advance()
+        let s1 = sampler.sample(at: 3 * sec, hostTicks: [])
+        #expect(s1.topDisk.map(\.key.pid) == [12, 11])
+        #expect(s1.topDisk[0].name == "proc12")
+        #expect(abs(s1.topDisk[0].diskReadBytesPerSec - 10_000_000) < 0.01)
+        #expect(abs(s1.topDisk[0].diskWriteBytesPerSec - 10_000_000) < 0.01)
+        #expect(abs(s1.topDisk[1].diskWriteBytesPerSec - 1_000_000) < 0.01)
     }
 }

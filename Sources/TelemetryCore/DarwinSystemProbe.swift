@@ -7,6 +7,7 @@ public final class DarwinSystemProbe: SystemProbe {
     private let perfLevels: [PerfLevelInfo]
     private let hostPort: mach_port_t
     private let dynamicStore: SCDynamicStore?
+    private let storageProbe = DarwinStorageProbe()
     public init() {
         hostPort = mach_host_self()
         dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.underlay" as CFString, nil, nil)
@@ -43,13 +44,17 @@ public final class DarwinSystemProbe: SystemProbe {
         let needsCPU = !capabilities.intersection([.coreFast, .perCore, .processes]).isEmpty
         let memory = capabilities.contains(.coreFast) ? readMemory() : RawMemoryStats(totalBytes: totalMemory, pageSize: UInt64(vm_kernel_page_size), activePages: 0, inactivePages: 0, wiredPages: 0, freePages: 0, speculativePages: 0, internalPages: 0, purgeablePages: 0, externalPages: 0, compressorPages: 0, swapUsedBytes: 0, swapTotalBytes: 0, pressure: .unknown)
         let power = capabilities.contains(.power) ? DarwinPowerProbe.readRawPower() : nil
+        let storage = capabilities.contains(.storage)
+            ? storageProbe.readRawStorage(includePurgeable: capabilities.contains(.storagePurgeable))
+            : nil
         return RawSystemSample(
             cpuTicks: needsCPU ? readCPU() : [],
             perfLevels: perfLevels,
             memory: memory,
             network: capabilities.contains(.network) ? readNetwork() : nil,
             host: HostSnapshot(load1m: load, uptimeSeconds: readUptimeSeconds()),
-            power: power
+            power: power,
+            storage: storage
         )
     }
     private func readUptimeSeconds() -> Double {

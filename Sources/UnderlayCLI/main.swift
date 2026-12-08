@@ -19,11 +19,15 @@ func printJSON(_ value: Any) throws {
     print(String(decoding: data, as: UTF8.self))
 }
 func groupName(_ group: MetricGroup) -> String {
-    if group == .perCore { return "perCore" }
-    if group == .network { return "network" }
-    if group == .processes { return "processes" }
-    if group == .power { return "power" }
-    return "coreFast"
+    var names: [String] = []
+    if group.contains(.coreFast) { names.append("coreFast") }
+    if group.contains(.perCore) { names.append("perCore") }
+    if group.contains(.network) { names.append("network") }
+    if group.contains(.processes) { names.append("processes") }
+    if group.contains(.power) { names.append("power") }
+    if group.contains(.storage) { names.append("storage") }
+    if group.contains(.storagePurgeable) { names.append("storagePurgeable") }
+    return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
 if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "simulate"].contains(command) {
@@ -66,6 +70,13 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .powerSleepLockCount: .number(1), .powerSource: .state("BATTERY"),
                 .powerChargeState: .state("DISCHARGING"), .powerThermalState: .state("NOMINAL"),
                 .powerLowPowerMode: .state("OFF"),
+                .diskReadRate: .number(84.2 * 1_048_576), .diskWriteRate: .number(31.5 * 1_048_576),
+                .diskReadIops: .number(1_420), .diskWriteIops: .number(680), .diskIops: .number(2_100),
+                .diskTotalBytes: .number(1_000 * 1_073_741_824), .diskUsedBytes: .number(570 * 1_073_741_824),
+                .diskNonPurgeableUsedBytes: .number(542 * 1_073_741_824), .diskFreeBytes: .number(430 * 1_073_741_824),
+                .diskPurgeableBytes: .number(28 * 1_073_741_824), .diskAvailableBytes: .number(458 * 1_073_741_824),
+                .diskUsedFraction: .number(0.57), .diskFreeFraction: .number(0.43), .diskAvailableFraction: .number(0.458),
+                .diskVolumeName: .string("Macintosh HD"), .diskHeadroomState: .state("NOMINAL"),
             ]
             var i = 1
             while i < options.count {
@@ -185,21 +196,44 @@ func output(_ snapshot: TelemetrySnapshot) {
             bits.append(p.assertionsAvailable ? "\(p.totalSleepAssertionCount) locks" : "locks n/a")
             line += "  Power \(bits.joined(separator: " "))"
         }
+        if let d = snapshot.storage, d.status.freshness != .unavailable {
+            var bits: [String] = []
+            if d.ioAvailable && !d.isIOBaseline {
+                bits.append("R \(formatRate(d.readBytesPerSec)) W \(formatRate(d.writeBytesPerSec)) (\(formatPerSec(d.totalIOPS)))")
+            }
+            if d.spaceAvailable {
+                let purgeText = d.purgeableBytes.map { " +\(formatBytes(Double($0))) purge" } ?? ""
+                let headText = d.headroom.map { " \($0.label)" } ?? ""
+                bits.append("\(d.volumeName) \(formatBytes(Double(d.freeBytes))) free\(purgeText)\(headText)")
+            }
+            if !bits.isEmpty {
+                line += "  Disk \(bits.joined(separator: " · "))"
+            }
+        }
         print(line)
     }
     fflush(stdout)
 }
-let cliCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power]
+let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable]
 switch mode {
 case .once:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps))
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFastCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))
 case .watch:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps)
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFastCaps)
     var emitted = 0
-    while count == 0 || emitted < count { pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps)); emitted += 1 }
+    var lastPurgeNs: UInt64 = 0
+    while count == 0 || emitted < count {
+        pause(effectiveIntervalMs)
+        let t = now()
+        let needPurge = (lastPurgeNs == 0 || (t > lastPurgeNs && t - lastPurgeNs >= 30_000_000_000))
+        if needPurge { lastPurgeNs = t }
+        output(engine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? cliFullCaps : cliFastCaps))
+        emitted += 1
+    }
 case .bench:
     var durations = [Double](); durations.reserveCapacity(iterations)
-    for _ in 0..<iterations { let start = now(); _ = engine.sample(at: start); durations.append(Double(now() - start) / 1000) }
+    for _ in 0..<iterations { let start = now(); _ = engine.sample(at: start, capabilities: cliFastCaps); durations.append(Double(now() - start) / 1000) }
     durations.sort()
     let average = durations.reduce(0, +) / Double(iterations)
     print(String(format: "avg %.2f µs  p95 %.2f µs (%d samples)", average, durations[Int(ceil(Double(iterations) * 0.95)) - 1], iterations))

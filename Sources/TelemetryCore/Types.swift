@@ -8,7 +8,9 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let network = Self(rawValue: 1 << 2)
     public static let processes = Self(rawValue: 1 << 3)
     public static let power = Self(rawValue: 1 << 4)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power]
+    public static let storage = Self(rawValue: 1 << 5)
+    public static let storagePurgeable = Self(rawValue: 1 << 6)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -21,8 +23,14 @@ public struct ProcessKey: Hashable, Codable, Sendable {
 }
 public struct RawProcessUsage: Equatable, Sendable {
     public var startAbstime, userTime, systemTime, footprintBytes, pkgIdleWakeups: UInt64
-    public init(startAbstime: UInt64, userTime: UInt64, systemTime: UInt64, footprintBytes: UInt64, pkgIdleWakeups: UInt64 = 0) {
-        self.startAbstime = startAbstime; self.userTime = userTime; self.systemTime = systemTime; self.footprintBytes = footprintBytes; self.pkgIdleWakeups = pkgIdleWakeups
+    public var diskReadBytes, diskWriteBytes: UInt64
+    public init(
+        startAbstime: UInt64, userTime: UInt64, systemTime: UInt64, footprintBytes: UInt64,
+        pkgIdleWakeups: UInt64 = 0, diskReadBytes: UInt64 = 0, diskWriteBytes: UInt64 = 0
+    ) {
+        self.startAbstime = startAbstime; self.userTime = userTime; self.systemTime = systemTime
+        self.footprintBytes = footprintBytes; self.pkgIdleWakeups = pkgIdleWakeups
+        self.diskReadBytes = diskReadBytes; self.diskWriteBytes = diskWriteBytes
     }
 }
 public enum ProcessReadResult: Equatable, Sendable {
@@ -54,16 +62,40 @@ public struct ProcessRow: Equatable, Codable, Sendable {
     public var awakeAgeSeconds: Double
     public var observedHotSeconds: Double
     public var pkgWakeupsPerSec: Double
+    public var diskReadBytesPerSec: Double
+    public var diskWriteBytesPerSec: Double
     public var executablePath: String?
     public var parentPid: Int32?
     public init(
         key: ProcessKey, name: String, cpuPercent: Double, footprintBytes: UInt64,
         flag: ProcessFlag = .none, awakeAgeSeconds: Double = 0, observedHotSeconds: Double = 0,
-        pkgWakeupsPerSec: Double = 0, executablePath: String? = nil, parentPid: Int32? = nil
+        pkgWakeupsPerSec: Double = 0, diskReadBytesPerSec: Double = 0, diskWriteBytesPerSec: Double = 0,
+        executablePath: String? = nil, parentPid: Int32? = nil
     ) {
         self.key = key; self.name = name; self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes
         self.flag = flag; self.awakeAgeSeconds = awakeAgeSeconds; self.observedHotSeconds = observedHotSeconds
-        self.pkgWakeupsPerSec = pkgWakeupsPerSec; self.executablePath = executablePath; self.parentPid = parentPid
+        self.pkgWakeupsPerSec = pkgWakeupsPerSec
+        self.diskReadBytesPerSec = diskReadBytesPerSec; self.diskWriteBytesPerSec = diskWriteBytesPerSec
+        self.executablePath = executablePath; self.parentPid = parentPid
+    }
+    private enum CodingKeys: String, CodingKey {
+        case key, name, cpuPercent, footprintBytes, flag, awakeAgeSeconds, observedHotSeconds
+        case pkgWakeupsPerSec, diskReadBytesPerSec, diskWriteBytesPerSec, executablePath, parentPid
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = try c.decode(ProcessKey.self, forKey: .key)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.cpuPercent = try c.decode(Double.self, forKey: .cpuPercent)
+        self.footprintBytes = try c.decode(UInt64.self, forKey: .footprintBytes)
+        self.flag = try c.decodeIfPresent(ProcessFlag.self, forKey: .flag) ?? .none
+        self.awakeAgeSeconds = try c.decodeIfPresent(Double.self, forKey: .awakeAgeSeconds) ?? 0
+        self.observedHotSeconds = try c.decodeIfPresent(Double.self, forKey: .observedHotSeconds) ?? 0
+        self.pkgWakeupsPerSec = try c.decodeIfPresent(Double.self, forKey: .pkgWakeupsPerSec) ?? 0
+        self.diskReadBytesPerSec = try c.decodeIfPresent(Double.self, forKey: .diskReadBytesPerSec) ?? 0
+        self.diskWriteBytesPerSec = try c.decodeIfPresent(Double.self, forKey: .diskWriteBytesPerSec) ?? 0
+        self.executablePath = try c.decodeIfPresent(String.self, forKey: .executablePath)
+        self.parentPid = try c.decodeIfPresent(Int32.self, forKey: .parentPid)
     }
 }
 public enum SampleFreshness: String, Equatable, Codable, Sendable {
@@ -86,7 +118,7 @@ public struct DomainStatus: Equatable, Codable, Sendable {
     }
 }
 public struct ProcessSnapshot: Equatable, Codable, Sendable {
-    public var topCpu, topMem, topWakeups, runaways: [ProcessRow]
+    public var topCpu, topMem, topWakeups, topDisk, runaways: [ProcessRow]
     public var deniedCount: Int
     public var observedCount: Int
     public var totalPkgWakeupsPerSec: Double
@@ -95,12 +127,12 @@ public struct ProcessSnapshot: Equatable, Codable, Sendable {
     public var status: DomainStatus
     public init(
         topCpu: [ProcessRow], topMem: [ProcessRow], deniedCount: Int, otherCpuPercent: Double?, isBaseline: Bool,
-        runaways: [ProcessRow] = [], topWakeups: [ProcessRow] = [], totalPkgWakeupsPerSec: Double = 0,
-        observedCount: Int? = nil, status: DomainStatus? = nil
+        runaways: [ProcessRow] = [], topWakeups: [ProcessRow] = [], topDisk: [ProcessRow] = [],
+        totalPkgWakeupsPerSec: Double = 0, observedCount: Int? = nil, status: DomainStatus? = nil
     ) {
-        self.topCpu = topCpu; self.topMem = topMem; self.topWakeups = topWakeups; self.runaways = runaways
+        self.topCpu = topCpu; self.topMem = topMem; self.topWakeups = topWakeups; self.topDisk = topDisk; self.runaways = runaways
         self.deniedCount = deniedCount; self.otherCpuPercent = otherCpuPercent; self.isBaseline = isBaseline
-        let obs = observedCount ?? Set((topCpu + topMem + topWakeups + runaways).map(\.key)).count
+        let obs = observedCount ?? Set((topCpu + topMem + topWakeups + topDisk + runaways).map(\.key)).count
         self.observedCount = obs
         self.totalPkgWakeupsPerSec = totalPkgWakeupsPerSec
         if let status {
@@ -118,6 +150,29 @@ public struct ProcessSnapshot: Equatable, Codable, Sendable {
             }
             self.status = DomainStatus(freshness: freshness, coverage: SampleCoverage(observedCount: obs, deniedCount: deniedCount))
         }
+    }
+    private enum CodingKeys: String, CodingKey {
+        case topCpu, topMem, topWakeups, topDisk, runaways, deniedCount, observedCount
+        case totalPkgWakeupsPerSec, otherCpuPercent, isBaseline, status
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let topCpu = try c.decode([ProcessRow].self, forKey: .topCpu)
+        let topMem = try c.decode([ProcessRow].self, forKey: .topMem)
+        let topWakeups = try c.decodeIfPresent([ProcessRow].self, forKey: .topWakeups) ?? []
+        let topDisk = try c.decodeIfPresent([ProcessRow].self, forKey: .topDisk) ?? []
+        let runaways = try c.decodeIfPresent([ProcessRow].self, forKey: .runaways) ?? []
+        let deniedCount = try c.decode(Int.self, forKey: .deniedCount)
+        let observedCount = try c.decodeIfPresent(Int.self, forKey: .observedCount)
+        let totalPkgWakeupsPerSec = try c.decodeIfPresent(Double.self, forKey: .totalPkgWakeupsPerSec) ?? 0
+        let otherCpuPercent = try c.decodeIfPresent(Double.self, forKey: .otherCpuPercent)
+        let isBaseline = try c.decode(Bool.self, forKey: .isBaseline)
+        let status = try c.decodeIfPresent(DomainStatus.self, forKey: .status)
+        self.init(
+            topCpu: topCpu, topMem: topMem, deniedCount: deniedCount, otherCpuPercent: otherCpuPercent,
+            isBaseline: isBaseline, runaways: runaways, topWakeups: topWakeups, topDisk: topDisk,
+            totalPkgWakeupsPerSec: totalPkgWakeupsPerSec, observedCount: observedCount, status: status
+        )
     }
 }
 public struct PerfLevelInfo: Equatable, Codable, Sendable {
@@ -280,6 +335,94 @@ public struct PowerSnapshot: Equatable, Codable, Sendable {
         self.status = status
     }
 }
+public enum StorageHeadroomLevel: Int, Equatable, Codable, Sendable {
+    case nominal = 0, tight = 1, low = 2, critical = 3
+    public var label: String {
+        switch self {
+        case .nominal: return "Nominal"
+        case .tight: return "Tight"
+        case .low: return "Low"
+        case .critical: return "Critical"
+        }
+    }
+}
+public struct RawBlockDeviceStats: Equatable, Codable, Sendable {
+    public var entryID: UInt64
+    public var name: String
+    public var isInternal: Bool
+    public var readBytes, writeBytes, readOps, writeOps: UInt64
+    public init(entryID: UInt64, name: String, isInternal: Bool, readBytes: UInt64, writeBytes: UInt64, readOps: UInt64, writeOps: UInt64) {
+        self.entryID = entryID; self.name = name; self.isInternal = isInternal
+        self.readBytes = readBytes; self.writeBytes = writeBytes; self.readOps = readOps; self.writeOps = writeOps
+    }
+}
+public struct RawVolumeSpace: Equatable, Codable, Sendable {
+    public var mountPath: String
+    public var volumeUUID: String?
+    public var volumeName: String?
+    public var totalBytes: UInt64
+    public var freeBytes: UInt64
+    public var purgeableBytes: UInt64?
+    public init(mountPath: String, volumeUUID: String? = nil, volumeName: String? = nil, totalBytes: UInt64, freeBytes: UInt64, purgeableBytes: UInt64? = nil) {
+        self.mountPath = mountPath; self.volumeUUID = volumeUUID; self.volumeName = volumeName
+        self.totalBytes = totalBytes; self.freeBytes = freeBytes; self.purgeableBytes = purgeableBytes
+    }
+}
+public struct RawStorageStats: Equatable, Codable, Sendable {
+    public var devices: [RawBlockDeviceStats]?
+    public var space: RawVolumeSpace?
+    public init(devices: [RawBlockDeviceStats]?, space: RawVolumeSpace?) {
+        self.devices = devices; self.space = space
+    }
+}
+public struct StorageSnapshot: Equatable, Codable, Sendable {
+    public var volumeName: String
+    public var volumeUUID: String?
+    public var totalBytes: UInt64
+    public var usedBytes: UInt64
+    public var nonPurgeableUsedBytes: UInt64
+    public var freeBytes: UInt64
+    public var purgeableBytes: UInt64?
+    public var availableBytes: UInt64
+    public var usedFraction: Double
+    public var freeFraction: Double
+    public var availableFraction: Double
+    public var headroom: StorageHeadroomLevel?
+    public var readBytesPerSec: Double
+    public var writeBytesPerSec: Double
+    public var readIOPS: Double
+    public var writeIOPS: Double
+    public var totalIOPS: Double
+    public var deviceCount: Int
+    public var primaryDeviceName: String
+    public var isIOBaseline: Bool
+    public var ioAvailable: Bool
+    public var spaceAvailable: Bool
+    public var status: DomainStatus
+    public init(
+        volumeName: String, volumeUUID: String? = nil,
+        totalBytes: UInt64, usedBytes: UInt64, nonPurgeableUsedBytes: UInt64,
+        freeBytes: UInt64, purgeableBytes: UInt64? = nil, availableBytes: UInt64,
+        usedFraction: Double, freeFraction: Double, availableFraction: Double,
+        headroom: StorageHeadroomLevel? = nil,
+        readBytesPerSec: Double = 0, writeBytesPerSec: Double = 0,
+        readIOPS: Double = 0, writeIOPS: Double = 0,
+        deviceCount: Int = 0, primaryDeviceName: String = "",
+        isIOBaseline: Bool = true, ioAvailable: Bool = true, spaceAvailable: Bool = true,
+        status: DomainStatus = DomainStatus(freshness: .live)
+    ) {
+        self.volumeName = volumeName; self.volumeUUID = volumeUUID
+        self.totalBytes = totalBytes; self.usedBytes = usedBytes; self.nonPurgeableUsedBytes = nonPurgeableUsedBytes
+        self.freeBytes = freeBytes; self.purgeableBytes = purgeableBytes; self.availableBytes = availableBytes
+        self.usedFraction = usedFraction; self.freeFraction = freeFraction; self.availableFraction = availableFraction
+        self.headroom = headroom
+        self.readBytesPerSec = readBytesPerSec; self.writeBytesPerSec = writeBytesPerSec
+        self.readIOPS = readIOPS; self.writeIOPS = writeIOPS; self.totalIOPS = readIOPS + writeIOPS
+        self.deviceCount = deviceCount; self.primaryDeviceName = primaryDeviceName
+        self.isIOBaseline = isIOBaseline; self.ioAvailable = ioAvailable; self.spaceAvailable = spaceAvailable
+        self.status = status
+    }
+}
 public struct RawSystemSample: Equatable, Codable, Sendable {
     public var cpuTicks: [CoreCPUTicks]
     public var perfLevels: [PerfLevelInfo]
@@ -287,8 +430,14 @@ public struct RawSystemSample: Equatable, Codable, Sendable {
     public var network: RawNetworkStats?
     public var host: HostSnapshot
     public var power: RawPowerStats?
-    public init(cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats, network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), power: RawPowerStats? = nil) {
-        self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory; self.network = network; self.host = host; self.power = power
+    public var storage: RawStorageStats?
+    public init(
+        cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats,
+        network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0),
+        power: RawPowerStats? = nil, storage: RawStorageStats? = nil
+    ) {
+        self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory
+        self.network = network; self.host = host; self.power = power; self.storage = storage
     }
 }
 public protocol SystemProbe {
@@ -341,15 +490,16 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var host: HostSnapshot
     public var processes: ProcessSnapshot?
     public var power: PowerSnapshot?
+    public var storage: StorageSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
         host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
-        power: PowerSnapshot? = nil
+        power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
-        self.host = host; self.processes = processes; self.power = power
+        self.host = host; self.processes = processes; self.power = power; self.storage = storage
     }
 }
 public struct RingBuffer<Element> {

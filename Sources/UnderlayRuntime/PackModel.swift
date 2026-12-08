@@ -8,6 +8,8 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let network = Self(rawValue: 1 << 2)
     public static let processes = Self(rawValue: 1 << 3)
     public static let power = Self(rawValue: 1 << 4)
+    public static let storage = Self(rawValue: 1 << 5)
+    public static let storagePurgeable = Self(rawValue: 1 << 6)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -21,7 +23,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case cpuHistory = "cpu.history", memoryHistory = "memory.history", networkRxHistory = "network.rxHistory", networkTxHistory = "network.txHistory"
     case cpuCores = "cpu.cores", memorySegments = "memory.segments"
     case memoryPressure = "memory.pressure"
-    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem", procTopWakeups = "proc.topWakeups"
+    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem", procTopWakeups = "proc.topWakeups", procTopDisk = "proc.topDisk"
     case procRunaways = "proc.runaways", procSentinel = "proc.sentinel"
     case procRunawayCount = "proc.runawayCount", procWakeupsTotal = "proc.wakeupsTotal"
     case procSentinelState = "proc.sentinelState", procDeniedCount = "proc.deniedCount"
@@ -33,14 +35,22 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case powerThermalState = "power.thermalState", powerLowPowerMode = "power.lowPowerMode"
     case powerWattsHistory = "power.wattsHistory", powerSystemWattsHistory = "power.systemWattsHistory"
     case powerSleepAssertions = "power.sleepAssertions"
+    case diskReadRate = "disk.readRate", diskWriteRate = "disk.writeRate"
+    case diskReadIops = "disk.readIops", diskWriteIops = "disk.writeIops", diskIops = "disk.iops"
+    case diskTotalBytes = "disk.totalBytes", diskUsedBytes = "disk.usedBytes", diskNonPurgeableUsedBytes = "disk.nonPurgeableUsedBytes"
+    case diskFreeBytes = "disk.freeBytes", diskPurgeableBytes = "disk.purgeableBytes", diskAvailableBytes = "disk.availableBytes"
+    case diskUsedFraction = "disk.usedFraction", diskFreeFraction = "disk.freeFraction", diskAvailableFraction = "disk.availableFraction"
+    case diskVolumeName = "disk.volumeName", diskHeadroomState = "disk.headroomState"
+    case diskSegments = "disk.segments"
+    case diskReadHistory = "disk.readHistory", diskWriteHistory = "disk.writeHistory"
 
     public var kind: MetricKind {
         switch self {
-        case .networkInterface: return .string
-        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory: return .series
-        case .cpuCores, .memorySegments: return .vector
-        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode: return .state
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel, .powerSleepAssertions: return .table
+        case .networkInterface, .diskVolumeName: return .string
+        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory: return .series
+        case .cpuCores, .memorySegments, .diskSegments: return .vector
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions: return .table
         default: return .scalar
         }
     }
@@ -49,7 +59,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         switch self {
         case .cpuCores: return .perCore
         case .networkRxRate, .networkTxRate, .networkInterface, .networkRxHistory, .networkTxHistory: return .network
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel,
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel,
              .procRunawayCount, .procWakeupsTotal, .procSentinelState, .procDeniedCount:
             return .processes
         case .powerBatteryFraction, .powerBatteryHealth, .powerCycleCount, .powerTimeRemainingSec,
@@ -57,6 +67,12 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
              .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode,
              .powerWattsHistory, .powerSystemWattsHistory, .powerSleepAssertions:
             return .power
+        case .diskPurgeableBytes, .diskAvailableBytes, .diskAvailableFraction, .diskNonPurgeableUsedBytes, .diskSegments:
+            return [.storage, .storagePurgeable]
+        case .diskReadRate, .diskWriteRate, .diskReadIops, .diskWriteIops, .diskIops,
+             .diskTotalBytes, .diskUsedBytes, .diskFreeBytes, .diskUsedFraction, .diskFreeFraction,
+             .diskVolumeName, .diskHeadroomState, .diskReadHistory, .diskWriteHistory:
+            return .storage
         default: return .coreFast
         }
     }
@@ -69,6 +85,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .powerChargeState: return ["charging", "discharging", "charged", "ac", "unavailable"]
         case .powerThermalState: return ["nominal", "fair", "serious", "critical", "unavailable"]
         case .powerLowPowerMode: return ["on", "off", "unavailable"]
+        case .diskHeadroomState: return ["nominal", "tight", "low", "critical", "unavailable"]
         default: return nil
         }
     }
@@ -80,7 +97,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     public var seriesUnit: SeriesUnit? {
         switch self {
         case .cpuHistory, .memoryHistory: return .fraction
-        case .networkRxHistory, .networkTxHistory: return .bytesPerSec
+        case .networkRxHistory, .networkTxHistory, .diskReadHistory, .diskWriteHistory: return .bytesPerSec
         case .powerSystemWattsHistory: return .watts
         case .powerWattsHistory: return .signedWatts
         default: return nil
@@ -92,6 +109,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procTopCpu: return .procTopCpu
         case .procTopMem: return .procTopMem
         case .procTopWakeups: return .procTopWakeups
+        case .procTopDisk: return .procTopDisk
         case .procRunaways: return .procRunaways
         case .procSentinel: return .procSentinel
         case .powerSleepAssertions: return .powerSleepAssertions
@@ -128,6 +146,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procTopCpu: return "Top processes sorted by CPU%"
         case .procTopMem: return "Top processes sorted by physical footprint"
         case .procTopWakeups: return "Top processes sorted by package idle wakeups/sec"
+        case .procTopDisk: return "Top observed processes sorted by process-attributed disk read+write bytes/sec"
         case .procRunaways: return "Active flagged runaway or wakeup-storm processes"
         case .procSentinel: return "Runaway sentinel ledger (active runaways pinned over top idle wakeups)"
         case .procRunawayCount: return "Count of active flagged runaway or battery-draining processes"
@@ -149,6 +168,25 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .powerWattsHistory: return "Recent signed battery power series in Watts"
         case .powerSystemWattsHistory: return "Recent system power load series in Watts"
         case .powerSleepAssertions: return "Active sleep-blocking IOPM power assertions"
+        case .diskReadRate: return "Aggregate physical block storage read bytes/sec"
+        case .diskWriteRate: return "Aggregate physical block storage write bytes/sec"
+        case .diskReadIops: return "Aggregate physical block storage read operations/sec"
+        case .diskWriteIops: return "Aggregate physical block storage write operations/sec"
+        case .diskIops: return "Aggregate physical block storage read+write operations/sec"
+        case .diskTotalBytes: return "Startup APFS container total capacity bytes"
+        case .diskUsedBytes: return "Startup APFS container allocated bytes (total minus caller-free)"
+        case .diskNonPurgeableUsedBytes: return "Allocated bytes excluding estimated purgeable caches"
+        case .diskFreeBytes: return "Startup Data volume strictly free bytes available to unprivileged writers"
+        case .diskPurgeableBytes: return "Estimated macOS purgeable space bytes (unavailable until queried)"
+        case .diskAvailableBytes: return "Estimated Finder-style available bytes (free plus purgeable)"
+        case .diskUsedFraction: return "Startup APFS container allocated fraction (0..1)"
+        case .diskFreeFraction: return "Startup Data volume strictly free fraction (0..1)"
+        case .diskAvailableFraction: return "Estimated available fraction including purgeable space (0..1)"
+        case .diskVolumeName: return "Startup Data volume display name"
+        case .diskHeadroomState: return "Disk free-space headroom state (nominal|tight|low|critical|unavailable)"
+        case .diskSegments: return "APFS space breakdown [non-purgeable used, purgeable] over container capacity"
+        case .diskReadHistory: return "Recent physical disk read bytes/sec series"
+        case .diskWriteHistory: return "Recent physical disk write bytes/sec series"
         }
     }
 }
@@ -289,7 +327,8 @@ public func formatRate(_ value: Double) -> String {
     guard value.isFinite, value >= 0 else { return "--" }
     if value < 1024 { return formatFixed(value, digits: 0) + " B/s" }
     if value < 1_048_576 { return formatFixed(value / 1024, digits: 0) + " K/s" }
-    return formatFixed(value / 1_048_576, digits: 1) + " M/s"
+    if value < 1_073_741_824 { return formatFixed(value / 1_048_576, digits: 1) + " M/s" }
+    return formatFixed(value / 1_073_741_824, digits: 1) + " G/s"
 }
 
 public func formatPerSec(_ value: Double) -> String {
@@ -373,14 +412,15 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
     case procTopCpu = "proc.topCpu"
     case procTopMem = "proc.topMem"
     case procTopWakeups = "proc.topWakeups"
+    case procTopDisk = "proc.topDisk"
     case procRunaways = "proc.runaways"
     case procSentinel = "proc.sentinel"
     case powerSleepAssertions = "power.sleepAssertions"
 
     public var supportedFields: [TableField] {
         switch self {
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel:
-            return [.name, .pid, .cpuPct, .cores, .mem, .wakeups, .flag, .hotFor]
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel:
+            return [.name, .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .flag, .hotFor]
         case .powerSleepAssertions:
             return [.name, .pid, .assertionType, .reason, .age]
         }
@@ -396,7 +436,7 @@ public enum TableTone: String, CaseIterable, Equatable, Codable, Sendable {
 }
 
 public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
-    case name, pid, cpuPct, cores, mem, wakeups, flag, hotFor
+    case name, pid, cpuPct, cores, mem, wakeups, diskRead, diskWrite, flag, hotFor
     case assertionType, reason, age
 
     public var defaultLabel: String {
@@ -407,6 +447,8 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .cores: return "CORES"
         case .mem: return "MEM"
         case .wakeups: return "WKUP"
+        case .diskRead: return "RD/s"
+        case .diskWrite: return "WR/s"
         case .flag: return "STATE"
         case .hotFor: return "HOT"
         case .assertionType: return "LOCK"
@@ -422,7 +464,7 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
     public var defaultAlign: TextAlign {
         switch self {
         case .name, .flag, .assertionType, .reason: return .leading
-        case .pid, .cpuPct, .cores, .mem, .wakeups, .hotFor, .age: return .trailing
+        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age: return .trailing
         }
     }
 
@@ -434,6 +476,8 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .cores: return .pt(52)
         case .mem: return .pt(52)
         case .wakeups: return .pt(58)
+        case .diskRead: return .pt(66)
+        case .diskWrite: return .pt(66)
         case .flag: return .pt(100)
         case .hotFor: return .pt(46)
         case .assertionType: return .pt(80)

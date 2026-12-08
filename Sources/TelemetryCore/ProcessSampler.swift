@@ -39,7 +39,9 @@ public final class DarwinProcessProbe: ProcessProbe {
             userTime: info.ri_user_time,
             systemTime: info.ri_system_time,
             footprintBytes: info.ri_phys_footprint,
-            pkgIdleWakeups: info.ri_pkg_idle_wkups
+            pkgIdleWakeups: info.ri_pkg_idle_wkups,
+            diskReadBytes: info.ri_diskio_bytesread,
+            diskWriteBytes: info.ri_diskio_byteswritten
         ))
     }
     public func name(pid: Int32) -> String? {
@@ -149,11 +151,19 @@ public final class ProcessSampler {
                 current[key] = usage
                 var cpu = 0.0
                 var wakeRate = 0.0
+                var diskReadRate = 0.0
+                var diskWriteRate = 0.0
                 if !baseline, let old = previous[key], usage.userTime >= old.userTime, usage.systemTime >= old.systemTime {
                     let delta = Double(usage.userTime - old.userTime) + Double(usage.systemTime - old.systemTime)
                     cpu = delta * scale / (dt! * 1e9) * 100
                     if usage.pkgIdleWakeups >= old.pkgIdleWakeups {
                         wakeRate = Double(usage.pkgIdleWakeups - old.pkgIdleWakeups) / dt!
+                    }
+                    if usage.diskReadBytes >= old.diskReadBytes {
+                        diskReadRate = Double(usage.diskReadBytes - old.diskReadBytes) / dt!
+                    }
+                    if usage.diskWriteBytes >= old.diskWriteBytes {
+                        diskWriteRate = Double(usage.diskWriteBytes - old.diskWriteBytes) / dt!
                     }
                 }
                 let awakeAgeSec = nowAbs > usage.startAbstime ? Double(nowAbs - usage.startAbstime) * scale / 1e9 : 0
@@ -248,7 +258,8 @@ public final class ProcessSampler {
                 rows.append(ProcessRow(
                     key: key, name: "", cpuPercent: cpu, footprintBytes: usage.footprintBytes,
                     flag: tracker.flag, awakeAgeSeconds: awakeAgeSec, observedHotSeconds: tracker.hotSec,
-                    pkgWakeupsPerSec: wakeRate, executablePath: path, parentPid: ppid
+                    pkgWakeupsPerSec: wakeRate, diskReadBytesPerSec: diskReadRate, diskWriteBytesPerSec: diskWriteRate,
+                    executablePath: path, parentPid: ppid
                 ))
             }
         }
@@ -260,7 +271,7 @@ public final class ProcessSampler {
         let sum = rows.reduce(0.0) { $0 + $1.cpuPercent }
         let totalWakeups = baseline ? 0.0 : rows.reduce(0.0) { $0 + $1.pkgWakeupsPerSec }
         var other: Double?
-        if !baseline, let old = lastHostTicks, !old.isEmpty, old.count == hostTicks.count {
+        if !baseline, !rows.isEmpty, let old = lastHostTicks, !old.isEmpty, old.count == hostTicks.count {
             var busyCores = 0.0
             for (a, b) in zip(old, hostTicks) {
                 let busy = UInt64(b.user &- a.user) + UInt64(b.system &- a.system) + UInt64(b.nice &- a.nice)
@@ -285,12 +296,23 @@ public final class ProcessSampler {
                 }
                 .prefix(limit)
         )
+        let diskRows: [ProcessRow] = baseline ? [] : Array(
+            rows.filter { ($0.diskReadBytesPerSec + $0.diskWriteBytesPerSec) > 0 }
+                .sorted {
+                    let aTot = $0.diskReadBytesPerSec + $0.diskWriteBytesPerSec
+                    let bTot = $1.diskReadBytesPerSec + $1.diskWriteBytesPerSec
+                    if aTot != bTot { return aTot > bTot }
+                    if $0.diskWriteBytesPerSec != $1.diskWriteBytesPerSec { return $0.diskWriteBytesPerSec > $1.diskWriteBytesPerSec }
+                    return before($0, $1)
+                }
+                .prefix(limit)
+        )
         let runawayRows = Array(rows.filter { $0.flag != .none }.sorted {
             let sa = severity($0.flag), sb = severity($1.flag)
             if sa != sb { return sa > sb }
             return $0.cpuPercent == $1.cpuPercent ? before($0, $1) : $0.cpuPercent > $1.cpuPercent
         })
-        let displayed = Set((cpuRows + memRows + wakeupRows + runawayRows).map(\.key))
+        let displayed = Set((cpuRows + memRows + wakeupRows + diskRows + runawayRows).map(\.key))
         names = names.filter { displayed.contains($0.key) }
         func named(_ row: ProcessRow) -> ProcessRow {
             var row = row
@@ -300,7 +322,7 @@ public final class ProcessSampler {
             row.name = names[row.key].flatMap { $0.isEmpty ? nil : $0 } ?? String(row.key.pid)
             return row
         }
-        let topCpu = cpuRows.map(named), topMem = memRows.map(named), topWakeups = wakeupRows.map(named), runaways = runawayRows.map(named)
+        let topCpu = cpuRows.map(named), topMem = memRows.map(named), topWakeups = wakeupRows.map(named), topDisk = diskRows.map(named), runaways = runawayRows.map(named)
         let freshness: SampleFreshness
         if rows.isEmpty && denied > 0 {
             freshness = .permissionDenied
@@ -324,7 +346,7 @@ public final class ProcessSampler {
         }
         return ProcessSnapshot(
             topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline,
-            runaways: runaways, topWakeups: topWakeups, totalPkgWakeupsPerSec: totalWakeups,
+            runaways: runaways, topWakeups: topWakeups, topDisk: topDisk, totalPkgWakeupsPerSec: totalWakeups,
             observedCount: rows.count, status: status
         )
     }

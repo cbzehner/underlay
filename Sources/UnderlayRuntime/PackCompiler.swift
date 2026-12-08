@@ -186,8 +186,8 @@ public enum PackCompiler {
                     throw PackValidationError("Metric kind mismatch at \(path).bind")
                 }
                 if kind == .hazard, let b = bindings.first,
-                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState].contains(b) {
-                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', or 'power.thermalState'")
+                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState, .diskHeadroomState].contains(b) {
+                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', 'power.thermalState', or 'disk.headroomState'")
                 }
                 if (kind == .dotPlot || kind == .trace) && bindings.count == 2 {
                     guard let u0 = bindings[0].seriesUnit, let u1 = bindings[1].seriesUnit,
