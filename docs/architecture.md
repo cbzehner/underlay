@@ -1,6 +1,6 @@
-# Stratum Architecture
+# Underlay Architecture
 
-Stratum is a native macOS (`arm64`, macOS 14+) desktop telemetry app built around three constraints: low total memory (including `WindowServer`), near-zero idle energy, and calm visual restraint.
+Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built around three constraints: low total memory (including `WindowServer`), near-zero idle energy, and calm visual restraint.
 
 ## Core split
 
@@ -8,10 +8,12 @@ Stratum is a native macOS (`arm64`, macOS 14+) desktop telemetry app built aroun
    - Pure, synchronous state machine driven by `sample(at:)` with caller-supplied monotonic timestamps.
    - Owns fixed-capacity history buffers, counter-wrap math, and rate derivation.
    - No timers, no AppKit, no UI state. A headless CLI exercises the exact same core against recorded traces, `vm_stat`, `memory_pressure`, `top -l`, and `netstat -ib`.
-2. **`AppShell` (pure AppKit, zero SwiftUI):**
+2. **`UnderlayRuntime` (pure Swift/Foundation):**
+   - Owns power policy and the canonical plain-text config at `~/.config/underlay/config`, including semantic display rules (`built-in`, `external`).
+3. **`UnderlayApp` (pure AppKit, zero SwiftUI):**
    - `NSStatusItem` + `NSMenu` (static template icon; self-impact computed lazily in `menuWillOpen`).
    - Owns scheduling (`DispatchSourceTimer` on `.utility` QoS with leeway), power/sleep/lock/Low Power Mode transitions, occlusion pausing, and display lifecycle.
-   - Canonical plain-text config at `~/.config/stratum/config` with semantic display rules (`built-in`, `external`), watched via the parent directory so atomic editor saves work reliably. `NSMenu` edits the same file.
+   - Watches the config's parent directory so atomic editor saves work reliably; `NSMenu` edits the same file.
 
 ## Rendering & desktop integration
 
@@ -34,4 +36,4 @@ Stratum is a native macOS (`arm64`, macOS 14+) desktop telemetry app built aroun
 1. **Phase 1 — Hardware spike (`spike/`):** Measure app `phys_footprint`, `WindowServer` delta, render latency, and 20 Hz leak slope across window geometries and renderers. Verify Finder icons, desktop widgets, Dock, Stage Manager, Mission Control, and hotplug.
 2. **Phase 2 — Release pipeline first:** Ship a signed, notarized, Sparkle 2 self-updating empty `.app` and Homebrew tap, verified in a clean standard account.
 3. **Phase 3 — `TelemetryCore` + CLI:** Implement and verify counters across sleep/wake, VPN switches, and sustained CPU load.
-4. **Phase 4 — `AppShell`:** Connect core snapshots to the winning Phase 1 renderer, canonical config, and `NSMenu`.
+4. **Phase 4 — `UnderlayRuntime` + `UnderlayApp`:** Connect core snapshots to the winning Phase 1 renderer, canonical config, and `NSMenu`.

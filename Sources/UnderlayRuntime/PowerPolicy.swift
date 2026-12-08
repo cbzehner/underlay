@@ -41,7 +41,7 @@ public enum ScheduleDecision: Equatable, Sendable {
 }
 
 public enum PowerPolicy {
-    public static func decide(state: RuntimeState, config: StratumConfig) -> ScheduleDecision {
+    public static func decide(state: RuntimeState, config: UnderlayConfig) -> ScheduleDecision {
         if state.isHidden { return .paused(.hidden) }
         if state.isSleeping { return .paused(.sleeping) }
         if state.isScreenLocked { return .paused(.screenLocked) }

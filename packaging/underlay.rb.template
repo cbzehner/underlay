@@ -1,16 +1,16 @@
-cask "stratum" do
+cask "underlay" do
   version "@VERSION@"
   sha256 "@DMG_SHA256@"
 
   url "@DMG_URL@"
-  name "Stratum"
+  name "Underlay"
   desc "Native macOS live desktop telemetry underlay"
-  homepage "https://github.com/cbzehner/stratum"
+  homepage "https://github.com/cbzehner/underlay"
 
   depends_on macos: ">= :sonoma"
   depends_on arch: :arm64
 
-  app "Stratum.app"
+  app "Underlay.app"
 
-  zap trash: ["~/.config/stratum"]
+  zap trash: ["~/.config/underlay"]
 end

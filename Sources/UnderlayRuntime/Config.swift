@@ -14,7 +14,7 @@ public enum DisplayLayout: String, CaseIterable, Equatable, Codable, Sendable {
     }
 }
 
-public struct StratumConfig: Equatable, Codable, Sendable {
+public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var intervalAcMs: Int
     public var intervalBatteryMs: Int
     public var pauseOnLowPower: Bool
@@ -49,7 +49,7 @@ public struct StratumConfig: Equatable, Codable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
-        if let path = environment["STRATUM_CONFIG"], !path.isEmpty {
+        if let path = environment["UNDERLAY_CONFIG"], !path.isEmpty {
             if path.hasPrefix("~/") {
                 return homeDirectory.appendingPathComponent(String(path.dropFirst(2)))
             }
@@ -57,11 +57,11 @@ public struct StratumConfig: Equatable, Codable, Sendable {
         }
         let base = environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
             ?? homeDirectory.appendingPathComponent(".config", isDirectory: true)
-        return base.appendingPathComponent("stratum/config")
+        return base.appendingPathComponent("underlay/config")
     }
 
-    public static func parse(_ text: String) -> StratumConfig {
-        var config = StratumConfig()
+    public static func parse(_ text: String) -> UnderlayConfig {
+        var config = UnderlayConfig()
         for line in text.components(separatedBy: .newlines) {
             let content = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
             let parts = content.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -101,7 +101,7 @@ public struct StratumConfig: Equatable, Codable, Sendable {
 
     public func serialize() -> String {
         var lines = [
-            "# Stratum configuration",
+            "# Underlay configuration",
             "interval_ac_ms = \(intervalAcMs)",
             "interval_battery_ms = \(intervalBatteryMs)",
             "pause_on_low_power = \(pauseOnLowPower)",
@@ -115,15 +115,15 @@ public struct StratumConfig: Equatable, Codable, Sendable {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    public static func load(from url: URL) -> StratumConfig {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return StratumConfig() }
+    public static func load(from url: URL) -> UnderlayConfig {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return UnderlayConfig() }
         return parse(text)
     }
 
     public func saveAtomically(to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let temporary = directory.appendingPathComponent(".stratum-\(UUID().uuidString).tmp")
+        let temporary = directory.appendingPathComponent(".underlay-\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: temporary) }
         try Data(serialize().utf8).write(to: temporary, options: .withoutOverwriting)
         guard rename(temporary.path, url.path) == 0 else {
@@ -144,18 +144,18 @@ public struct StratumConfig: Equatable, Codable, Sendable {
 public final class ConfigDirectoryWatcher {
     private let configURL: URL
     private let debounceInterval: TimeInterval
-    private let onChange: (StratumConfig) -> Void
-    private let queue = DispatchQueue(label: "StratumRuntime.ConfigDirectoryWatcher")
+    private let onChange: (UnderlayConfig) -> Void
+    private let queue = DispatchQueue(label: "UnderlayRuntime.ConfigDirectoryWatcher")
     private let lock = NSLock()
     private var source: DispatchSourceFileSystemObject?
     private var debounce: DispatchWorkItem?
-    private var lastDeliveredConfig: StratumConfig
+    private var lastDeliveredConfig: UnderlayConfig
 
-    public init(configURL: URL, debounceInterval: TimeInterval = 0.15, onChange: @escaping (StratumConfig) -> Void) {
+    public init(configURL: URL, debounceInterval: TimeInterval = 0.15, onChange: @escaping (UnderlayConfig) -> Void) {
         self.configURL = configURL
         self.debounceInterval = debounceInterval
         self.onChange = onChange
-        self.lastDeliveredConfig = StratumConfig.load(from: configURL)
+        self.lastDeliveredConfig = UnderlayConfig.load(from: configURL)
     }
 
     public func start() {
@@ -164,7 +164,7 @@ public final class ConfigDirectoryWatcher {
         guard source == nil else { return }
         let fd = open(configURL.deletingLastPathComponent().path, O_EVTONLY)
         guard fd >= 0 else { return }
-        lastDeliveredConfig = StratumConfig.load(from: configURL)
+        lastDeliveredConfig = UnderlayConfig.load(from: configURL)
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib], queue: queue)
         source.setEventHandler { [weak self] in self?.scheduleReload() }
         source.setCancelHandler { close(fd) }
@@ -185,7 +185,7 @@ public final class ConfigDirectoryWatcher {
     private func reload() {
         lock.lock()
         guard source != nil else { lock.unlock(); return }
-        let config = StratumConfig.load(from: configURL)
+        let config = UnderlayConfig.load(from: configURL)
         guard config != lastDeliveredConfig else { lock.unlock(); return }
         lastDeliveredConfig = config
         lock.unlock()

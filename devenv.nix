@@ -24,7 +24,7 @@
           /usr/bin/swift test
       fi
 
-      tmp_bin="$(mktemp -t stratum-spike.XXXXXX)"
+      tmp_bin="$(mktemp -t underlay-spike.XXXXXX)"
       trap 'rm -f "$tmp_bin"' EXIT
       env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET \
         /usr/bin/swiftc -O -swift-version 5 \

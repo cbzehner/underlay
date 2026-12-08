@@ -9,7 +9,7 @@ public final class DarwinSystemProbe: SystemProbe {
     private let dynamicStore: SCDynamicStore?
     public init() {
         hostPort = mach_host_self()
-        dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.stratum" as CFString, nil, nil)
+        dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.underlay" as CFString, nil, nil)
         totalMemory = Self.integerSysctl("hw.memsize", as: UInt64.self) ?? 0
         let count = Self.integerSysctl("hw.nperflevels", as: UInt32.self) ?? 0
         perfLevels = (0..<count).map { index in

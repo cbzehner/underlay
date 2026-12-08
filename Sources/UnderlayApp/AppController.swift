@@ -2,16 +2,16 @@ import AppKit
 import Darwin
 import Foundation
 import IOKit.ps
-import StratumRuntime
+import UnderlayRuntime
 import TelemetryCore
 
 struct CLIOptions {
-    var configURL = StratumConfig.defaultConfigURL()
+    var configURL = UnderlayConfig.defaultConfigURL()
     var layout: DisplayLayout?
     var duration: Double?
     var json = false
     static let help = """
-    Usage: Stratum [--config PATH] [--layout off|horizon|canvas] [--duration-s SECONDS] [--json] [--help]
+    Usage: Underlay [--config PATH] [--layout off|horizon|canvas] [--duration-s SECONDS] [--json] [--help]
     """
     init(arguments: [String]) {
         var index = 1
@@ -40,10 +40,10 @@ struct CLIOptions {
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let options: CLIOptions
     let configURL: URL
-    var config: StratumConfig
+    var config: UnderlayConfig
     var layoutOverride: DisplayLayout?
     var state = RuntimeState()
-    let tickQueue = DispatchQueue(label: "com.cbzehner.stratum.tick", qos: .utility)
+    let tickQueue = DispatchQueue(label: "com.cbzehner.underlay.tick", qos: .utility)
     let engine: TelemetryEngine
     var watcher: ConfigDirectoryWatcher?
     var controllers: [DisplaySurfaceController] = []
@@ -63,7 +63,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     init(options: CLIOptions) {
         self.options = options; configURL = options.configURL; layoutOverride = options.layout
-        let config = StratumConfig.load(from: options.configURL)
+        let config = UnderlayConfig.load(from: options.configURL)
         self.config = config
         engine = TelemetryEngine(probe: DarwinSystemProbe(), maxSampleGapSeconds: max(300, Double(max(config.intervalAcMs, config.intervalBatteryMs)) / 1000 * 2.5))
         super.init()
@@ -192,7 +192,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
-        add(state.isHidden ? "Show Stratum" : "Hide Stratum", #selector(toggleHidden))
+        add(state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden))
         let status: String
         if case let .paused(reason) = PowerPolicy.decide(state: state, config: config) { status = reason.label }
         else if let q = lastFrame?.snapshot.quantized { status = "CPU \(q.cpuPercent)% · MEM \(q.memoryPercent)%" }
@@ -215,14 +215,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         add("Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
-        add("Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Stratum to completely remove desktop surfaces.")
+        add("Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
         add("Open Config File…", #selector(openConfig))
-        menu.addItem(.separator()); add("Quit Stratum", #selector(quit), key: "q")
+        menu.addItem(.separator()); add("Quit Underlay", #selector(quit), key: "q")
     }
     func add(_ title: String, _ action: Selector?, checked: Bool = false, key: String = "", toolTip: String? = nil) {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key); item.target = self; item.isEnabled = action != nil; item.state = checked ? .on : .off; item.toolTip = toolTip; menu.addItem(item)
     }
-    func save() { do { try config.saveAtomically(to: configURL) } catch { NSLog("Cannot save Stratum config: %@", error.localizedDescription) } }
+    func save() { do { try config.saveAtomically(to: configURL) } catch { NSLog("Cannot save Underlay config: %@", error.localizedDescription) } }
     @objc func selectLayout(_ sender: NSMenuItem) {
         guard let values = sender.representedObject as? [String], values.count == 3, let layout = DisplayLayout(rawValue: values[2]) else { return }
         layoutOverride = nil

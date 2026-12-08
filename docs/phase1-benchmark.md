@@ -4,11 +4,11 @@ Measured across 3 attached displays on Apple Silicon macOS (`arm64`):
 - Built-in Liquid Retina XDR (`3456×2234`, 2× scale)
 - 2× `DELL S2725QC` (`3840×2160`, 2× scale)
 
-Harness: `/usr/bin/python3 spike/bench.py` on an active desktop session. Because concurrent desktop activity moved `WindowServer` memory by tens of megabytes between runs, the `WindowServer` delta column below is noisy and inconclusive on its own; `vmmap` dirty backing bytes isolate Stratum's own compositor allocations.
+Harness: `/usr/bin/python3 spike/bench.py` on an active desktop session. Because concurrent desktop activity moved `WindowServer` memory by tens of megabytes between runs, the `WindowServer` delta column below is noisy and inconclusive on its own; `vmmap` dirty backing bytes isolate Underlay's own compositor allocations.
 
 ## Steady-state comparison (3 displays; 2 s cadence unless noted)
 
-| Mode | App `phys_footprint` (peak) | Stratum dirty backing (`vmmap`) | Observed `WS delta` (noisy) | Avg / p95 render | Notes |
+| Mode | App `phys_footprint` (peak) | Underlay dirty backing (`vmmap`) | Observed `WS delta` (noisy) | Avg / p95 render | Notes |
 | :--- | ---: | :--- | ---: | ---: | :--- |
 | `shell` (empty AppKit, no SwiftUI) | 14.25 MiB (14.70) | CA `144K` | `+1.0 MB` | — | Baseline floor |
 | `horizon-ca` (`520×64pt` tight window, CA) | 16.95 MiB (17.67) | CA `432K` | `+16.0 MB` | 169.1 / 458.1 µs | Lowest-footprint Horizon variant |

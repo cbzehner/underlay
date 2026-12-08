@@ -3,7 +3,7 @@ import Darwin
 import TelemetryCore
 
 let usage = """
-Usage: stratum-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [--iterations N] [--json]
+Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [--iterations N] [--json]
   --once       Sample twice and print a summary (default; interval 500 ms)
   --watch      Print each sample (default interval 2000 ms; count 0 runs forever)
   --bench      Measure synchronous sampling (default 1000 iterations)

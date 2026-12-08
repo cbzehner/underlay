@@ -2,21 +2,21 @@
 import PackageDescription
 
 let package = Package(
-    name: "Stratum",
+    name: "Underlay",
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "TelemetryCore", targets: ["TelemetryCore"]),
-        .library(name: "StratumRuntime", targets: ["StratumRuntime"]),
-        .executable(name: "stratum-cli", targets: ["StratumCLI"]),
-        .executable(name: "Stratum", targets: ["StratumApp"]),
+        .library(name: "UnderlayRuntime", targets: ["UnderlayRuntime"]),
+        .executable(name: "underlay-cli", targets: ["UnderlayCLI"]),
+        .executable(name: "Underlay", targets: ["UnderlayApp"]),
     ],
     targets: [
         .target(name: "TelemetryCore", linkerSettings: [.linkedFramework("SystemConfiguration")]),
-        .target(name: "StratumRuntime"),
-        .executableTarget(name: "StratumCLI", dependencies: ["TelemetryCore"]),
-        .executableTarget(name: "StratumApp", dependencies: ["TelemetryCore", "StratumRuntime"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("CoreGraphics"), .linkedFramework("CoreText"), .linkedFramework("IOSurface"), .linkedFramework("QuartzCore"), .linkedFramework("IOKit")]),
+        .target(name: "UnderlayRuntime"),
+        .executableTarget(name: "UnderlayCLI", dependencies: ["TelemetryCore"]),
+        .executableTarget(name: "UnderlayApp", dependencies: ["TelemetryCore", "UnderlayRuntime"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("CoreGraphics"), .linkedFramework("CoreText"), .linkedFramework("IOSurface"), .linkedFramework("QuartzCore"), .linkedFramework("IOKit")]),
         .testTarget(name: "TelemetryCoreTests", dependencies: ["TelemetryCore"]),
-        .testTarget(name: "StratumRuntimeTests", dependencies: ["StratumRuntime"]),
+        .testTarget(name: "UnderlayRuntimeTests", dependencies: ["UnderlayRuntime"]),
     ],
     swiftLanguageModes: [.v5]
 )
