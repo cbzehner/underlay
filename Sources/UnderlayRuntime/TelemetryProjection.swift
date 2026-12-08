@@ -1,0 +1,410 @@
+import Foundation
+import TelemetryCore
+
+public func formatShortDuration(_ seconds: Double) -> String {
+    let total = max(0, Int(seconds.rounded()))
+    if total >= 86_400 { return "\(total / 86_400)d \((total % 86_400) / 3_600)h" }
+    if total >= 3_600 { return "\(total / 3_600)h" }
+    if total >= 60 { return "\(total / 60)m" }
+    return "\(total)s"
+}
+
+public func formatRunawayTag(_ row: ProcessRow) -> String {
+    switch row.flag {
+    case .orphanCpu:
+        return "ORPHAN \(formatShortDuration(max(row.observedHotSeconds, row.awakeAgeSeconds)))"
+    case .highCpu:
+        return "RUNAWAY \(formatShortDuration(row.observedHotSeconds))"
+    case .wakeups:
+        return "WAKE \(Int(row.pkgWakeupsPerSec.rounded()))/s"
+    case .none:
+        return ""
+    }
+}
+
+public struct TelemetryFrame: Sendable {
+    public let snapshot: TelemetrySnapshot
+    public let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
+    public let packError: String?
+    public let ignoredProcessKeys: Set<ProcessKey>
+
+    public init(
+        snapshot: TelemetrySnapshot,
+        cpuHistory: [Double], memoryHistory: [Double], netRxHistory: [Double], netTxHistory: [Double],
+        packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
+    ) {
+        self.snapshot = snapshot
+        self.cpuHistory = cpuHistory; self.memoryHistory = memoryHistory
+        self.netRxHistory = netRxHistory; self.netTxHistory = netTxHistory
+        self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
+    }
+
+    public var activeRunaways: [ProcessRow] {
+        (snapshot.processes?.runaways ?? []).filter { !ignoredProcessKeys.contains($0.key) }
+    }
+
+    public var logicalCoreCount: Int {
+        max(1, snapshot.cpu.perCoreBusy.isEmpty ? ProcessInfo.processInfo.processorCount : snapshot.cpu.perCoreBusy.count)
+    }
+
+    public var sentinelStateLabel: String {
+        guard let procs = snapshot.processes else { return "UNAVAILABLE" }
+        switch procs.status.freshness {
+        case .permissionDenied, .unavailable:
+            return "UNAVAILABLE"
+        case .baseline:
+            return "SAMPLING"
+        case .live, .stale:
+            if procs.isBaseline { return "SAMPLING" }
+            if activeRunaways.contains(where: { $0.flag == .orphanCpu || $0.flag == .highCpu }) {
+                return "RUNAWAY"
+            }
+            if activeRunaways.contains(where: { $0.flag == .wakeups }) {
+                return "WAKEUPS"
+            }
+            return "NOMINAL"
+        }
+    }
+
+    public func resolveMetric(_ id: MetricID) -> MetricValue {
+        let s = snapshot
+        let cores = logicalCoreCount
+        switch id {
+        case .cpuTotal: return .number(s.cpu.totalBusy)
+        case .cpuUser: return .number(s.cpu.user)
+        case .cpuSystem: return .number(s.cpu.system)
+        case .cpuCoreCount: return .number(Double(cores))
+        case .cpuBusyCores: return .number(s.cpu.totalBusy * Double(cores))
+        case .memoryUsedFraction: return .number(s.memory.usedFraction)
+        case .memoryUsedBytes: return .number(Double(s.memory.usedBytes))
+        case .memoryTotalBytes: return .number(Double(s.memory.totalBytes))
+        case .memoryAppBytes: return .number(Double(s.memory.appBytes))
+        case .memoryWiredBytes: return .number(Double(s.memory.wiredBytes))
+        case .memoryCompressedBytes: return .number(Double(s.memory.compressedBytes))
+        case .memorySwapUsedBytes: return .number(Double(s.memory.swapUsedBytes))
+        case .networkRxRate: return .number(s.network.rxBytesPerSec)
+        case .networkTxRate: return .number(s.network.txBytesPerSec)
+        case .networkInterface: return .string(s.network.interfaceName)
+        case .hostLoad1m: return .number(s.host.load1m)
+        case .hostUptimeSec: return .number(s.host.uptimeSeconds)
+        case .memoryPressure: return .state(s.memory.pressure.label.uppercased())
+        case .procRunawayCount: return .number(Double(activeRunaways.count))
+        case .procWakeupsTotal:
+            guard let procs = s.processes, !procs.isBaseline,
+                  procs.status.freshness == .live || procs.status.freshness == .stale else { return .unavailable }
+            return .number(procs.totalPkgWakeupsPerSec)
+        case .procSentinelState:
+            return .state(sentinelStateLabel)
+        case .procDeniedCount:
+            guard let procs = s.processes else { return .unavailable }
+            return .number(Double(procs.deniedCount))
+        default:
+            return .unavailable
+        }
+    }
+
+    public func resolveSeries(_ id: MetricID) -> [Double] {
+        switch id {
+        case .cpuHistory: return cpuHistory
+        case .memoryHistory: return memoryHistory
+        case .networkRxHistory: return netRxHistory
+        case .networkTxHistory: return netTxHistory
+        default: return []
+        }
+    }
+}
+
+public struct ProjectedBadge: Equatable, Sendable {
+    public var text: String
+    public var tone: TableTone
+    public init(text: String, tone: TableTone) {
+        self.text = text; self.tone = tone
+    }
+}
+
+public struct ProjectedTableCell: Equatable, Sendable {
+    public var text: String
+    public var kind: TableColumnKind
+    public var align: TextAlign
+    public var tone: TableTone
+    public init(text: String, kind: TableColumnKind, align: TextAlign, tone: TableTone) {
+        self.text = text; self.kind = kind; self.align = align; self.tone = tone
+    }
+}
+
+public struct ProjectedTableRow: Equatable, Sendable {
+    public var cells: [ProjectedTableCell]
+    public var highlightTone: TableTone?
+    public var inlineBadge: ProjectedBadge?
+    public var isMuted: Bool
+    public init(cells: [ProjectedTableCell], highlightTone: TableTone? = nil, inlineBadge: ProjectedBadge? = nil, isMuted: Bool = false) {
+        self.cells = cells; self.highlightTone = highlightTone; self.inlineBadge = inlineBadge; self.isMuted = isMuted
+    }
+}
+
+public struct ProjectedTable: Equatable, Sendable {
+    public var columns: [TableColumnSpec]
+    public var rows: [ProjectedTableRow]
+    public var statusMessage: String?
+    public var statusTone: TableTone
+    public init(columns: [TableColumnSpec], rows: [ProjectedTableRow], statusMessage: String? = nil, statusTone: TableTone = .muted) {
+        self.columns = columns; self.rows = rows; self.statusMessage = statusMessage; self.statusTone = statusTone
+    }
+}
+
+public enum TableProjector {
+    public static func defaultColumns(for collection: CollectionID, availableWidthPt: Double) -> [TableColumnSpec] {
+        let isWide = availableWidthPt >= 260
+        switch collection {
+        case .procTopCpu, .procTopMem:
+            if isWide {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(52)),
+                    TableColumnSpec(field: .cores, label: "CORES", align: .trailing, width: .pt(52)),
+                    TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(52)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(50)),
+                    TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(50)),
+                ]
+            }
+        case .procTopWakeups:
+            if isWide {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .pid, label: "PID", align: .trailing, width: .pt(48)),
+                    TableColumnSpec(field: .wakeups, label: "WKUP", align: .trailing, width: .pt(58)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(50)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .wakeups, label: "WKUP", align: .trailing, width: .pt(56)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(48)),
+                ]
+            }
+        case .procRunaways:
+            return [
+                TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                TableColumnSpec(field: .flag, label: "STATE", kind: .pill, align: .leading, width: .pt(102)),
+                TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(50)),
+                TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(50)),
+            ]
+        case .procSentinel:
+            if availableWidthPt >= 340 {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .pid, label: "PID", align: .trailing, width: .pt(48)),
+                    TableColumnSpec(field: .flag, label: "STATE", kind: .pill, align: .leading, width: .pt(102)),
+                    TableColumnSpec(field: .wakeups, label: "WKUP", align: .trailing, width: .pt(58)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(50)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .flag, label: "STATE", kind: .pill, align: .leading, width: .pt(96)),
+                    TableColumnSpec(field: .wakeups, label: "WKUP", align: .trailing, width: .pt(56)),
+                ]
+            }
+        }
+    }
+
+    public static func resolveColumnPixelWidths(columns: [TableColumnSpec], totalPx: Int, gapPx: Int, scale: Double) -> [Int] {
+        guard !columns.isEmpty else { return [] }
+        let safeScale = (scale.isFinite && scale > 0) ? scale : 1.0
+        let totalGap = max(0, gapPx) * max(0, columns.count - 1)
+        let usableInt = max(columns.count, totalPx - totalGap)
+        let usable = Double(usableInt)
+
+        var fixedTotal = 0.0
+        var frWeights: [Double] = []
+        var maxFr = 0.0
+        for col in columns {
+            switch col.width {
+            case .pt(let pt):
+                let clampedPt = (pt.isFinite && pt > 0) ? min(pt, 1_000_000) : 0
+                fixedTotal += clampedPt * safeScale
+                frWeights.append(0)
+            case .fr(let f):
+                let safeF = (f.isFinite && f > 0) ? f : 0
+                frWeights.append(safeF)
+                if safeF > maxFr { maxFr = safeF }
+            }
+        }
+        // Normalize .fr weights by maxFr so extreme weights (e.g. 1e308fr) never overflow Double.
+        let normFr = frWeights.map { maxFr > 0 ? ($0 / maxFr) : 0 }
+        let normFrSum = normFr.reduce(0, +)
+        let frCount = normFr.filter { $0 > 0 }.count
+
+        let fixedBudget: Double
+        let frBudget: Double
+        if fixedTotal > usable && fixedTotal > 0 {
+            if frCount > 0 {
+                frBudget = min(usable * 0.45, Double(frCount) * usable * 0.15)
+                fixedBudget = max(0, usable - frBudget)
+            } else {
+                frBudget = 0
+                fixedBudget = usable
+            }
+        } else {
+            fixedBudget = fixedTotal
+            frBudget = max(0, usable - fixedTotal)
+        }
+
+        var widths: [Int] = []
+        widths.reserveCapacity(columns.count)
+        for (i, col) in columns.enumerated() {
+            let raw: Double
+            switch col.width {
+            case .pt(let pt):
+                let clampedPt = (pt.isFinite && pt > 0) ? min(pt, 1_000_000) : 0
+                let px = clampedPt * safeScale
+                raw = fixedTotal > 0 ? fixedBudget * (px / fixedTotal) : 0
+            case .fr:
+                raw = normFrSum > 0 ? frBudget * (normFr[i] / normFrSum) : 0
+            }
+            let safePx = raw.isFinite ? max(1, Int(raw.rounded(.down))) : 1
+            widths.append(safePx)
+        }
+
+        // Clamp any rounding excess from largest columns so sum(widths) <= usableInt.
+        var excess = widths.reduce(0, +) - usableInt
+        while excess > 0 {
+            guard let maxIdx = widths.indices.max(by: { widths[$0] < widths[$1] }), widths[maxIdx] > 1 else { break }
+            let trim = min(excess, widths[maxIdx] - 1)
+            widths[maxIdx] -= trim
+            excess -= trim
+        }
+        return widths
+    }
+
+    public static func project(widget: CompiledWidget, availableWidthPt: Double, frame: TelemetryFrame) -> ProjectedTable {
+        let collection = widget.bind.first?.collectionID ?? .procTopCpu
+        let columns = widget.tableColumns ?? defaultColumns(for: collection, availableWidthPt: availableWidthPt)
+        let prefix = widget.prefix ?? ""
+        let coreCount = Double(frame.logicalCoreCount)
+
+        guard let procs = frame.snapshot.processes else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for processes...", statusTone: .muted)
+        }
+        if procs.status.freshness == .permissionDenied {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Process inspection restricted", statusTone: .warning)
+        }
+        if procs.status.freshness == .unavailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Process telemetry unavailable", statusTone: .warning)
+        }
+        if procs.isBaseline || procs.status.freshness == .baseline {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Sampling processes...", statusTone: .muted)
+        }
+
+        let isStale = procs.status.freshness == .stale
+        let hasFlagColumn = columns.contains { $0.field == .flag }
+        let showOther = (collection == .procTopCpu) && (procs.otherCpuPercent ?? 0) >= 0.5
+        let reserveStale = isStale ? 1 : 0
+        let rowBudget = max(1, widget.rows - (showOther ? 1 : 0) - reserveStale)
+        let activeRunaways = frame.activeRunaways
+
+        let ordered: [ProcessRow]
+        switch collection {
+        case .procTopCpu:
+            var seen = Set<ProcessKey>()
+            var combined: [ProcessRow] = []
+            for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
+            for r in procs.topCpu where seen.insert(r.key).inserted { combined.append(r) }
+            ordered = Array(combined.prefix(rowBudget))
+        case .procTopMem:
+            ordered = Array(procs.topMem.prefix(rowBudget))
+        case .procTopWakeups:
+            ordered = Array(procs.topWakeups.prefix(rowBudget))
+        case .procRunaways:
+            ordered = Array(activeRunaways.prefix(rowBudget))
+        case .procSentinel:
+            var seen = Set<ProcessKey>()
+            var combined: [ProcessRow] = []
+            for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
+            for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
+            ordered = Array(combined.prefix(rowBudget))
+        }
+
+        var projectedRows: [ProjectedTableRow] = []
+        for row in ordered {
+            let isFlagged = row.flag != .none && !frame.ignoredProcessKeys.contains(row.key)
+            let highlightTone: TableTone? = isFlagged ? (row.flag == .wakeups ? .warning : .critical) : nil
+            let inlineBadge: ProjectedBadge? = (!hasFlagColumn && isFlagged)
+                ? ProjectedBadge(text: formatRunawayTag(row), tone: row.flag == .wakeups ? .warning : .critical)
+                : nil
+
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .name:
+                    return ProjectedTableCell(text: "\(prefix)\(row.name)", kind: col.kind, align: col.align, tone: .neutral)
+                case .pid:
+                    return ProjectedTableCell(text: String(row.key.pid), kind: col.kind, align: col.align, tone: .muted)
+                case .cpuPct:
+                    let macPct = row.cpuPercent / coreCount
+                    let tone: TableTone = macPct >= 25 ? .critical : (macPct >= 10 ? .warning : .neutral)
+                    return ProjectedTableCell(text: formatFixed(macPct, digits: 1) + "%", kind: col.kind, align: col.align, tone: tone)
+                case .cores:
+                    let coresVal = row.cpuPercent / 100.0
+                    let text = formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c"
+                    return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: coresVal >= 1.0 ? .warning : .neutral)
+                case .mem:
+                    return ProjectedTableCell(text: formatBytes(Double(row.footprintBytes)), kind: col.kind, align: col.align, tone: .neutral)
+                case .wakeups:
+                    let tone: TableTone = row.pkgWakeupsPerSec >= 300 ? .critical : (row.pkgWakeupsPerSec >= 120 ? .warning : .muted)
+                    return ProjectedTableCell(text: formatPerSec(row.pkgWakeupsPerSec), kind: col.kind, align: col.align, tone: tone)
+                case .flag:
+                    if isFlagged {
+                        return ProjectedTableCell(text: formatRunawayTag(row), kind: col.kind, align: col.align, tone: row.flag == .wakeups ? .warning : .critical)
+                    } else if row.pkgWakeupsPerSec >= 300 {
+                        return ProjectedTableCell(text: "HIGH WKUP", kind: col.kind, align: col.align, tone: .warning)
+                    } else {
+                        return ProjectedTableCell(text: "OK", kind: col.kind, align: col.align, tone: .ok)
+                    }
+                case .hotFor:
+                    let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
+                    let text = hot >= 1 ? formatShortDuration(hot) : "--"
+                    return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
+                }
+            }
+            projectedRows.append(ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: inlineBadge, isMuted: false))
+        }
+
+        if showOther, let other = procs.otherCpuPercent {
+            let macPct = other / coreCount
+            let coresVal = other / 100.0
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .name: return ProjectedTableCell(text: "\(prefix)system / unattributed", kind: .text, align: col.align, tone: .muted)
+                case .cpuPct: return ProjectedTableCell(text: formatFixed(macPct, digits: 1) + "%", kind: .text, align: col.align, tone: .muted)
+                case .cores: return ProjectedTableCell(text: formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c", kind: .text, align: col.align, tone: .muted)
+                case .mem: return ProjectedTableCell(text: "sys", kind: .text, align: col.align, tone: .muted)
+                default: return ProjectedTableCell(text: "--", kind: .text, align: col.align, tone: .muted)
+                }
+            }
+            projectedRows.append(ProjectedTableRow(cells: cells, highlightTone: nil, inlineBadge: nil, isMuted: true))
+        }
+
+        if projectedRows.isEmpty {
+            if isStale {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale process snapshot", statusTone: .warning)
+            }
+            switch collection {
+            case .procRunaways:
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)NOMINAL · No active runaways", statusTone: .ok)
+            case .procSentinel:
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)NOMINAL · 0 idle wakeups/s", statusTone: .ok)
+            case .procTopWakeups:
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)0 idle wakeups/s observed", statusTone: .muted)
+            default:
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)No process rows", statusTone: .muted)
+            }
+        }
+
+        let staleNote: String? = isStale ? "\(prefix)Stale process snapshot" : nil
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
+    }
+}

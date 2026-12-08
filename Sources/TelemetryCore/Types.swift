@@ -65,13 +65,49 @@ public struct ProcessRow: Equatable, Codable, Sendable {
         self.pkgWakeupsPerSec = pkgWakeupsPerSec; self.executablePath = executablePath; self.parentPid = parentPid
     }
 }
-public struct ProcessSnapshot: Equatable, Codable, Sendable {
-    public var topCpu, topMem, runaways: [ProcessRow]
+public enum SampleFreshness: String, Equatable, Codable, Sendable {
+    case live, baseline, stale, unavailable, permissionDenied
+}
+public struct SampleCoverage: Equatable, Codable, Sendable {
+    public var observedCount: Int
     public var deniedCount: Int
+    public var isPartial: Bool { deniedCount > 0 }
+    public init(observedCount: Int, deniedCount: Int) {
+        self.observedCount = observedCount; self.deniedCount = deniedCount
+    }
+}
+public struct DomainStatus: Equatable, Codable, Sendable {
+    public var freshness: SampleFreshness
+    public var updatedMonotonicNs: UInt64?
+    public var coverage: SampleCoverage?
+    public init(freshness: SampleFreshness, updatedMonotonicNs: UInt64? = nil, coverage: SampleCoverage? = nil) {
+        self.freshness = freshness; self.updatedMonotonicNs = updatedMonotonicNs; self.coverage = coverage
+    }
+}
+public struct ProcessSnapshot: Equatable, Codable, Sendable {
+    public var topCpu, topMem, topWakeups, runaways: [ProcessRow]
+    public var deniedCount: Int
+    public var observedCount: Int
+    public var totalPkgWakeupsPerSec: Double
     public var otherCpuPercent: Double?
     public var isBaseline: Bool
-    public init(topCpu: [ProcessRow], topMem: [ProcessRow], deniedCount: Int, otherCpuPercent: Double?, isBaseline: Bool, runaways: [ProcessRow] = []) {
-        self.topCpu = topCpu; self.topMem = topMem; self.deniedCount = deniedCount; self.otherCpuPercent = otherCpuPercent; self.isBaseline = isBaseline; self.runaways = runaways
+    public var status: DomainStatus
+    public init(
+        topCpu: [ProcessRow], topMem: [ProcessRow], deniedCount: Int, otherCpuPercent: Double?, isBaseline: Bool,
+        runaways: [ProcessRow] = [], topWakeups: [ProcessRow] = [], totalPkgWakeupsPerSec: Double = 0,
+        observedCount: Int? = nil, status: DomainStatus? = nil
+    ) {
+        self.topCpu = topCpu; self.topMem = topMem; self.topWakeups = topWakeups; self.runaways = runaways
+        self.deniedCount = deniedCount; self.otherCpuPercent = otherCpuPercent; self.isBaseline = isBaseline
+        let obs = observedCount ?? Set((topCpu + topMem + topWakeups + runaways).map(\.key)).count
+        self.observedCount = obs
+        self.totalPkgWakeupsPerSec = totalPkgWakeupsPerSec
+        if let status {
+            self.status = status
+        } else {
+            let freshness: SampleFreshness = (obs == 0 && deniedCount > 0) ? .permissionDenied : (isBaseline ? .baseline : .live)
+            self.status = DomainStatus(freshness: freshness, coverage: SampleCoverage(observedCount: obs, deniedCount: deniedCount))
+        }
     }
 }
 public struct PerfLevelInfo: Equatable, Codable, Sendable {
@@ -154,14 +190,21 @@ public struct QuantizedTelemetry: Equatable, Codable, Sendable {
 }
 public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var monotonicNs: UInt64
+    public var wallUnixSeconds: Double?
     public var cpu: CPUSnapshot
     public var memory: MemorySnapshot
     public var network: NetworkSnapshot
     public var quantized: QuantizedTelemetry
     public var host: HostSnapshot
     public var processes: ProcessSnapshot?
-    public init(monotonicNs: UInt64, cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil) {
-        self.monotonicNs = monotonicNs; self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized; self.host = host; self.processes = processes
+    public init(
+        monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
+        cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
+        host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil
+    ) {
+        self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
+        self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
+        self.host = host; self.processes = processes
     }
 }
 public struct RingBuffer<Element> {

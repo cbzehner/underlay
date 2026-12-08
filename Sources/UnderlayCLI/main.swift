@@ -54,7 +54,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .memorySwapUsedBytes: .number(2.1 * 1_073_741_824), .networkRxRate: .number(420 * 1024),
                 .networkTxRate: .number(115 * 1024), .networkInterface: .string("en0"),
                 .hostLoad1m: .number(2.15), .hostUptimeSec: .number(185_400), .memoryPressure: .state("NORMAL"),
-                .procRunawayCount: .number(0),
+                .procRunawayCount: .number(0), .procWakeupsTotal: .number(184),
+                .procSentinelState: .state("NOMINAL"), .procDeniedCount: .number(18),
             ]
             var i = 1
             while i < options.count {
@@ -85,6 +86,10 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 for pw in placed.widgets {
                     if let tmpl = pw.widget.template {
                         print("    text: \(tmpl.render { overrides[$0] ?? .unavailable })")
+                    } else if pw.widget.kind == .table, let colID = pw.widget.bind.first?.collectionID {
+                        let cols = pw.widget.tableColumns ?? TableProjector.defaultColumns(for: colID, availableWidthPt: pw.rect.width)
+                        let desc = cols.map { "\($0.label)(\($0.kind.rawValue))" }.joined(separator: " | ")
+                        print("    table[\(colID.rawValue)]: \(desc)")
                     }
                 }
             }
@@ -165,11 +170,11 @@ func output(_ snapshot: TelemetrySnapshot) {
 }
 switch mode {
 case .once:
-    _ = engine.sample(at: now()); pause(effectiveIntervalMs); output(engine.sample(at: now()))
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970))
 case .watch:
-    _ = engine.sample(at: now())
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970)
     var emitted = 0
-    while count == 0 || emitted < count { pause(effectiveIntervalMs); output(engine.sample(at: now())); emitted += 1 }
+    while count == 0 || emitted < count { pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970)); emitted += 1 }
 case .bench:
     var durations = [Double](); durations.reserveCapacity(iterations)
     for _ in 0..<iterations { let start = now(); _ = engine.sample(at: start); durations.append(Double(now() - start) / 1000) }

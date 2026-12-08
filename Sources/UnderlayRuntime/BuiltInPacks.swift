@@ -647,5 +647,124 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "sentinel",
+            name: "Sentinel Wall",
+            description: "Runaway & idle-wakeup sentinel ledger paired with CPU and memory vitals",
+            json5: """
+            {
+              // Sentinel Wall: Runaway & Wakeup Sentinel with typed pill columns and live system vitals
+              schemaVersion: 1,
+              id: 'sentinel',
+              name: 'Sentinel Wall',
+              description: 'Runaway & idle-wakeup sentinel ledger paired with CPU and memory vitals',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'RUNAWAY SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int} · {proc.deniedCount:int} RESTRICTED', color: '$ink', fontSize: 14, size: '22pt' },
+                    {
+                      kind: 'table', bind: 'proc.sentinel', rows: 10, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr',
+                      columns: [
+                        { field: 'name', label: 'PROCESS', width: '1fr' },
+                        { field: 'pid', label: 'PID', align: 'trailing', width: '48pt' },
+                        { field: 'flag', label: 'STATE', kind: 'pill', align: 'leading', width: '104pt' },
+                        { field: 'wakeups', label: 'WKUP', align: 'trailing', width: '58pt' },
+                        { field: 'cpuPct', label: 'CPU', align: 'trailing', width: '52pt' },
+                      ],
+                    },
+                  ],
+                },
+                cpu: {
+                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · LOAD {host.load1m:float2}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 120, rows: 40, color: '$green', secondaryColor: '$amber', size: '2fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
+                  ],
+                },
+                mem: {
+                  title: 'MEM', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'MEMORY {memory.usedFraction:pct0}\\t{memory.pressure:state}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'APP {memory.appBytes:gib1} · WIR {memory.wiredBytes:gib1} · CMP {memory.compressedBytes:gib1} · SWP {memory.swapUsedBytes:gib1}', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'segments', bind: 'memory.segments', columns: 24, color: '$slate', secondaryColor: '$sky', size: '12pt' },
+                    { kind: 'trace', bind: 'memory.history', style: 'line', columns: 120, rows: 28, color: '$slate', size: '1fr' },
+                  ],
+                },
+                topCpu: {
+                  title: 'TOP CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$ink',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'TOP CPU\\t{cpu.coreCount:int} CORES', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.topCpu', rows: 8, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$green',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}', color: '$green', fontSize: 12, size: '78pt' },
+                    { kind: 'text', text: 'MEM {memory.usedFraction:pct0} {memory.pressure:state}', color: '$slate', fontSize: 12, size: '126pt' },
+                    { kind: 'text', text: '{network.interface:str} DN {network.rxRate:rate} UP {network.txRate:rate}', color: '$sky', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.25fr', '1fr'], rows: ['1fr', '1.15fr'],
+                    cells: [
+                      { panel: 'cpu', cell: [0, 0, 1, 1] },
+                      { panel: 'mem', cell: [1, 0, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 1, 1, 1] },
+                      { panel: 'topCpu', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.2fr', '1.1fr', '0.9fr', '1fr'],
+                    cells: [
+                      { panel: 'sentinel', cell: [0, 0, 1, 1] },
+                      { panel: 'cpu', cell: [0, 1, 1, 1] },
+                      { panel: 'mem', cell: [0, 2, 1, 1] },
+                      { panel: 'topCpu', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 520, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'wakeups', holdTicks: 0, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
+                { scope: 'cpu', metric: 'cpu.total', op: 'gt', value: 0.80, clearValue: 0.70, set: { border: '$coral', accent: '$coral' } },
+                { scope: 'mem', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

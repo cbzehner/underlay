@@ -281,4 +281,67 @@ import Testing
         snap = sampler.sample(at: UInt64(10 + 363 * 10) * sec, hostTicks: [], isOnBattery: false)
         #expect(snap.runaways.isEmpty)
     }
+
+    @Test func fullScanTopWakeupsFreshnessCoverageAndWallClock() {
+        let sec: UInt64 = 1_000_000_000
+        // topLimit = 2: PIDs 10 & 11 dominate CPU and memory; PID 12 has tiny CPU/mem but highest wakeups.
+        // Full-scan ranking must surface PID 12 at topWakeups[0] and resolve its name!
+        let f0: [Int32: ProcessReadResult] = [
+            10: usage(100, 0, 500, wakeups: 0),
+            11: usage(100, 0, 400, wakeups: 100),
+            12: usage(100, 0, 10, wakeups: 1_000),
+            13: usage(100, 0, 5, wakeups: 200),
+            14: .denied,
+        ]
+        let f1: [Int32: ProcessReadResult] = [
+            10: usage(100, 2 * sec, 500, wakeups: 20),       // 100% CPU, 10 wkups/s
+            11: usage(100, 1 * sec, 400, wakeups: 300),      // 50% CPU, 100 wkups/s
+            12: usage(100, 0, 10, wakeups: 2_000),           // 0% CPU, 500 wkups/s (not in topCpu or topMem!)
+            13: usage(100, 0, 5, wakeups: 200),              // 0% CPU, 0 wkups/s (excluded from topWakeups)
+            14: .denied,
+        ]
+        let trace = ProcessTrace([f0, f1])
+        let sampler = ProcessSampler(probe: trace, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 10, topLimit: 2, selfPid: 999_999)
+        let engine = TelemetryEngine(probe: Trace([raw([tick(0, 0, 0)]), raw([tick(10, 0, 90)]), raw([tick(20, 0, 180)])]), maxSampleGapSeconds: 10, processSampler: sampler)
+
+        let s0 = engine.sample(at: 1 * sec, wallUnixSeconds: 1_700_000_001.5, capabilities: [.coreFast, .processes])
+        #expect(s0.wallUnixSeconds == 1_700_000_001.5)
+        #expect(s0.processes?.status.freshness == .baseline)
+        #expect(s0.processes?.status.coverage == SampleCoverage(observedCount: 4, deniedCount: 1))
+        #expect(s0.processes?.topWakeups.isEmpty == true)
+
+        trace.advance()
+        let s1 = engine.sample(at: 3 * sec, wallUnixSeconds: 1_700_000_003.5, capabilities: [.coreFast, .processes])
+        let procs = s1.processes!
+        #expect(procs.status.freshness == .live)
+        #expect(procs.status.updatedMonotonicNs == 3 * sec)
+        #expect(procs.observedCount == 4 && procs.deniedCount == 1)
+        #expect(procs.status.coverage?.isPartial == true)
+        #expect(procs.topCpu.map(\.key.pid) == [10, 11])
+        #expect(procs.topMem.map(\.key.pid) == [10, 11])
+        #expect(procs.topWakeups.map(\.key.pid) == [12, 11])
+        #expect(procs.topWakeups[0].name == "proc12")
+        #expect(abs(procs.topWakeups[0].pkgWakeupsPerSec - 500.0) < 0.001)
+        #expect(abs(procs.totalPkgWakeupsPerSec - 610.0) < 0.001)
+
+        // Sampling only coreFast past maxSampleGapSeconds marks cached processes stale without dropping rows.
+        let s2 = engine.sample(at: 20 * sec, capabilities: [.coreFast])
+        #expect(s2.processes?.status.freshness == .stale)
+        #expect(s2.processes?.topWakeups.map(\.key.pid) == [12, 11])
+
+        // All-denied scan reports .permissionDenied freshness.
+        let deniedSampler = ProcessSampler(probe: ProcessTrace([[1: .denied, 2: .denied]]), timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 10, selfPid: 999_999)
+        let deniedSnap = deniedSampler.sample(at: 1 * sec, hostTicks: [])
+        #expect(deniedSnap.status.freshness == .permissionDenied)
+        #expect(deniedSnap.status.coverage == SampleCoverage(observedCount: 0, deniedCount: 2))
+
+        // Failed PID scan (0 observed, 0 denied) reports .unavailable even after a baseline scan.
+        let emptyTrace = ProcessTrace([[10: usage(100, 0)], [:]])
+        let emptySampler = ProcessSampler(probe: emptyTrace, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 10, selfPid: 999_999)
+        _ = emptySampler.sample(at: 1 * sec, hostTicks: [])
+        emptyTrace.advance()
+        let failedSnap = emptySampler.sample(at: 2 * sec, hostTicks: [])
+        #expect(failedSnap.status.freshness == .unavailable)
+        #expect(failedSnap.status.coverage == SampleCoverage(observedCount: 0, deniedCount: 0))
+    }
 }

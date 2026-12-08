@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import TelemetryCore
 import Testing
 @testable import UnderlayRuntime
 
@@ -106,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 7)
+        #expect(BuiltInPacks.all.count == 8)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -238,7 +239,7 @@ import Testing
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PackStore(packsDirectory: dir.appendingPathComponent("packs"), sentinelDirectory: dir)
-        #expect(store.allDescriptors().count == 7)
+        #expect(store.allDescriptors().count == 8)
         let (dupID, url) = try store.duplicatePack(id: "ricer")
         #expect(dupID == "my-ricer")
         #expect(store.pack(id: dupID)?.isUserPack == true)
@@ -262,5 +263,193 @@ import Testing
         #expect(store.hadUncleanUserPackBoot())
         store.clearLoadingSentinel()
         #expect(!store.hadUncleanUserPackBoot())
+    }
+
+    @Test func ruleEvaluatorDecouplesHoldTicksFromForcedRepaints() throws {
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "flight")!.json5.utf8)).get()
+        let eval = RuleEvaluator()
+        // Tick 1 (ns=100): memory pressure critical (holdTicks=2) + 1 runaway (holdTicks=0).
+        let t1 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 100) {
+            if $0 == .memoryPressure { return .state("CRITICAL") }
+            if $0 == .procRunawayCount { return .number(1) }
+            return .number(0.2)
+        }
+        #expect(t1.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(t1.perPanel["dossier"] != nil)
+
+        // Forced repaint at SAME ns=100 after user ignores the runaway: holdTicks=0 rule clears immediately!
+        let t1Ignored = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 100) {
+            if $0 == .memoryPressure { return .state("CRITICAL") }
+            if $0 == .procRunawayCount { return .number(0) }
+            return .number(0.2)
+        }
+        #expect(t1Ignored.perPanel["dossier"] == nil)
+        #expect(t1Ignored.perPanel["coreBank"]?.chrome == .hazard)
+
+        // Tick 2 (ns=200): pressure returns to NORMAL -> holdRemaining 2 -> 1.
+        let t2 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 200) {
+            $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
+        }
+        #expect(t2.perPanel["coreBank"]?.chrome == .hazard)
+        // Multiple forced repaints at SAME ns=200 must NOT decrement holdRemaining!
+        for _ in 0..<5 {
+            let repaint = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 200) {
+                $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
+            }
+            #expect(repaint.perPanel["coreBank"]?.chrome == .hazard)
+        }
+
+        // Tick 3 (ns=300): holdRemaining 1 -> 0 (still held for Tick 3!).
+        let t3 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 300) {
+            $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
+        }
+        #expect(t3.perPanel["coreBank"]?.chrome == .hazard)
+        // Forced repaint during final hold tick (ns=300) must STILL stay held!
+        let t3Repaint = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 300) {
+            $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
+        }
+        #expect(t3Repaint.perPanel["coreBank"]?.chrome == .hazard)
+
+        // Tick 4 (ns=400): hold expired, rule clears cleanly.
+        let t4 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 400) {
+            $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
+        }
+        #expect(t4.perPanel["coreBank"] == nil)
+    }
+
+    @Test func typedTableColumnsAndStateRulesValidation() throws {
+        let sentinel = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "sentinel")!.json5.utf8)).get()
+        let sentinelTable = try #require(sentinel.panels["sentinel"]?.widgets.first { $0.kind == .table })
+        #expect(sentinelTable.tableColumns?.map(\.field) == [.name, .pid, .flag, .wakeups, .cpuPct])
+        #expect(sentinelTable.tableColumns?[2].kind == .pill)
+        #expect(formatPerSec(0) == "0/s")
+        #expect(formatPerSec(485) == "485/s")
+        #expect(formatPerSec(1_250) == "1.3k/s")
+        #expect(formatPerSec(12_400) == "12k/s")
+
+        let badField = BuiltInPacks.source(id: "sentinel")!.json5.replacingOccurrences(of: "field: 'wakeups'", with: "field: 'wakeupz'")
+        if case .failure(let err) = PackCompiler.compile(data: Data(badField.utf8)) {
+            #expect(err.message.contains("did you mean 'wakeups'"))
+        } else { Issue.record("Expected unknown table field error") }
+
+        let badState = BuiltInPacks.source(id: "sentinel")!.json5.replacingOccurrences(of: "value: 'wakeups'", with: "value: 'bogus'")
+        if case .failure(let err) = PackCompiler.compile(data: Data(badState.utf8)) {
+            #expect(err.message.contains("Invalid state 'bogus' for 'proc.sentinelState'"))
+        } else { Issue.record("Expected invalid sentinel state error") }
+
+        // Legacy schemaVersion 1 pack with integer `columns` on a table widget remains valid and keeps bounds.
+        let legacyTable = """
+        {
+          schemaVersion: 1, id: 'legacy-tbl', name: 'Legacy Table',
+          panels: { p: { widgets: [{ kind: 'table', bind: 'proc.topCpu', columns: 12, rows: 6, color: '#ffffff' }] } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """
+        let legacyCompiled = try PackCompiler.compile(data: Data(legacyTable.utf8)).get()
+        let legacyWidget = try #require(legacyCompiled.panels["p"]?.widgets.first)
+        #expect(legacyWidget.columns == 12 && legacyWidget.tableColumns == nil)
+        let legacyTooWide = legacyTable.replacingOccurrences(of: "columns: 12", with: "columns: 513")
+        if case .success = PackCompiler.compile(data: Data(legacyTooWide.utf8)) {
+            Issue.record("Expected legacy table integer columns > 512 to fail validation")
+        }
+
+        // Reject out-of-range track weights (> 1_000_000) at compile time.
+        let hugeWeight = BuiltInPacks.source(id: "sentinel")!.json5.replacingOccurrences(of: "width: '1fr'", with: "width: '1e308fr'")
+        if case .success = PackCompiler.compile(data: Data(hugeWeight.utf8)) {
+            Issue.record("Expected huge track weight to fail validation")
+        }
+    }
+
+    @Test func tableProjectorSentinelWakeupsPillsAndCoverage() throws {
+        let sentinel = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "sentinel")!.json5.utf8)).get()
+        let sentinelWidget = try #require(sentinel.panels["sentinel"]?.widgets.first { $0.kind == .table })
+        let topCpuWidget = try #require(sentinel.panels["topCpu"]?.widgets.first { $0.kind == .table })
+
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 10), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16_000_000_000, usedBytes: 8_000_000_000, appBytes: 4_000_000_000, wiredBytes: 2_000_000_000, compressedBytes: 2_000_000_000, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let orphan = ProcessRow(key: ProcessKey(pid: 48219, startAbstime: 100), name: "node-worker", cpuPercent: 180, footprintBytes: 300_000_000, flag: .orphanCpu, awakeAgeSeconds: 260, observedHotSeconds: 260, pkgWakeupsPerSec: 540)
+        let wakeHog = ProcessRow(key: ProcessKey(pid: 412, startAbstime: 50), name: "WindowServer", cpuPercent: 20, footprintBytes: 400_000_000, flag: .none, pkgWakeupsPerSec: 320)
+        let quiet = ProcessRow(key: ProcessKey(pid: 500, startAbstime: 60), name: "Finder", cpuPercent: 2, footprintBytes: 100_000_000, flag: .none, pkgWakeupsPerSec: 40)
+
+        let procs = ProcessSnapshot(
+            topCpu: [orphan, wakeHog, quiet], topMem: [wakeHog, orphan, quiet], deniedCount: 12,
+            otherCpuPercent: 15.0, isBaseline: false,
+            runaways: [orphan], topWakeups: [orphan, wakeHog, quiet], totalPkgWakeupsPerSec: 900,
+            observedCount: 3, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000, coverage: SampleCoverage(observedCount: 3, deniedCount: 12))
+        )
+        let snap = TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, processes: procs)
+        let frame = TelemetryFrame(snapshot: snap, cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+
+        #expect(frame.resolveMetric(.procSentinelState) == .state("RUNAWAY"))
+        #expect(frame.resolveMetric(.procWakeupsTotal) == .number(900))
+        #expect(frame.resolveMetric(.procDeniedCount) == .number(12))
+
+        // Sentinel pins runaway once (deduped), followed by wakeHog and quiet, with typed pill tones.
+        let projected = TableProjector.project(widget: sentinelWidget, availableWidthPt: 520, frame: frame)
+        #expect(projected.rows.count == 3)
+        #expect(projected.rows[0].highlightTone == .critical)
+        #expect(projected.rows[0].cells[2].kind == .pill && projected.rows[0].cells[2].tone == .critical && projected.rows[0].cells[2].text.hasPrefix("ORPHAN"))
+        #expect(projected.rows[1].cells[2].text == "HIGH WKUP" && projected.rows[1].cells[2].tone == .warning)
+        #expect(projected.rows[2].cells[2].text == "OK" && projected.rows[2].cells[2].tone == .ok)
+
+        // Default proc.topCpu carries inlineBadge for flagged rows + honest system / unattributed remainder.
+        let topCpuProj = TableProjector.project(widget: topCpuWidget, availableWidthPt: 400, frame: frame)
+        #expect(topCpuProj.rows[0].inlineBadge?.tone == .critical)
+        #expect(topCpuProj.rows.last?.isMuted == true)
+        #expect(topCpuProj.rows.last?.cells.first?.text == "system / unattributed")
+
+        // Ignoring the orphan drops sentinelState back to NOMINAL.
+        let ignoredFrame = TelemetryFrame(snapshot: snap, cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil, ignoredProcessKeys: [orphan.key])
+        #expect(ignoredFrame.resolveMetric(.procSentinelState) == .state("NOMINAL"))
+
+        // Permission-denied, unavailable, and stale empty freshness states project honest messages.
+        let deniedSnap = TelemetrySnapshot(monotonicNs: 2_000, cpu: cpu, memory: mem, network: net, quantized: quant, processes: ProcessSnapshot(topCpu: [], topMem: [], deniedCount: 40, otherCpuPercent: nil, isBaseline: false, observedCount: 0))
+        let deniedFrame = TelemetryFrame(snapshot: deniedSnap, cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(deniedFrame.resolveMetric(.procSentinelState) == .state("UNAVAILABLE"))
+        #expect(deniedFrame.resolveMetric(.procWakeupsTotal) == .unavailable)
+        #expect(TableProjector.project(widget: sentinelWidget, availableWidthPt: 520, frame: deniedFrame).statusMessage == "Process inspection restricted")
+
+        let unavailableProcs = ProcessSnapshot(topCpu: [], topMem: [], deniedCount: 0, otherCpuPercent: nil, isBaseline: false, observedCount: 0, status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: 3_000, coverage: SampleCoverage(observedCount: 0, deniedCount: 0)))
+        let unavailableFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 3_000, cpu: cpu, memory: mem, network: net, quantized: quant, processes: unavailableProcs), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(unavailableFrame.resolveMetric(.procSentinelState) == .state("UNAVAILABLE"))
+        #expect(unavailableFrame.resolveMetric(.procWakeupsTotal) == .unavailable)
+        #expect(TableProjector.project(widget: sentinelWidget, availableWidthPt: 520, frame: unavailableFrame).statusMessage == "Process telemetry unavailable")
+
+        let staleEmptyProcs = ProcessSnapshot(topCpu: [], topMem: [], deniedCount: 0, otherCpuPercent: nil, isBaseline: false, runaways: [], topWakeups: [], totalPkgWakeupsPerSec: 0, observedCount: 3, status: DomainStatus(freshness: .stale, updatedMonotonicNs: 1_000, coverage: SampleCoverage(observedCount: 3, deniedCount: 0)))
+        let staleEmptyFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 4_000, cpu: cpu, memory: mem, network: net, quantized: quant, processes: staleEmptyProcs), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        let staleProjected = TableProjector.project(widget: sentinelWidget, availableWidthPt: 520, frame: staleEmptyFrame)
+        #expect(staleProjected.statusMessage == "Stale process snapshot" && staleProjected.statusTone == .warning)
+
+        // Column width resolution stays strictly within totalPx even when fixed > usable or fr weights are huge.
+        let tightCols = [
+            TableColumnSpec(field: .name, width: .fr(1)),
+            TableColumnSpec(field: .flag, width: .pt(240)),
+        ]
+        let tightWidths = TableProjector.resolveColumnPixelWidths(columns: tightCols, totalPx: 200, gapPx: 6, scale: 1.0)
+        #expect(tightWidths.count == 2 && tightWidths[0] >= 1 && tightWidths[1] >= 1)
+        #expect(tightWidths.reduce(0, +) + 6 <= 200)
+
+        let extremeCols = [
+            TableColumnSpec(field: .name, width: .fr(1e308)),
+            TableColumnSpec(field: .cpuPct, width: .pt(50)),
+        ]
+        let extremeWidths = TableProjector.resolveColumnPixelWidths(columns: extremeCols, totalPx: 200, gapPx: 6, scale: 1.0)
+        #expect(extremeWidths.count == 2 && extremeWidths.reduce(0, +) + 6 <= 200)
+    }
+
+    @Test func multiDisplayAggregateResourceBudget() throws {
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "sentinel")!.json5.utf8)).get()
+        let fourK = PackCompiler.standardDisplayFixtures[1]
+        let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fourK.size, visibleRect: fourK.visibleRect, backingScale: fourK.backingScale)
+        let single = PackCompiler.aggregateResources([plan])
+        #expect(!PackCompiler.exceedsAggregateBudget(single))
+        let huge = ResourceEstimate(expandedLayers: 500, plotTexels: 100, shapeAreaPx: 100, ownedRasterBytes: PackCompiler.maxAggregateRasterBytes + 1)
+        #expect(PackCompiler.exceedsAggregateBudget(huge))
     }
 }

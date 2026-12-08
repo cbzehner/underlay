@@ -4,6 +4,21 @@ import Foundation
 public enum PackCompiler {
     public static let maxFileBytes = 256 * 1024
     public static let maxNestingDepth = 12
+    public static let maxAggregateExpandedLayers = 3_000
+    public static let maxAggregatePlotTexels = 2_400_000
+    public static let maxAggregateShapeAreaPx = 8_000_000
+    public static let maxAggregateRasterBytes = 48 * 1024 * 1024
+
+    public static func aggregateResources(_ plans: [ResolvedDisplayPlan]) -> ResourceEstimate {
+        plans.reduce(ResourceEstimate()) { $0.adding($1.resources) }
+    }
+
+    public static func exceedsAggregateBudget(_ total: ResourceEstimate) -> Bool {
+        total.expandedLayers > maxAggregateExpandedLayers
+            || total.plotTexels > maxAggregatePlotTexels
+            || total.shapeAreaPx > maxAggregateShapeAreaPx
+            || total.ownedRasterBytes > maxAggregateRasterBytes
+    }
     public static let standardDisplayFixtures = [
         DisplayFixture(name: "laptop", size: PackSize(width: 1728, height: 1025), backingScale: 2),
         DisplayFixture(name: "4k", size: PackSize(width: 3840, height: 2160), backingScale: 2),
@@ -82,14 +97,14 @@ public enum PackCompiler {
             if x == nil, let fallback { return fallback }
             if let s = x as? String {
                 for suffix in ["fr", "pt"] where s.hasSuffix(suffix) {
-                    if let n = Double(s.dropLast(suffix.count)), n.isFinite, n > 0 {
+                    if let n = Double(s.dropLast(suffix.count)), n.isFinite, n > 0, n <= 1_000_000 {
                         return suffix == "fr" ? .fr(n) : .pt(n)
                     }
                 }
                 throw PackValidationError("Invalid track '\(s)' at \(path)")
             }
             let n = try number(x, path)
-            guard n > 0 else { throw PackValidationError("Track must be positive at \(path)") }
+            guard n > 0, n <= 1_000_000 else { throw PackValidationError("Track must be in (0, 1000000] at \(path)") }
             return .pt(n)
         }
 
@@ -178,7 +193,56 @@ public enum PackCompiler {
                 }
                 let defaultCols = (kind == .dotPlot || kind == .trace) ? 128 : (kind == .segments ? 20 : 12)
                 let defaultRows = (kind == .dotPlot || kind == .trace) ? 32 : (kind == .table ? 8 : 1)
-                let columns = try integer(w["columns"], path + ".columns", default: defaultCols)
+                let columns: Int
+                var tableColumns: [TableColumnSpec]? = nil
+                if kind == .table {
+                    if let rawCols = w["columns"] {
+                        if let arr = rawCols as? [Any] {
+                            columns = defaultCols
+                            guard !arr.isEmpty, arr.count <= 8 else {
+                                throw PackValidationError("\(path).columns must be an array of 1..8 column objects for table widgets")
+                            }
+                            guard let collection = bindings.first?.collectionID else {
+                                throw PackValidationError("Table widget at \(path) must bind to a table collection")
+                            }
+                            let supported = collection.supportedFields
+                            var parsedCols: [TableColumnSpec] = []
+                            for (ci, rawCol) in arr.enumerated() {
+                                let cp = "\(path).columns[\(ci)]"
+                                let c = try object(rawCol, cp, ["field", "label", "kind", "align", "width"])
+                                let fieldName = try string(c["field"], cp + ".field")
+                                guard let field = TableField(rawValue: fieldName) else {
+                                    throw PackValidationError("Unknown table field '\(fieldName)' at \(cp).field" + suggestion(fieldName, TableField.allCases.map(\.rawValue)))
+                                }
+                                guard supported.contains(field) else {
+                                    throw PackValidationError("Field '\(fieldName)' is not valid for '\(collection.rawValue)' at \(cp).field" + suggestion(fieldName, supported.map(\.rawValue)))
+                                }
+                                let label: String?
+                                if let rawLabel = c["label"] {
+                                    let s = try string(rawLabel, cp + ".label")
+                                    guard !s.isEmpty, s.count <= 24 else {
+                                        throw PackValidationError("Invalid table column label at \(cp).label (1..24 chars)")
+                                    }
+                                    label = s
+                                } else {
+                                    label = nil
+                                }
+                                let colKind = try c["kind"].map { try enumValue($0, cp + ".kind", TableColumnKind.self) }
+                                let colAlign = try c["align"].map { try enumValue($0, cp + ".align", TextAlign.self) }
+                                let colWidth = try c["width"].map { try parseTrack($0, cp + ".width") }
+                                parsedCols.append(TableColumnSpec(field: field, label: label, kind: colKind, align: colAlign, width: colWidth))
+                            }
+                            tableColumns = parsedCols
+                        } else {
+                            // Preserve schemaVersion 1 compatibility for legacy integer columns on table widgets.
+                            columns = try integer(rawCols, path + ".columns", default: defaultCols)
+                        }
+                    } else {
+                        columns = defaultCols
+                    }
+                } else {
+                    columns = try integer(w["columns"], path + ".columns", default: defaultCols)
+                }
                 let rows = try integer(w["rows"], path + ".rows", default: defaultRows)
                 guard columns > 0, rows > 0, columns <= 512, rows <= 128,
                       (kind != .table || rows <= 40),
@@ -212,7 +276,7 @@ public enum PackCompiler {
                     color: wColor, secondaryColor: secondary,
                     fontSize: try number(w["fontSize"], path + ".fontSize", default: 12),
                     align: try enumValue(w["align"], path + ".align", TextAlign.self, default: .leading),
-                    style: style, columns: columns, rows: rows,
+                    style: style, columns: columns, tableColumns: tableColumns, rows: rows,
                     size: try parseTrack(w["size"], path + ".size", default: defaultSize),
                     aspect: aspect,
                     prefix: try w["prefix"].map { try string($0, path + ".prefix") },
@@ -340,8 +404,9 @@ public enum PackCompiler {
                 guard op == .eq else { throw PackValidationError("State metric rule at \(path) must use op 'eq'") }
                 guard r["clearValue"] == nil else { throw PackValidationError("State metric rule at \(path) does not accept clearValue") }
                 let sv = try string(r["value"], path + ".value")
-                guard ["unknown", "normal", "warning", "critical"].contains(sv) else {
-                    throw PackValidationError("Invalid pressure state '\(sv)' at \(path).value")
+                let allowedStates = metric.validStates ?? []
+                guard allowedStates.contains(sv.lowercased()) else {
+                    throw PackValidationError("Invalid state '\(sv)' for '\(metric.rawValue)' at \(path).value" + suggestion(sv.lowercased(), allowedStates))
                 }
                 stateValue = sv
             } else {

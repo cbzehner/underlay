@@ -18,14 +18,26 @@ public final class TelemetryEngine {
         self.probe = probe; self.processSampler = processSampler; maxGap = maxSampleGapSeconds; idleFloor = networkIdleFloorBytesPerSec
         cpuHistory = RingBuffer(capacity: historyCapacity); memoryHistory = RingBuffer(capacity: historyCapacity); netRxHistory = RingBuffer(capacity: historyCapacity); netTxHistory = RingBuffer(capacity: historyCapacity)
     }
-    public func sample(at monotonicNs: UInt64) -> TelemetrySnapshot {
-        sample(at: monotonicNs, capabilities: [.coreFast, .perCore, .network])
+    public func sample(at monotonicNs: UInt64, wallUnixSeconds: Double? = nil) -> TelemetrySnapshot {
+        sample(at: monotonicNs, wallUnixSeconds: wallUnixSeconds, capabilities: [.coreFast, .perCore, .network])
     }
     public func resetProcessBaselines() { processSampler?.reset(); lastProcesses = nil }
-    public func sample(at monotonicNs: UInt64, capabilities: SampleCapabilities, isOnBattery: Bool = false) -> TelemetrySnapshot {
+    public func sample(
+        at monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
+        capabilities: SampleCapabilities, isOnBattery: Bool = false
+    ) -> TelemetrySnapshot {
         let raw = probe.readSample(capabilities: capabilities)
         if capabilities.contains(.processes), let processSampler {
             lastProcesses = processSampler.sample(at: monotonicNs, hostTicks: raw.cpuTicks, isOnBattery: isOnBattery)
+        }
+        var processes = lastProcesses
+        if !capabilities.contains(.processes), var cached = processes,
+           cached.status.freshness == .live,
+           let updated = cached.status.updatedMonotonicNs,
+           monotonicNs > updated,
+           Double(monotonicNs - updated) / 1e9 > maxGap {
+            cached.status.freshness = .stale
+            processes = cached
         }
         let sampleCPU = capabilities.contains(.coreFast) || capabilities.contains(.perCore)
         let cpu: CPUSnapshot
@@ -88,7 +100,10 @@ public final class TelemetryEngine {
             return value >= Double(Int.max) ? Int.max : Int(value)
         }
         let quantized = QuantizedTelemetry(cpuPercent: Int((cpu.totalBusy * 100).rounded()), memoryPercent: Int((memory.usedFraction * 100).rounded()), memoryPressure: memory.pressure, networkInterface: network.interfaceName, rxKBPerSec: kb(network.rxBytesPerSec), txKBPerSec: kb(network.txBytesPerSec))
-        let snapshot = TelemetrySnapshot(monotonicNs: monotonicNs, cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host, processes: lastProcesses)
+        let snapshot = TelemetrySnapshot(
+            monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds,
+            cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host, processes: processes
+        )
         lastSnapshot = snapshot
         return snapshot
     }

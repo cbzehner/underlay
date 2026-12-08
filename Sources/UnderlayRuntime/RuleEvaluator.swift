@@ -28,14 +28,31 @@ public final class RuleEvaluator {
         var holdRemaining = 0
     }
     private var states: [RuleState] = []
+    private var lastSampleMonotonicNs: UInt64?
 
     public init() {}
 
     public func reset() {
         states.removeAll()
+        lastSampleMonotonicNs = nil
     }
 
     public func evaluate(rules: [CompiledRule], resolve: (MetricID) -> MetricValue) -> EvaluatedRules {
+        evaluateInternal(rules: rules, advanceHold: true, resolve: resolve)
+    }
+
+    public func evaluate(rules: [CompiledRule], sampleMonotonicNs: UInt64, resolve: (MetricID) -> MetricValue) -> EvaluatedRules {
+        let advanceHold: Bool
+        if let prev = lastSampleMonotonicNs {
+            advanceHold = sampleMonotonicNs != prev
+        } else {
+            advanceHold = true
+        }
+        lastSampleMonotonicNs = sampleMonotonicNs
+        return evaluateInternal(rules: rules, advanceHold: advanceHold, resolve: resolve)
+    }
+
+    private func evaluateInternal(rules: [CompiledRule], advanceHold: Bool, resolve: (MetricID) -> MetricValue) -> EvaluatedRules {
         if states.count != rules.count {
             states = Array(repeating: RuleState(), count: rules.count)
         }
@@ -50,9 +67,13 @@ public final class RuleEvaluator {
                 states[i].active = true
                 states[i].holdRemaining = rule.holdTicks
             } else if states[i].active {
-                if states[i].holdRemaining > 0 {
-                    states[i].holdRemaining -= 1
-                } else if cleared {
+                if advanceHold {
+                    if states[i].holdRemaining > 0 {
+                        states[i].holdRemaining -= 1
+                    } else if cleared {
+                        states[i].active = false
+                    }
+                } else if rule.holdTicks == 0 && cleared {
                     states[i].active = false
                 }
             }

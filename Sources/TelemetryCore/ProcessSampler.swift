@@ -258,6 +258,7 @@ public final class ProcessSampler {
         pathCache = pathCache.filter { current[$0.key] != nil }
 
         let sum = rows.reduce(0.0) { $0 + $1.cpuPercent }
+        let totalWakeups = baseline ? 0.0 : rows.reduce(0.0) { $0 + $1.pkgWakeupsPerSec }
         var other: Double?
         if !baseline, let old = lastHostTicks, !old.isEmpty, old.count == hostTicks.count {
             var busyCores = 0.0
@@ -275,12 +276,21 @@ public final class ProcessSampler {
         }
         let cpuRows = Array(rows.sorted { $0.cpuPercent == $1.cpuPercent ? before($0, $1) : $0.cpuPercent > $1.cpuPercent }.prefix(limit))
         let memRows = Array(rows.sorted { $0.footprintBytes == $1.footprintBytes ? before($0, $1) : $0.footprintBytes > $1.footprintBytes }.prefix(limit))
+        let wakeupRows: [ProcessRow] = baseline ? [] : Array(
+            rows.filter { $0.pkgWakeupsPerSec > 0 || $0.flag == .wakeups }
+                .sorted {
+                    if $0.pkgWakeupsPerSec != $1.pkgWakeupsPerSec { return $0.pkgWakeupsPerSec > $1.pkgWakeupsPerSec }
+                    if $0.cpuPercent != $1.cpuPercent { return $0.cpuPercent > $1.cpuPercent }
+                    return before($0, $1)
+                }
+                .prefix(limit)
+        )
         let runawayRows = Array(rows.filter { $0.flag != .none }.sorted {
             let sa = severity($0.flag), sb = severity($1.flag)
             if sa != sb { return sa > sb }
             return $0.cpuPercent == $1.cpuPercent ? before($0, $1) : $0.cpuPercent > $1.cpuPercent
         })
-        let displayed = Set((cpuRows + memRows + runawayRows).map(\.key))
+        let displayed = Set((cpuRows + memRows + wakeupRows + runawayRows).map(\.key))
         names = names.filter { displayed.contains($0.key) }
         func named(_ row: ProcessRow) -> ProcessRow {
             var row = row
@@ -290,8 +300,27 @@ public final class ProcessSampler {
             row.name = names[row.key].flatMap { $0.isEmpty ? nil : $0 } ?? String(row.key.pid)
             return row
         }
-        let topCpu = cpuRows.map(named), topMem = memRows.map(named), runaways = runawayRows.map(named)
+        let topCpu = cpuRows.map(named), topMem = memRows.map(named), topWakeups = wakeupRows.map(named), runaways = runawayRows.map(named)
+        let freshness: SampleFreshness
+        if rows.isEmpty && denied > 0 {
+            freshness = .permissionDenied
+        } else if rows.isEmpty {
+            freshness = .unavailable
+        } else if baseline {
+            freshness = .baseline
+        } else {
+            freshness = .live
+        }
+        let status = DomainStatus(
+            freshness: freshness,
+            updatedMonotonicNs: monotonicNs,
+            coverage: SampleCoverage(observedCount: rows.count, deniedCount: denied)
+        )
         previous = current; lastTime = monotonicNs; lastHostTicks = hostTicks
-        return ProcessSnapshot(topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline, runaways: runaways)
+        return ProcessSnapshot(
+            topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline,
+            runaways: runaways, topWakeups: topWakeups, totalPkgWakeupsPerSec: totalWakeups,
+            observedCount: rows.count, status: status
+        )
     }
 }

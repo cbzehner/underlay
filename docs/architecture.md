@@ -5,11 +5,12 @@ Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built arou
 ## Core split
 
 1. **`TelemetryCore` (pure Swift + C Darwin/Mach/IOKit):**
-   - Pure, synchronous state machine driven by `sample(at:)` / `sample(at:capabilities:)` with caller-supplied monotonic timestamps.
-   - Owns fixed-capacity history buffers, counter-wrap math, and rate derivation.
+   - Pure, synchronous state machine driven by `sample(at:)` / `sample(at:wallUnixSeconds:capabilities:isOnBattery:)` with caller-supplied monotonic and optional wall timestamps.
+   - Owns fixed-capacity history buffers, counter-wrap math, rate derivation, and domain freshness/coverage status (`SampleFreshness`, `SampleCoverage`, `DomainStatus`).
    - No timers, no AppKit, no UI state. A headless CLI exercises the exact same core against recorded traces, `vm_stat`, `memory_pressure`, `top -l`, and `netstat -ib`.
-2. **`UnderlayRuntime` (pure Swift/Foundation):**
-   - Owns power policy, canonical plain-text config (`~/.config/underlay/config` with `display.built-in`, `display.external`, `display.<UUID>`), the declarative JSON5 Pack Engine (`PackModel`, `PackCompiler`, `PackStore`, `RuleEvaluator`), and 7 built-in starter packs (`ricer`, `visor`, `arena`, `reactor`, `noir`, `deck`, `flight`).
+2. **`UnderlayRuntime` (pure Swift, depends on `TelemetryCore`):**
+   - Owns power policy, canonical plain-text config (`~/.config/underlay/config` with `display.built-in`, `display.external`, `display.<UUID>`), the declarative JSON5 Pack Engine (`PackModel`, `PackCompiler`, `PackStore`, `RuleEvaluator`, `TelemetryProjection`), and 8 built-in starter packs (`ricer`, `visor`, `arena`, `reactor`, `noir`, `deck`, `flight`, `sentinel`).
+   - Compiles additive `schemaVersion: 1` packs with typed `table` columns (`text` and tone `pill` badges), `perSec` formatting, and sample-tick-decoupled rule holds (`evaluate(rules:sampleMonotonicNs:resolve:)`).
 3. **`UnderlayApp` (pure AppKit, zero SwiftUI):**
    - `NSStatusItem` + `NSMenu` (static template icon; self-impact computed lazily in `menuWillOpen`).
    - Owns scheduling (`DispatchSourceTimer` on `.utility` QoS with leeway), power/sleep/lock/Low Power Mode transitions, occlusion pausing, and display lifecycle.
@@ -19,15 +20,16 @@ Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built arou
 
 - **Window level:** `CGWindowLevelForKey(.desktopWindow) + 1` (above `WallpaperAgent`, strictly below Finder's `.desktopIconWindow`).
 - **Behavior:** Borderless, non-activating (`canBecomeKey = false`, `canBecomeMain = false`), `ignoresMouseEvents = true`, `hasShadow = false`, `collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]`.
-- **Full-desktop default (`ricer:full`) & Compact overlays:** Each active display runs 1 properly layer-hosted desktop `NSWindow` sized tightly to the resolved pack's `windowBounds` (`view.layer = root` before `view.wantsLayer = true`, `allowsGroupOpacity = false`, `hasShadow = false`, `masksToBounds = false`), rendering backing-free chrome + `64×64` 9-slice templates, antialiased `1x` `CGContext`/`IOSurface` plots with Y-axis gutters, bounded radial `CAShapeLayer` arcs, single-surface labeled core matrices, and `GlyphAtlas` text/process tables. Users can pick any built-in or `~/.config/underlay/packs/` JSON5 pack in `full` or `compact` mode per display.
-- **Idle discipline:** Wrap every tick commit in `CATransaction.setDisableActions(true)`. Quantize displayed values (integer CPU%, network idle floor) and skip commits when nothing visible changed.
+- **Full-desktop default (`ricer:full`) & Compact overlays:** Each active display runs 1 properly layer-hosted desktop `NSWindow` sized tightly to the resolved pack's `windowBounds` (`view.layer = root` before `view.wantsLayer = true`, `allowsGroupOpacity = false`, `hasShadow = false`, `masksToBounds = false`), rendering backing-free chrome + `64×64` 9-slice templates, antialiased `1x` `CGContext`/`IOSurface` plots with Y-axis gutters, bounded radial `CAShapeLayer` arcs, single-surface labeled core matrices, and `GlyphAtlas` text and typed pill-badge tables. Users can pick any built-in or `~/.config/underlay/packs/` JSON5 pack in `full` or `compact` mode per display.
+- **Aggregate multi-display raster budget:** `PackCompiler` enforces per-display caps (24 MiB owned raster bytes, 1500 layers) and an aggregate cap across all active displays (48 MiB owned raster bytes, 3000 layers). If adding a display would exceed the aggregate cap, `AppController` downgrades that display to `compact` mode before allocating surfaces, or skips it if the budget is exhausted.
+- **Idle discipline:** Wrap every tick commit in `CATransaction.setDisableActions(true)`. Quantize displayed values (integer CPU%, network idle floor), decouple `RuleEvaluator.holdTicks` from forced repaints, and skip commits when nothing visible changed.
 
 ## Metrics contract (v1)
 
 - **CPU:** Machine busy fraction from aggregate host CPU tick deltas (`0–100%`), plus Apple Silicon P/E cluster traces where verified.
 - **Memory:** Lead with macOS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` + `kern.memorystatus_vm_pressure_level`) alongside documented byte accounting using runtime `vm_kernel_page_size`.
 - **Network:** 64-bit counters (`NET_RT_IFLIST2` / `if_data64`) on one named primary interface so VPN tunnels never double-count traffic.
-- **Processes:** Zero-TCC `proc_listallpids` + `proc_pid_rusage(RUSAGE_INFO_V4)` scanner (`ProcessSampler`) gated by `SampleCapabilities.processes`, reporting top-K processes in percent-of-one-core (Mach timebase scaled) and `ri_phys_footprint`, plus a matched-window `otherCpuPercent` remainder covering root/`EPERM` daemons.
+- **Processes:** Zero-TCC `proc_listallpids` + `proc_pid_rusage(RUSAGE_INFO_V4)` scanner (`ProcessSampler`) gated by `SampleCapabilities.processes`, reporting full-scan top-K tables (`proc.topCpu`, `proc.topMem`, `proc.topWakeups`, `proc.runaways`, `proc.sentinel`), scalar/state metrics (`proc.runawayCount`, `proc.wakeupsTotal`, `proc.sentinelState`, `proc.deniedCount`), percent-of-one-core CPU (Mach timebase scaled), `ri_phys_footprint`, `ri_pkg_idle_wkups` rates, a matched-window `otherCpuPercent` remainder covering root/`EPERM` daemons, and explicit `SampleFreshness` (`live`, `baseline`, `stale`, `unavailable`, `permissionDenied`).
 - **Privacy & permissions:** Zero TCC prompts, zero root helpers. Do not rely on `NSWindow.SharingType.none` as a capture guarantee; one-click **Hide** orders out all windows and stops sampling immediately.
 
 ## Build phases

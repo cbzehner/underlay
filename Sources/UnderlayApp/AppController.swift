@@ -80,6 +80,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var generation = 0
     var bootFallbackTriggered = false
     var sentinelTicksRemaining = 0
+    var budgetDowngradedDisplays = 0
+    var budgetSkippedDisplays = 0
     private let capLock = NSLock()
     private var _activeCapabilities: SampleCapabilities = [.coreFast, .perCore, .network]
 
@@ -243,6 +245,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func rebuildDisplays() {
         controllers.forEach { $0.teardown() }; controllers.removeAll()
         var loadedAnyUserPack = false
+        var aggregate = ResourceEstimate()
+        budgetDowngradedDisplays = 0
+        budgetSkippedDisplays = 0
         if !state.isHidden {
             for screen in NSScreen.screens {
                 guard let identity = DisplayIdentity(screen: screen) else { continue }
@@ -259,10 +264,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     resolvedPack = packStore.fallbackPack
                 }
-                if let controller = DisplaySurfaceController(screen: screen, pack: resolvedPack, mode: mode, hideInScreenCapture: config.hideInScreenCapture) {
+                func buildIfFits(_ pack: CompiledPack, _ requestedMode: PackMode) -> Result<DisplaySurfaceController, DisplaySurfaceController.InitFailure> {
+                    switch DisplaySurfaceController.resolvePlan(screen: screen, pack: pack, mode: requestedMode, aggregateBudgetUsed: aggregate) {
+                    case .failure(let reason):
+                        return .failure(reason)
+                    case .success(let plan):
+                        if let ctrl = DisplaySurfaceController(screen: screen, pack: pack, mode: requestedMode, hideInScreenCapture: config.hideInScreenCapture, plan: plan) {
+                            return .success(ctrl)
+                        }
+                        return .failure(.invalidLayout)
+                    }
+                }
+                switch buildIfFits(resolvedPack, mode) {
+                case .success(let controller):
+                    aggregate = aggregate.adding(controller.plan.resources)
                     controllers.append(controller)
-                } else if let fallback = DisplaySurfaceController(screen: screen, pack: packStore.fallbackPack, mode: mode, hideInScreenCapture: config.hideInScreenCapture) {
-                    controllers.append(fallback)
+                case .failure(.budgetExceeded):
+                    if mode == .full, case .success(let compact) = buildIfFits(resolvedPack, .compact) {
+                        budgetDowngradedDisplays += 1
+                        NSLog("Underlay downgraded display %@ to compact mode to stay within aggregate multi-display raster budget", identity.name)
+                        aggregate = aggregate.adding(compact.plan.resources)
+                        controllers.append(compact)
+                    } else if case .success(let fallbackCompact) = buildIfFits(packStore.fallbackPack, .compact) {
+                        budgetDowngradedDisplays += 1
+                        NSLog("Underlay downgraded display %@ to fallback compact mode to stay within aggregate multi-display raster budget", identity.name)
+                        aggregate = aggregate.adding(fallbackCompact.plan.resources)
+                        controllers.append(fallbackCompact)
+                    } else {
+                        budgetSkippedDisplays += 1
+                        NSLog("Underlay skipped display %@ because aggregate multi-display raster budget is exhausted", identity.name)
+                    }
+                case .failure(.invalidLayout):
+                    if case .success(let fallback) = buildIfFits(packStore.fallbackPack, mode) {
+                        aggregate = aggregate.adding(fallback.plan.resources)
+                        controllers.append(fallback)
+                    } else if mode == .full, case .success(let fallbackCompact) = buildIfFits(packStore.fallbackPack, .compact) {
+                        budgetDowngradedDisplays += 1
+                        aggregate = aggregate.adding(fallbackCompact.plan.resources)
+                        controllers.append(fallbackCompact)
+                    }
                 }
             }
         }
@@ -339,6 +379,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !runProcNow { caps.remove(.processes) }
         let snapshot = engine.sample(
             at: DarwinSystemProbe.monotonicContinuousNanoseconds(),
+            wallUnixSeconds: Date().timeIntervalSince1970,
             capabilities: caps,
             isOnBattery: onBattery
         )
@@ -752,8 +793,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if options.json {
             let impact = selfImpact(sinceLaunch: true), sorted = renderTimes.sorted()
             let quantized: Any = lastFrame.flatMap { try? JSONEncoder().encode($0.snapshot.quantized) }.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? NSNull()
+            let aggregate = PackCompiler.aggregateResources(controllers.map(\.plan))
             let summary: [String: Any] = [
                 "physFootprintMB": impact.0, "avgCpuPct": impact.1,
+                "ownedRasterBytes": aggregate.ownedRasterBytes,
+                "ownedRasterMB": Double(aggregate.ownedRasterBytes) / 1_048_576.0,
+                "budgetDowngradedDisplays": budgetDowngradedDisplays,
+                "budgetSkippedDisplays": budgetSkippedDisplays,
                 "configuredDisplays": controllers.count, "displaysRendered": renderedDisplayIDs.count,
                 "activePacks": controllers.map { "\($0.pack.id):\($0.mode.rawValue)" },
                 "ticks": ticks, "blits": blits, "skippedUnchanged": skipped,

@@ -20,15 +20,18 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case cpuHistory = "cpu.history", memoryHistory = "memory.history", networkRxHistory = "network.rxHistory", networkTxHistory = "network.txHistory"
     case cpuCores = "cpu.cores", memorySegments = "memory.segments"
     case memoryPressure = "memory.pressure"
-    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem", procRunawayCount = "proc.runawayCount"
+    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem", procTopWakeups = "proc.topWakeups"
+    case procRunaways = "proc.runaways", procSentinel = "proc.sentinel"
+    case procRunawayCount = "proc.runawayCount", procWakeupsTotal = "proc.wakeupsTotal"
+    case procSentinelState = "proc.sentinelState", procDeniedCount = "proc.deniedCount"
 
     public var kind: MetricKind {
         switch self {
         case .networkInterface: return .string
         case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory: return .series
         case .cpuCores, .memorySegments: return .vector
-        case .memoryPressure: return .state
-        case .procTopCpu, .procTopMem: return .table
+        case .memoryPressure, .procSentinelState: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel: return .table
         default: return .scalar
         }
     }
@@ -37,8 +40,29 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         switch self {
         case .cpuCores: return .perCore
         case .networkRxRate, .networkTxRate, .networkInterface, .networkRxHistory, .networkTxHistory: return .network
-        case .procTopCpu, .procTopMem, .procRunawayCount: return .processes
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel,
+             .procRunawayCount, .procWakeupsTotal, .procSentinelState, .procDeniedCount:
+            return .processes
         default: return .coreFast
+        }
+    }
+
+    public var validStates: [String]? {
+        switch self {
+        case .memoryPressure: return ["unknown", "normal", "warning", "critical"]
+        case .procSentinelState: return ["nominal", "wakeups", "runaway", "sampling", "unavailable"]
+        default: return nil
+        }
+    }
+
+    public var collectionID: CollectionID? {
+        switch self {
+        case .procTopCpu: return .procTopCpu
+        case .procTopMem: return .procTopMem
+        case .procTopWakeups: return .procTopWakeups
+        case .procRunaways: return .procRunaways
+        case .procSentinel: return .procSentinel
+        default: return nil
         }
     }
 
@@ -70,13 +94,19 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .memoryPressure: return "macOS memory pressure state (normal|warning|critical|unknown)"
         case .procTopCpu: return "Top processes sorted by CPU%"
         case .procTopMem: return "Top processes sorted by physical footprint"
+        case .procTopWakeups: return "Top processes sorted by package idle wakeups/sec"
+        case .procRunaways: return "Active flagged runaway or wakeup-storm processes"
+        case .procSentinel: return "Runaway sentinel ledger (active runaways pinned over top idle wakeups)"
         case .procRunawayCount: return "Count of active flagged runaway or battery-draining processes"
+        case .procWakeupsTotal: return "Aggregate observed package idle wakeups/sec"
+        case .procSentinelState: return "Runaway sentinel state (nominal|wakeups|runaway|sampling|unavailable)"
+        case .procDeniedCount: return "Count of processes denied rusage inspection"
         }
     }
 }
 
 public enum ValueFormat: String, CaseIterable, Codable, Sendable {
-    case pct0, pct1, gib1, bytes, rate, int, float1, float2, str, state, uptime
+    case pct0, pct1, gib1, bytes, rate, perSec, int, float1, float2, str, state, uptime
 }
 
 public enum MetricValue: Equatable, Sendable {
@@ -171,6 +201,7 @@ public struct TextTemplate: Equatable, Sendable {
                     case .gib1: return formatFixed(value / 1_073_741_824, digits: 1) + "G"
                     case .bytes: return formatBytes(value)
                     case .rate: return formatRate(value)
+                    case .perSec: return formatPerSec(value)
                     case .int: return formatFixed(value, digits: 0)
                     case .float2: return formatFixed(value, digits: 2)
                     case .uptime: return formatUptime(value)
@@ -208,6 +239,13 @@ public func formatRate(_ value: Double) -> String {
     if value < 1024 { return formatFixed(value, digits: 0) + " B/s" }
     if value < 1_048_576 { return formatFixed(value / 1024, digits: 0) + " K/s" }
     return formatFixed(value / 1_048_576, digits: 1) + " M/s"
+}
+
+public func formatPerSec(_ value: Double) -> String {
+    guard value.isFinite, value >= 0 else { return "--" }
+    if value >= 10_000 { return formatFixed(value / 1_000, digits: 0) + "k/s" }
+    if value >= 1_000 { return formatFixed(value / 1_000, digits: 1) + "k/s" }
+    return formatFixed(value, digits: 0) + "/s"
 }
 
 public func formatUptime(_ value: Double) -> String {
@@ -259,6 +297,92 @@ public enum RuleOp: String, CaseIterable, Equatable, Codable, Sendable { case gt
 public enum LengthSpec: Equatable, Sendable { case pt(Double), percent(Double), vmin(Double) }
 public enum TrackSpec: Equatable, Sendable { case fr(Double), pt(Double) }
 
+public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
+    case procTopCpu = "proc.topCpu"
+    case procTopMem = "proc.topMem"
+    case procTopWakeups = "proc.topWakeups"
+    case procRunaways = "proc.runaways"
+    case procSentinel = "proc.sentinel"
+
+    public var supportedFields: [TableField] {
+        switch self {
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel:
+            return [.name, .pid, .cpuPct, .cores, .mem, .wakeups, .flag, .hotFor]
+        }
+    }
+}
+
+public enum TableColumnKind: String, CaseIterable, Equatable, Codable, Sendable {
+    case text, pill
+}
+
+public enum TableTone: String, CaseIterable, Equatable, Codable, Sendable {
+    case neutral, muted, accent, ok, warning, critical
+}
+
+public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
+    case name, pid, cpuPct, cores, mem, wakeups, flag, hotFor
+
+    public var defaultLabel: String {
+        switch self {
+        case .name: return "PROCESS"
+        case .pid: return "PID"
+        case .cpuPct: return "CPU"
+        case .cores: return "CORES"
+        case .mem: return "MEM"
+        case .wakeups: return "WKUP"
+        case .flag: return "STATE"
+        case .hotFor: return "HOT"
+        }
+    }
+
+    public var defaultKind: TableColumnKind {
+        self == .flag ? .pill : .text
+    }
+
+    public var defaultAlign: TextAlign {
+        switch self {
+        case .name, .flag: return .leading
+        case .pid, .cpuPct, .cores, .mem, .wakeups, .hotFor: return .trailing
+        }
+    }
+
+    public var defaultWidth: TrackSpec {
+        switch self {
+        case .name: return .fr(1)
+        case .pid: return .pt(48)
+        case .cpuPct: return .pt(52)
+        case .cores: return .pt(52)
+        case .mem: return .pt(52)
+        case .wakeups: return .pt(58)
+        case .flag: return .pt(100)
+        case .hotFor: return .pt(46)
+        }
+    }
+}
+
+public struct TableColumnSpec: Equatable, Sendable {
+    public var field: TableField
+    public var label: String
+    public var kind: TableColumnKind
+    public var align: TextAlign
+    public var width: TrackSpec
+
+    public init(
+        field: TableField,
+        label: String? = nil,
+        kind: TableColumnKind? = nil,
+        align: TextAlign? = nil,
+        width: TrackSpec? = nil
+    ) {
+        self.field = field
+        self.label = label ?? field.defaultLabel
+        self.kind = kind ?? field.defaultKind
+        self.align = align ?? field.defaultAlign
+        self.width = width ?? field.defaultWidth
+    }
+}
+
 public struct PackSize: Equatable, Sendable {
     public var width, height: Double
     public init(width: Double, height: Double) { self.width = width; self.height = height }
@@ -299,6 +423,7 @@ public struct CompiledWidget: Equatable, Sendable {
     public var align: TextAlign
     public var style: PlotStyle?
     public var columns: Int
+    public var tableColumns: [TableColumnSpec]?
     public var rows: Int
     public var size: TrackSpec
     public var aspect: Double?
@@ -390,7 +515,20 @@ public struct ResourceEstimate: Equatable, Sendable {
     public var plotTexels = 0
     public var shapeAreaPx = 0
     public var ownedRasterBytes = 0
-    public init() {}
+    public init(expandedLayers: Int = 0, plotTexels: Int = 0, shapeAreaPx: Int = 0, ownedRasterBytes: Int = 0) {
+        self.expandedLayers = expandedLayers
+        self.plotTexels = plotTexels
+        self.shapeAreaPx = shapeAreaPx
+        self.ownedRasterBytes = ownedRasterBytes
+    }
+    public func adding(_ other: ResourceEstimate) -> ResourceEstimate {
+        ResourceEstimate(
+            expandedLayers: expandedLayers + other.expandedLayers,
+            plotTexels: plotTexels + other.plotTexels,
+            shapeAreaPx: shapeAreaPx + other.shapeAreaPx,
+            ownedRasterBytes: ownedRasterBytes + other.ownedRasterBytes
+        )
+    }
 }
 
 public struct ResolvedDisplayPlan: Equatable, Sendable {

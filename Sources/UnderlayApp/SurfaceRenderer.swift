@@ -370,89 +370,7 @@ final class SteppedRateScale {
     }
 }
 
-func formatShortDuration(_ seconds: Double) -> String {
-    let total = max(0, Int(seconds.rounded()))
-    if total >= 86_400 { return "\(total / 86_400)d \((total % 86_400) / 3_600)h" }
-    if total >= 3_600 { return "\(total / 3_600)h" }
-    if total >= 60 { return "\(total / 60)m" }
-    return "\(total)s"
-}
-
-func formatRunawayTag(_ row: ProcessRow) -> String {
-    switch row.flag {
-    case .orphanCpu:
-        return "ORPHAN \(formatShortDuration(max(row.observedHotSeconds, row.awakeAgeSeconds)))"
-    case .highCpu:
-        return "RUNAWAY \(formatShortDuration(row.observedHotSeconds))"
-    case .wakeups:
-        return "WAKE \(Int(row.pkgWakeupsPerSec.rounded()))/s"
-    case .none:
-        return ""
-    }
-}
-
-struct RenderFrame: Sendable {
-    let snapshot: TelemetrySnapshot
-    let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
-    let packError: String?
-    let ignoredProcessKeys: Set<ProcessKey>
-
-    init(
-        snapshot: TelemetrySnapshot,
-        cpuHistory: [Double], memoryHistory: [Double], netRxHistory: [Double], netTxHistory: [Double],
-        packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
-    ) {
-        self.snapshot = snapshot
-        self.cpuHistory = cpuHistory; self.memoryHistory = memoryHistory
-        self.netRxHistory = netRxHistory; self.netTxHistory = netTxHistory
-        self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
-    }
-
-    var activeRunaways: [ProcessRow] {
-        (snapshot.processes?.runaways ?? []).filter { !ignoredProcessKeys.contains($0.key) }
-    }
-
-    var logicalCoreCount: Int {
-        max(1, snapshot.cpu.perCoreBusy.isEmpty ? ProcessInfo.processInfo.processorCount : snapshot.cpu.perCoreBusy.count)
-    }
-
-    func resolveMetric(_ id: MetricID) -> MetricValue {
-        let s = snapshot
-        let cores = logicalCoreCount
-        switch id {
-        case .cpuTotal: return .number(s.cpu.totalBusy)
-        case .cpuUser: return .number(s.cpu.user)
-        case .cpuSystem: return .number(s.cpu.system)
-        case .cpuCoreCount: return .number(Double(cores))
-        case .cpuBusyCores: return .number(s.cpu.totalBusy * Double(cores))
-        case .memoryUsedFraction: return .number(s.memory.usedFraction)
-        case .memoryUsedBytes: return .number(Double(s.memory.usedBytes))
-        case .memoryTotalBytes: return .number(Double(s.memory.totalBytes))
-        case .memoryAppBytes: return .number(Double(s.memory.appBytes))
-        case .memoryWiredBytes: return .number(Double(s.memory.wiredBytes))
-        case .memoryCompressedBytes: return .number(Double(s.memory.compressedBytes))
-        case .memorySwapUsedBytes: return .number(Double(s.memory.swapUsedBytes))
-        case .networkRxRate: return .number(s.network.rxBytesPerSec)
-        case .networkTxRate: return .number(s.network.txBytesPerSec)
-        case .networkInterface: return .string(s.network.interfaceName)
-        case .hostLoad1m: return .number(s.host.load1m)
-        case .hostUptimeSec: return .number(s.host.uptimeSeconds)
-        case .memoryPressure: return .state(s.memory.pressure.label.uppercased())
-        case .procRunawayCount: return .number(Double(activeRunaways.count))
-        default: return .unavailable
-        }
-    }
-
-    func resolveSeries(_ id: MetricID) -> [Double] {
-        switch id {
-        case .cpuHistory: return cpuHistory
-        case .memoryHistory: return memoryHistory
-        case .networkRxHistory: return netRxHistory
-        case .networkTxHistory: return netTxHistory
-        default: return []
-        }
-    }
-}
+typealias RenderFrame = TelemetryFrame
 
 private final class PlotAxisState {
     let scale = SteppedRateScale()
@@ -493,15 +411,43 @@ final class DisplaySurfaceController {
     var isOccluded: Bool { !window.occlusionState.contains(.visible) }
     var requiredGroups: MetricGroup { plan.requiredGroups }
 
-    init?(screen: NSScreen, pack: CompiledPack, mode: PackMode, hideInScreenCapture: Bool) {
-        guard let identity = DisplayIdentity(screen: screen) else { return nil }
+    enum InitFailure: Error { case invalidLayout, budgetExceeded }
+
+    static func resolvePlan(
+        screen: NSScreen, pack: CompiledPack, mode: PackMode, aggregateBudgetUsed: ResourceEstimate
+    ) -> Result<ResolvedDisplayPlan, InitFailure> {
         let visible = screen.visibleFrame
         let visRect = PackRect(x: 0, y: 0, width: Double(visible.width), height: Double(visible.height))
         guard let plan = try? PackCompiler.resolveLayout(
             pack: pack, mode: mode,
             displaySize: PackSize(width: Double(screen.frame.width), height: Double(screen.frame.height)),
             visibleRect: visRect, backingScale: Double(screen.backingScaleFactor)
-        ), plan.windowBounds.width > 0, plan.windowBounds.height > 0 else { return nil }
+        ), plan.windowBounds.width > 0, plan.windowBounds.height > 0 else {
+            return .failure(.invalidLayout)
+        }
+        guard !PackCompiler.exceedsAggregateBudget(aggregateBudgetUsed.adding(plan.resources)) else {
+            return .failure(.budgetExceeded)
+        }
+        return .success(plan)
+    }
+
+    init?(
+        screen: NSScreen, pack: CompiledPack, mode: PackMode, hideInScreenCapture: Bool,
+        plan resolvedPlan: ResolvedDisplayPlan? = nil,
+        aggregateBudgetUsed: ResourceEstimate = ResourceEstimate()
+    ) {
+        guard let identity = DisplayIdentity(screen: screen) else { return nil }
+        let visible = screen.visibleFrame
+        let plan: ResolvedDisplayPlan
+        if let resolvedPlan {
+            guard resolvedPlan.windowBounds.width > 0, resolvedPlan.windowBounds.height > 0 else { return nil }
+            plan = resolvedPlan
+        } else {
+            guard case .success(let computed) = Self.resolvePlan(
+                screen: screen, pack: pack, mode: mode, aggregateBudgetUsed: aggregateBudgetUsed
+            ) else { return nil }
+            plan = computed
+        }
 
         self.identity = identity
         self.pack = pack
@@ -708,14 +654,15 @@ final class DisplaySurfaceController {
     }
 
     func render(frame: RenderFrame, force: Bool = false) -> Double? {
-        let evaluated = evaluator.evaluate(rules: pack.rules) { frame.resolveMetric($0) }
+        let evaluated = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) { frame.resolveMetric($0) }
         let q = frame.snapshot.quantized
         let coreSig = requiredGroups.contains(.perCore) ? frame.snapshot.cpu.perCoreBusy.map { Int(($0 * 16).rounded()) }.description : ""
         let procSig = requiredGroups.contains(.processes) ? (frame.snapshot.processes.map {
             let cpuList = $0.topCpu.prefix(10).map { "\($0.key.pid):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
             let memList = $0.topMem.prefix(10).map { "\($0.key.pid):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
+            let wkList = $0.topWakeups.prefix(10).map { "\($0.key.pid):\(Int($0.pkgWakeupsPerSec.rounded())):\(Int($0.cpuPercent * 10))" }.joined(separator: ",")
             let runList = frame.activeRunaways.map { "\($0.key.pid):\(formatRunawayTag($0)):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
-            return "\($0.isBaseline)-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)-\(runList)"
+            return "\($0.status.freshness.rawValue)-\($0.isBaseline)-\($0.observedCount)-\($0.deniedCount)-\(Int($0.totalPkgWakeupsPerSec.rounded()))-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)-\(wkList)-\(runList)"
         } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
@@ -828,11 +775,16 @@ final class DisplaySurfaceController {
                         renderCoreMatrix(widget: w, slot: slot, cores: frame.snapshot.cpu.perCoreBusy, accentOverride: accentOverride)
 
                     case .table(let w, let slot):
-                        renderProcessTable(widget: w, slot: slot, frame: frame)
+                        renderTable(widget: w, slot: slot, frame: frame, panelAccent: eff.accent)
 
-                    case .hazard(_, let layer):
-                        let p = frame.snapshot.memory.pressure
-                        layer.isHidden = (p != .warning && p != .critical)
+                    case .hazard(let w, let layer):
+                        if w.bind.first == .procSentinelState {
+                            let state = frame.sentinelStateLabel
+                            layer.isHidden = (state != "RUNAWAY" && state != "WAKEUPS")
+                        } else {
+                            let p = frame.snapshot.memory.pressure
+                            layer.isHidden = (p != .warning && p != .critical)
+                        }
                     }
                 }
             }
@@ -1079,141 +1031,212 @@ final class DisplaySurfaceController {
         }
     }
 
-    private func renderProcessTable(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame) {
+    private func tonePalette(_ tone: TableTone, normalInk: RGBA8, accent: RGBA8) -> (text: RGBA8, fill: RGBA8, border: RGBA8) {
+        switch tone {
+        case .ok:
+            return (
+                text: RGBA8(r: 134, g: 239, b: 172, a: 255),
+                fill: RGBA8(r: 74, g: 222, b: 128, a: 34),
+                border: RGBA8(r: 74, g: 222, b: 128, a: 108)
+            )
+        case .warning:
+            return (
+                text: RGBA8(r: 252, g: 211, b: 77, a: 255),
+                fill: RGBA8(r: 245, g: 158, b: 11, a: 38),
+                border: RGBA8(r: 245, g: 158, b: 11, a: 128)
+            )
+        case .critical:
+            return (
+                text: RGBA8(r: 253, g: 164, b: 175, a: 255),
+                fill: RGBA8(r: 251, g: 113, b: 133, a: 44),
+                border: RGBA8(r: 251, g: 113, b: 133, a: 142)
+            )
+        case .accent:
+            return (
+                text: accent,
+                fill: RGBA8(r: accent.r, g: accent.g, b: accent.b, a: 36),
+                border: RGBA8(r: accent.r, g: accent.g, b: accent.b, a: 115)
+            )
+        case .muted:
+            return (
+                text: RGBA8(r: 154, g: 164, b: 181, a: 235),
+                fill: RGBA8(r: 148, g: 163, b: 184, a: 26),
+                border: RGBA8(r: 148, g: 163, b: 184, a: 74)
+            )
+        case .neutral:
+            return (
+                text: normalInk,
+                fill: RGBA8(r: normalInk.r, g: normalInk.g, b: normalInk.b, a: 22),
+                border: RGBA8(r: normalInk.r, g: normalInk.g, b: normalInk.b, a: 64)
+            )
+        }
+    }
+
+    private func drawPill(
+        text: String, tone: TableTone, normalInk: RGBA8, accent: RGBA8,
+        colX: Int, colW: Int, align: TextAlign, y: Int, height: Int,
+        atlas: GlyphAtlas, padX: Int,
+        into ptr: UnsafeMutablePointer<UInt8>, bufW: Int, bufH: Int, bpr: Int
+    ) {
+        guard !text.isEmpty, colW >= atlas.cellW + padX * 2, height >= atlas.cellH else { return }
+        let maxChars = max(1, (colW - padX * 2) / atlas.cellW)
+        let clipped = text.truncated(to: maxChars)
+        let textW = clipped.unicodeScalars.count * atlas.cellW
+        let pillW = min(colW, textW + padX * 2)
+        let x: Int
+        switch align {
+        case .leading: x = colX
+        case .center: x = colX + max(0, (colW - pillW) / 2)
+        case .trailing: x = colX + max(0, colW - pillW)
+        }
+        let palette = tonePalette(tone, normalInk: normalInk, accent: accent)
+
+        // Subtle 1px chamfered corners for crisp Retina pill without CGContext overhead
+        if pillW >= 4 && height >= 4 {
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x + 1, y: y, w: pillW - 2, h: height, color: palette.fill)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x, y: y + 1, w: 1, h: height - 2, color: palette.fill)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x + pillW - 1, y: y + 1, w: 1, h: height - 2, color: palette.fill)
+            // 1px perimeter border
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x + 1, y: y, w: pillW - 2, h: 1, color: palette.border)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x + 1, y: y + height - 1, w: pillW - 2, h: 1, color: palette.border)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x, y: y + 1, w: 1, h: height - 2, color: palette.border)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x + pillW - 1, y: y + 1, w: 1, h: height - 2, color: palette.border)
+        } else {
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: x, y: y, w: pillW, h: height, color: palette.fill)
+        }
+        let tx = x + max(1, (pillW - textW) / 2)
+        let ty = y + max(0, (height - atlas.cellH) / 2)
+        atlas.drawText(clipped, x: tx, y: ty, color: palette.text, into: ptr, bufW: bufW, bufH: bufH, bytesPerRow: bpr)
+    }
+
+    private func renderTable(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame, panelAccent: RGBA8) {
         let s = slot.scale
         let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: s)
         let hdrAtlas = GlyphAtlasCache.shared.atlas(size: max(9.5, CGFloat(w.fontSize) - 1.5), scale: s)
-        let maxChars = max(24, slot.width / atlas.cellW)
-        let prefix = w.prefix ?? ""
-        let isMem = (w.bind.first == .procTopMem)
-        let coreCount = Double(frame.logicalCoreCount)
+        let pillAtlas = GlyphAtlasCache.shared.atlas(size: max(9.0, CGFloat(w.fontSize) - 1.5), scale: s)
         let normalInk = w.color
         let mutedInk = RGBA8(r: 132, g: 142, b: 160, a: 230)
         let dividerCol = RGBA8(r: 255, g: 255, b: 255, a: 24)
-        let coral = RGBA8(r: 251, g: 113, b: 133, a: 255)
-        let amber = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11, a: 255)
+        let accent = w.secondaryColor ?? panelAccent
 
-        let showCoresCol = maxChars >= 34
-        let tailWidth = showCoresCol ? 21 : 14 // " 100.0%  1.00c   420M" vs " 100.0%   420M"
-        let nameWidth = max(6, maxChars - prefix.count - tailWidth)
-
-        struct DisplayRow {
-            let nameText: String
-            let tagText: String?
-            let tailText: String
-            let ink: RGBA8
-            let flag: ProcessFlag
-        }
-
-        var rowsToDraw: [DisplayRow] = []
-        if let procs = frame.snapshot.processes {
-            if procs.isBaseline {
-                rowsToDraw.append(DisplayRow(nameText: "\(prefix)Sampling processes...", tagText: nil, tailText: "", ink: mutedInk, flag: .none))
-            } else {
-                let showOther = !isMem && (procs.otherCpuPercent ?? 0) >= 0.5
-                let rowBudget = max(1, w.rows - (showOther ? 1 : 0))
-                let activeRunaways = frame.activeRunaways
-                let ordered: [ProcessRow]
-                if isMem {
-                    ordered = Array(procs.topMem.prefix(rowBudget))
-                } else {
-                    var seen = Set<ProcessKey>()
-                    var combined: [ProcessRow] = []
-                    for r in activeRunaways {
-                        if seen.insert(r.key).inserted { combined.append(r) }
-                    }
-                    for r in procs.topCpu {
-                        if seen.insert(r.key).inserted { combined.append(r) }
-                    }
-                    ordered = Array(combined.prefix(rowBudget))
-                }
-                for row in ordered {
-                    let isFlagged = row.flag != .none && !frame.ignoredProcessKeys.contains(row.key)
-                    let macPct = row.cpuPercent / coreCount
-                    let cpuStr = formatFixed(macPct, digits: 1) + "%"
-                    let coresVal = row.cpuPercent / 100.0
-                    let coresStr = formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c"
-                    let memStr = formatBytes(Double(row.footprintBytes))
-                    let tail = showCoresCol
-                        ? " \(cpuStr.leftPad(6)) \(coresStr.leftPad(6)) \(memStr.leftPad(6))"
-                        : " \(cpuStr.leftPad(6)) \(memStr.leftPad(6))"
-                    let tag: String? = isFlagged ? formatRunawayTag(row) : nil
-                    let effNameWidth = max(4, nameWidth - (isFlagged ? 1 : 0))
-                    let namePart: String
-                    let renderedTag: String?
-                    if let tag, effNameWidth >= tag.count + 6 {
-                        namePart = row.name.truncated(to: effNameWidth - tag.count - 1)
-                        renderedTag = tag
-                    } else {
-                        namePart = row.name.truncated(to: effNameWidth)
-                        renderedTag = nil
-                    }
-                    rowsToDraw.append(DisplayRow(
-                        nameText: "\(prefix)\(namePart)",
-                        tagText: renderedTag,
-                        tailText: tail,
-                        ink: normalInk,
-                        flag: isFlagged ? row.flag : .none
-                    ))
-                }
-                if showOther, let other = procs.otherCpuPercent {
-                    let macPct = other / coreCount
-                    let cpuStr = formatFixed(macPct, digits: 1) + "%"
-                    let coresVal = other / 100.0
-                    let coresStr = formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c"
-                    let tail = showCoresCol
-                        ? " \(cpuStr.leftPad(6)) \(coresStr.leftPad(6))    sys"
-                        : " \(cpuStr.leftPad(6))    sys"
-                    let label = "system / other".truncated(to: nameWidth)
-                    rowsToDraw.append(DisplayRow(nameText: "\(prefix)\(label)", tagText: nil, tailText: tail, ink: mutedInk, flag: .none))
-                }
-            }
-        } else {
-            rowsToDraw.append(DisplayRow(nameText: "\(prefix)Waiting for processes...", tagText: nil, tailText: "", ink: mutedInk, flag: .none))
+        let projected = TableProjector.project(widget: w, availableWidthPt: Double(slot.width) / Double(s), frame: frame)
+        let colGap = max(4, Int((6 * s).rounded()))
+        let leftPad = max(2, Int((4 * s).rounded()))
+        let usableW = max(1, slot.width - leftPad)
+        let colWidths = TableProjector.resolveColumnPixelWidths(columns: projected.columns, totalPx: usableW, gapPx: colGap, scale: Double(s))
+        var colXs: [Int] = []
+        var cursorX = leftPad
+        for width in colWidths {
+            colXs.append(cursorX)
+            cursorX += width + colGap
         }
 
         slot.drawAndPresent { ptr, bpr in
-            // Row 0: Pixel-aligned column headers matching body column right-edges + 1px divider
-            let nameEndX = (prefix.count + nameWidth) * atlas.cellW
-            let cpuRightX = nameEndX + 7 * atlas.cellW
-            let coresRightX = nameEndX + 14 * atlas.cellW
-            let memRightX = nameEndX + (showCoresCol ? 21 : 14) * atlas.cellW
-            hdrAtlas.drawText("PROCESS", x: prefix.count * atlas.cellW, y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-            hdrAtlas.drawText("CPU", x: max(0, cpuRightX - 3 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-            if showCoresCol {
-                hdrAtlas.drawText("CORES", x: max(0, coresRightX - 5 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+            // Row 0: Pixel-aligned headers matching column spans + 1px divider
+            for (ci, col) in projected.columns.enumerated() where ci < colWidths.count {
+                let colX = colXs[ci]
+                let colW = colWidths[ci]
+                let maxChars = max(1, colW / hdrAtlas.cellW)
+                let label = col.label.truncated(to: maxChars)
+                let lw = label.unicodeScalars.count * hdrAtlas.cellW
+                let lx: Int
+                switch col.align {
+                case .leading: lx = colX
+                case .center: lx = colX + max(0, (colW - lw) / 2)
+                case .trailing: lx = colX + max(0, colW - lw)
+                }
+                hdrAtlas.drawText(label, x: lx, y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
             }
-            hdrAtlas.drawText("MEM", x: max(0, memRightX - 3 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
             let divY = hdrAtlas.cellH + Int(3 * s)
             fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: divY, w: slot.width, h: max(1, Int(s * 0.5)), color: dividerCol)
 
             let bodyTop = divY + Int(5 * s)
             let availH = max(1, slot.height - bodyTop)
-            let rowH = max(atlas.cellH + Int(3 * s), min(Int(24 * s), availH / max(1, w.rows)))
+            let rowH = max(atlas.cellH + Int(4 * s), min(Int(24 * s), availH / max(1, w.rows)))
             let barW = max(2, Int((2.0 * s).rounded()))
-            for (idx, row) in rowsToDraw.prefix(w.rows).enumerated() {
-                let y = bodyTop + idx * rowH
-                if y + atlas.cellH > slot.height { break }
-                let textX: Int
-                if row.flag != .none {
-                    let accent = row.flag == .wakeups ? amber : coral
-                    let wash = RGBA8(r: accent.r, g: accent.g, b: accent.b, a: 28)
-                    let bgY = max(bodyTop, y - Int(1 * s))
-                    let bgH = min(slot.height - bgY, atlas.cellH + Int(2 * s))
-                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: bgY, w: slot.width, h: bgH, color: wash)
-                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: bgY, w: barW, h: bgH, color: accent)
-                    textX = atlas.cellW
-                } else {
-                    textX = 0
+            let pillPadX = max(3, Int((4 * s).rounded()))
+            let pillH = min(rowH - max(1, Int(s)), pillAtlas.cellH + max(2, Int((2 * s).rounded())))
+
+            if projected.rows.isEmpty {
+                if let msg = projected.statusMessage {
+                    if projected.statusTone == .ok && msg.hasPrefix("NOMINAL") {
+                        let pillW = "NOMINAL".count * pillAtlas.cellW + pillPadX * 2
+                        let py = bodyTop + max(0, (rowH - pillH) / 2)
+                        drawPill(text: "NOMINAL", tone: .ok, normalInk: normalInk, accent: accent, colX: leftPad, colW: pillW, align: .leading, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
+                        let rest = msg.dropFirst("NOMINAL".count).trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
+                        if !rest.isEmpty {
+                            let rx = leftPad + pillW + max(6, Int(8 * s))
+                            let ty = bodyTop + max(0, (rowH - atlas.cellH) / 2)
+                            let remChars = max(1, (slot.width - rx) / atlas.cellW)
+                            atlas.drawText(rest.truncated(to: remChars), x: rx, y: ty, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                        }
+                    } else {
+                        let col = projected.statusTone == .warning ? tonePalette(.warning, normalInk: normalInk, accent: accent).text : mutedInk
+                        let ty = bodyTop + max(0, (rowH - atlas.cellH) / 2)
+                        atlas.drawText(msg.truncated(to: max(1, usableW / atlas.cellW)), x: leftPad, y: ty, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                    }
                 }
-                atlas.drawText(row.nameText, x: textX, y: y, color: row.ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-                if let tag = row.tagText {
-                    let accent = row.flag == .wakeups ? amber : coral
-                    let tagX = textX + (row.nameText.unicodeScalars.count + 1) * atlas.cellW
-                    atlas.drawText(tag, x: tagX, y: y, color: accent, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                return
+            }
+
+            var drawnRows = 0
+            for (idx, row) in projected.rows.prefix(w.rows).enumerated() {
+                let rowTop = bodyTop + idx * rowH
+                if rowTop + atlas.cellH > slot.height { break }
+                drawnRows += 1
+                let textY = rowTop + max(0, (rowH - atlas.cellH) / 2)
+                if let hl = row.highlightTone {
+                    let pal = tonePalette(hl, normalInk: normalInk, accent: accent)
+                    let bgH = min(slot.height - rowTop, rowH - max(1, Int(s)))
+                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: rowTop, w: slot.width, h: bgH, color: pal.fill)
+                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: rowTop, w: barW, h: bgH, color: pal.text)
                 }
-                if !row.tailText.isEmpty {
-                    atlas.drawText(row.tailText, x: nameEndX, y: y, color: row.ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                for (ci, cell) in row.cells.enumerated() where ci < colWidths.count {
+                    let colX = colXs[ci]
+                    let colW = colWidths[ci]
+                    let cellX = (ci == 0 && row.highlightTone != nil) ? max(colX, barW + max(3, Int(4 * s))) : colX
+                    let effW = max(1, colX + colW - cellX)
+
+                    if cell.kind == .pill {
+                        let py = rowTop + max(0, (rowH - pillH) / 2)
+                        drawPill(text: cell.text, tone: cell.tone, normalInk: normalInk, accent: accent, colX: cellX, colW: effW, align: cell.align, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
+                    } else if ci == 0, let badge = row.inlineBadge {
+                        let badgeW = badge.text.unicodeScalars.count * pillAtlas.cellW + pillPadX * 2
+                        let gap = max(4, Int(5 * s))
+                        if effW >= badgeW + gap + atlas.cellW * 5 {
+                            let nameBudget = effW - badgeW - gap
+                            let clippedName = cell.text.truncated(to: max(1, nameBudget / atlas.cellW))
+                            let ink = row.isMuted ? mutedInk : tonePalette(cell.tone, normalInk: normalInk, accent: accent).text
+                            atlas.drawText(clippedName, x: cellX, y: textY, color: ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                            let bx = cellX + clippedName.unicodeScalars.count * atlas.cellW + gap
+                            let py = rowTop + max(0, (rowH - pillH) / 2)
+                            drawPill(text: badge.text, tone: badge.tone, normalInk: normalInk, accent: accent, colX: bx, colW: max(1, cellX + effW - bx), align: .leading, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
+                        } else {
+                            let clippedName = cell.text.truncated(to: max(1, effW / atlas.cellW))
+                            let ink = row.isMuted ? mutedInk : tonePalette(cell.tone, normalInk: normalInk, accent: accent).text
+                            atlas.drawText(clippedName, x: cellX, y: textY, color: ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                        }
+                    } else {
+                        let clipped = cell.text.truncated(to: max(1, effW / atlas.cellW))
+                        let tw = clipped.unicodeScalars.count * atlas.cellW
+                        let tx: Int
+                        switch cell.align {
+                        case .leading: tx = cellX
+                        case .center: tx = cellX + max(0, (effW - tw) / 2)
+                        case .trailing: tx = cellX + max(0, effW - tw)
+                        }
+                        let ink = row.isMuted ? mutedInk : tonePalette(cell.tone, normalInk: normalInk, accent: accent).text
+                        atlas.drawText(clipped, x: tx, y: textY, color: ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                    }
+                }
+            }
+
+            if let footer = projected.statusMessage, drawnRows < w.rows {
+                let rowTop = bodyTop + drawnRows * rowH
+                if rowTop + atlas.cellH <= slot.height {
+                    let ty = rowTop + max(0, (rowH - atlas.cellH) / 2)
+                    let col = tonePalette(projected.statusTone, normalInk: normalInk, accent: accent).text
+                    atlas.drawText(footer.truncated(to: max(1, usableW / atlas.cellW)), x: leftPad, y: ty, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
                 }
             }
         }

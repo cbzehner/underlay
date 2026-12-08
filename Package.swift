@@ -12,11 +12,11 @@ let package = Package(
     ],
     targets: [
         .target(name: "TelemetryCore", linkerSettings: [.linkedFramework("SystemConfiguration")]),
-        .target(name: "UnderlayRuntime"),
+        .target(name: "UnderlayRuntime", dependencies: ["TelemetryCore"]),
         .executableTarget(name: "UnderlayCLI", dependencies: ["TelemetryCore", "UnderlayRuntime"]),
         .executableTarget(name: "UnderlayApp", dependencies: ["TelemetryCore", "UnderlayRuntime"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("CoreGraphics"), .linkedFramework("CoreText"), .linkedFramework("IOSurface"), .linkedFramework("QuartzCore"), .linkedFramework("IOKit")]),
         .testTarget(name: "TelemetryCoreTests", dependencies: ["TelemetryCore"]),
-        .testTarget(name: "UnderlayRuntimeTests", dependencies: ["UnderlayRuntime"]),
+        .testTarget(name: "UnderlayRuntimeTests", dependencies: ["TelemetryCore", "UnderlayRuntime"]),
     ],
     swiftLanguageModes: [.v5]
 )
