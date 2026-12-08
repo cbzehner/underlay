@@ -1,0 +1,2274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Underlay — Widget & Telemetry Explorations</title>
+<style>
+  :root {
+    --ui-bg: #0b0c10;
+    --ui-panel: #13151b;
+    --ui-panel-2: #191c24;
+    --ui-border: rgba(255, 255, 255, 0.09);
+    --ui-text: #eef1f6;
+    --ui-muted: #8b95a7;
+    --green: #4ade80;
+    --sky: #38bdf8;
+    --violet: #a78bfa;
+    --slate: #7aa2f7;
+    --amber: #f59e0b;
+    --coral: #fb7185;
+    --orange: #ff6a2b;
+    --emerald: #34d399;
+    --mono: "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    font-family: var(--sans);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* ── Studio Shell ────────────────────────────────────────── */
+  .studio {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--ui-panel);
+    border-bottom: 1px solid var(--ui-border);
+    flex-wrap: wrap;
+    z-index: 30;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 12.5px;
+    letter-spacing: 0.03em;
+    color: #fff;
+  }
+  .brand small {
+    font-weight: 500;
+    color: var(--ui-muted);
+    font-size: 11px;
+    letter-spacing: 0.01em;
+    padding-left: 8px;
+    border-left: 1px solid var(--ui-border);
+  }
+  .brand-bars { display: flex; flex-direction: column; gap: 2.5px; }
+  .brand-bars span { display: block; height: 2px; background: #fff; border-radius: 1px; }
+  .brand-bars span:nth-child(1) { width: 14px; }
+  .brand-bars span:nth-child(2) { width: 10px; }
+  .brand-bars span:nth-child(3) { width: 6px; }
+
+  .seg {
+    display: inline-flex;
+    background: rgba(0, 0, 0, 0.38);
+    padding: 2.5px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.07);
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--ui-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 5.5px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: #fff; background: rgba(255,255,255,0.05); }
+  .seg button.active {
+    background: rgba(255,255,255,0.14);
+    color: #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .pill-btn, select.ctrl-select {
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1);
+    color: #dce2ec;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    outline: none;
+    transition: all 0.14s ease;
+  }
+  .pill-btn:hover, select.ctrl-select:hover { background: rgba(255,255,255,0.12); color: #fff; }
+  .pill-btn.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #a5e3ff;
+  }
+  .seg button.scen-heavy.active { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+  .seg button.scen-alert.active { background: rgba(251, 113, 133, 0.24); color: #fda4af; }
+
+  /* ── Main Stage ──────────────────────────────────────────── */
+  .stage {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    background: radial-gradient(circle at 50% 35%, #161922 0%, #090a0d 100%);
+    min-height: 0;
+  }
+
+  /* Subbar for Presets or Catalog Filters */
+  .subbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 18px;
+    background: rgba(16, 18, 24, 0.85);
+    border-bottom: 1px solid var(--ui-border);
+    flex-wrap: wrap;
+  }
+  .subbar-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .subbar-note { font-size: 11.5px; color: var(--ui-muted); }
+
+  .chip-btn {
+    border: 1px solid rgba(255,255,255,0.09);
+    background: rgba(255,255,255,0.04);
+    color: #b7c0d1;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .chip-btn:hover { color: #fff; background: rgba(255,255,255,0.09); }
+  .chip-btn.active {
+    background: rgba(255,255,255,0.14);
+    border-color: rgba(255,255,255,0.28);
+    color: #fff;
+  }
+  .chip-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+
+  /* ── Desktop Frame View ──────────────────────────────────── */
+  .desktop-stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px 20px;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .desktop-frame {
+    position: relative;
+    width: min(100%, calc((100vh - 148px) * 16 / 10));
+    aspect-ratio: 16 / 10;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.12);
+    background: #10141c;
+    user-select: none;
+  }
+
+  /* Wallpapers */
+  .wallpaper { position: absolute; inset: 0; pointer-events: none; transition: opacity 0.3s ease; }
+  .wall-coast {
+    background:
+      radial-gradient(ellipse 60% 45% at 72% 18%, rgba(255, 198, 122, 0.68) 0%, rgba(227, 134, 83, 0.3) 38%, transparent 72%),
+      radial-gradient(ellipse 80% 55% at 22% 76%, rgba(235, 165, 102, 0.36) 0%, transparent 62%),
+      radial-gradient(ellipse 40% 35% at 86% 78%, rgba(28, 36, 52, 0.92) 0%, transparent 72%),
+      linear-gradient(162deg, #434c60 0%, #6d6666 24%, #b58860 46%, #886652 60%, #313d4e 80%, #17202d 100%);
+  }
+  .wall-midnight {
+    background:
+      radial-gradient(circle at 22% 24%, rgba(45, 92, 162, 0.42), transparent 52%),
+      radial-gradient(circle at 78% 76%, rgba(92, 52, 138, 0.32), transparent 55%),
+      linear-gradient(145deg, #090e18 0%, #0f1625 52%, #080b12 100%);
+  }
+  .wall-forest {
+    background:
+      radial-gradient(ellipse 70% 45% at 50% 12%, rgba(154, 198, 184, 0.3), transparent 65%),
+      linear-gradient(175deg, #253b39 0%, #172a2b 45%, #0f1c1e 78%, #091113 100%);
+  }
+  .wall-daylight {
+    background:
+      radial-gradient(circle at 75% 20%, rgba(255, 250, 235, 0.9), transparent 55%),
+      linear-gradient(155deg, #d7e2ec 0%, #e8e2d6 48%, #c4d0da 100%);
+  }
+
+  /* macOS Menubar & Dock */
+  .mac-menubar {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 24px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(255,255,255,0.92);
+    background: rgba(14, 16, 22, 0.42);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    z-index: 15;
+  }
+  .wall-light .mac-menubar { background: rgba(255,255,255,0.58); color: rgba(18, 20, 26, 0.9); }
+  .mac-menubar .left, .mac-menubar .right { display: flex; align-items: center; gap: 12px; }
+  .mb-status-dot {
+    width: 5px; height: 5px; border-radius: 50%;
+    display: inline-block; margin-left: 3px; vertical-align: middle;
+  }
+
+  .mac-dock {
+    position: absolute;
+    bottom: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    height: 36px;
+    padding: 4px 9px;
+    border-radius: 12px;
+    background: rgba(22, 25, 32, 0.46);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    z-index: 15;
+  }
+  .dock-icon { width: 25px; height: 25px; border-radius: 6px; box-shadow: 0 2px 5px rgba(0,0,0,0.35); }
+
+  /* Optional simulated foreground app window */
+  .sim-window {
+    position: absolute;
+    top: 52px; left: 24%; width: 52%; height: 60%;
+    border-radius: 10px;
+    background: rgba(20, 22, 28, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 26px 70px rgba(0, 0, 0, 0.65);
+    z-index: 12;
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .sim-window.visible { display: flex; }
+  .sim-titlebar {
+    height: 28px;
+    background: rgba(32, 35, 44, 0.96);
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 10.5px;
+    color: #9aa4b5;
+  }
+  .tl { width: 9px; height: 9px; border-radius: 50%; }
+  .sim-code {
+    flex: 1;
+    padding: 13px 15px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.62;
+    color: #c7d0df;
+    overflow: hidden;
+  }
+  .sim-code .kw { color: #c084fc; }
+  .sim-code .fn { color: #38bdf8; }
+  .sim-code .str { color: #4ade80; }
+  .sim-code .cm { color: #697386; }
+
+  /* Underlay Canvas Host (strictly below app windows, above wallpaper) */
+  .underlay-layer {
+    position: absolute;
+    top: 24px; left: 0; right: 0; bottom: 48px;
+    padding: 12px 14px;
+    z-index: 6;
+    pointer-events: none;
+  }
+
+  /* ── Pack Theme Tokens (Ricer TUI vs Flight Deck) ────────── */
+  .pack-ricer {
+    --p-bg: rgba(11, 13, 18, 0.80);
+    --p-bg-strong: rgba(11, 13, 18, 0.90);
+    --p-border: rgba(255, 255, 255, 0.14);
+    --p-radius: 6px;
+    --p-ink: #f2f4f8;
+    --p-muted: #9aa4b5;
+    --p-dim: #667085;
+    --p-accent-1: #4ade80;
+    --p-accent-2: #38bdf8;
+    --p-accent-3: #a78bfa;
+    --p-accent-4: #7aa2f7;
+    --p-warn: #f59e0b;
+    --p-crit: #fb7185;
+    font-family: var(--mono);
+    color: var(--p-ink);
+  }
+  .pack-flight {
+    --p-bg: rgba(11, 12, 15, 0.84);
+    --p-bg-strong: rgba(11, 12, 15, 0.93);
+    --p-border: rgba(255, 106, 43, 0.45);
+    --p-radius: 2px;
+    --p-ink: #f4f1ea;
+    --p-muted: #b0aba2;
+    --p-dim: #7a746c;
+    --p-accent-1: #34d399;
+    --p-accent-2: #ff6a2b;
+    --p-accent-3: #fbbf24;
+    --p-accent-4: #38bdf8;
+    --p-warn: #ff9f1c;
+    --p-crit: #ff3b2f;
+    font-family: var(--mono);
+    color: var(--p-ink);
+  }
+
+  /* ── Underlay Widget Panel Chrome ────────────────────────── */
+  .u-panel {
+    position: relative;
+    background: var(--p-bg);
+    border: 1px solid var(--p-border);
+    border-radius: var(--p-radius);
+    padding: 9px 11px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .u-panel.alert-border {
+    border-color: var(--p-crit);
+    box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.25);
+  }
+  .u-panel.warn-border {
+    border-color: var(--p-warn);
+  }
+  .pack-flight .u-panel::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 1.5px;
+    background: linear-gradient(90deg, var(--p-accent-2), transparent 55%);
+    opacity: 0.7;
+    pointer-events: none;
+  }
+  .u-panel.alert-border::before {
+    background: repeating-linear-gradient(-45deg, var(--p-crit) 0 6px, rgba(0,0,0,0.4) 6px 12px);
+    height: 3px;
+    opacity: 0.9;
+  }
+
+  .u-hdr {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    padding-bottom: 5px;
+    flex-shrink: 0;
+  }
+  .u-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .u-meta {
+    font-size: 9.5px;
+    color: var(--p-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .u-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .u-canvas-wrap {
+    flex: 1;
+    min-height: 34px;
+    position: relative;
+  }
+  canvas.u-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* Badges & Pills inside widgets */
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 8.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    padding: 1.5px 5px;
+    border-radius: 3px;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .tag-ok   { background: rgba(74, 222, 128, 0.14); color: #6ee7b7; border: 1px solid rgba(74,222,128,0.28); }
+  .tag-sky  { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.28); }
+  .tag-vio  { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid rgba(167,139,250,0.28); }
+  .tag-warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.34); }
+  .tag-crit { background: rgba(251, 113, 133, 0.18); color: #fda4af; border: 1px solid rgba(251,113,133,0.42); }
+  .tag-dim  { background: rgba(255, 255, 255, 0.06); color: var(--p-muted); border: 1px solid rgba(255,255,255,0.1); }
+
+  /* ── Widget-Specific Micro-Layouts ───────────────────────── */
+  /* Quota Rows (CodexBar-inspired) */
+  .quota-list { display: flex; flex-direction: column; gap: 7px; flex: 1; justify-content: center; }
+  .quota-row { display: flex; flex-direction: column; gap: 3px; }
+  .quota-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    gap: 6px;
+  }
+  .quota-name { display: flex; align-items: center; gap: 5px; font-weight: 600; }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .quota-track {
+    position: relative;
+    height: 7px;
+    background: rgba(255,255,255,0.08);
+    border-radius: 2px;
+    overflow: visible;
+  }
+  .quota-fill { height: 100%; border-radius: 2px; transition: width 0.4s ease; }
+  .pace-tick {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 1.5px;
+    background: rgba(255, 255, 255, 0.85);
+    box-shadow: 0 0 4px rgba(255,255,255,0.6);
+  }
+  .quota-subtrack {
+    height: 2.5px;
+    background: rgba(255,255,255,0.06);
+    border-radius: 1px;
+    overflow: hidden;
+  }
+  .quota-subfill { height: 100%; opacity: 0.72; }
+  .quota-foot {
+    display: flex;
+    justify-content: space-between;
+    font-size: 9px;
+    color: var(--p-muted);
+    padding-top: 4px;
+    border-top: 1px solid rgba(255,255,255,0.07);
+    margin-top: auto;
+  }
+
+  /* Compact Ledger Tables */
+  .u-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9.5px;
+    line-height: 1.4;
+  }
+  .u-table th {
+    text-align: left;
+    font-size: 8.5px;
+    color: var(--p-dim);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    padding-bottom: 3px;
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    text-transform: uppercase;
+  }
+  .u-table td {
+    padding: 2.5px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.035);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 145px;
+  }
+  .u-table td.r, .u-table th.r { text-align: right; }
+
+  /* Segmented Bars */
+  .seg-bar {
+    height: 8px;
+    border-radius: 2px;
+    background: rgba(255,255,255,0.08);
+    display: flex;
+    overflow: hidden;
+    gap: 1px;
+  }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 9.5px;
+  }
+  .hero-num {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+  }
+
+  /* Core Mini-Matrix */
+  .core-grid {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 4px;
+  }
+  .core-cell {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 3px;
+    padding: 3px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .core-cell-top { display: flex; justify-content: space-between; font-size: 8px; color: var(--p-muted); }
+  .core-cell-bar { height: 3.5px; background: rgba(255,255,255,0.08); border-radius: 1px; overflow: hidden; }
+
+  /* ── Desktop Preset Grid Layouts ─────────────────────────── */
+  .grid-ai {
+    display: grid;
+    grid-template-columns: 1.15fr 1.1fr 0.95fr;
+    grid-template-rows: 1.05fr 1fr;
+    gap: 9px;
+    height: 100%;
+  }
+  .grid-net {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    grid-template-rows: 1.18fr 0.95fr;
+    gap: 9px;
+    height: 100%;
+  }
+  .grid-power {
+    display: grid;
+    grid-template-columns: 1.15fr 1.15fr 0.95fr;
+    grid-template-rows: 1.05fr 1fr;
+    gap: 9px;
+    height: 100%;
+  }
+  .span-2 { grid-column: span 2; }
+  .span-3 { grid-column: span 3; }
+
+  /* Compact Strips Preset (perimeter layout preserving center wallpaper) */
+  .strips-layout {
+    position: relative;
+    height: 100%;
+    width: 100%;
+  }
+  .strip-dock {
+    position: absolute;
+    background: var(--p-bg-strong);
+    border: 1px solid var(--p-border);
+    border-radius: var(--p-radius);
+    padding: 8px 12px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.42);
+  }
+
+  /* ── Catalog View ────────────────────────────────────────── */
+  .catalog-wrap {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 18px 26px;
+  }
+  .catalog-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(430px, 1fr));
+    gap: 14px;
+    max-width: 1600px;
+    margin: 0 auto;
+  }
+  .cat-card {
+    background: var(--ui-panel);
+    border: 1px solid var(--ui-border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: border-color 0.15s ease;
+  }
+  .cat-card:hover { border-color: rgba(255,255,255,0.22); }
+  .cat-preview {
+    position: relative;
+    height: 244px;
+    padding: 12px;
+    display: flex;
+    overflow: hidden;
+  }
+  .cat-preview > .u-panel { width: 100%; height: 100%; position: relative; z-index: 2; }
+  .cat-meta {
+    padding: 11px 13px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    border-top: 1px solid var(--ui-border);
+    background: var(--ui-panel);
+  }
+  .cat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .cat-head h3 { font-size: 13px; font-weight: 600; color: #fff; }
+  .cat-desc { font-size: 11.5px; color: var(--ui-muted); line-height: 1.45; }
+  .cat-specs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: #b4bece;
+  }
+  .spec-pill {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .cat-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 4px;
+    border-top: 1px solid rgba(255,255,255,0.05);
+  }
+  .api-line {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    color: #8b95a7;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ── Sandbox Composer View ───────────────────────────────── */
+  .composer-wrap {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .composer-side {
+    background: var(--ui-panel);
+    border-right: 1px solid var(--ui-border);
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+  .composer-side h4 {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ui-muted);
+  }
+  .pick-list { display: flex; flex-direction: column; gap: 5px; }
+  .pick-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 7px;
+    border: 1px solid rgba(255,255,255,0.07);
+    background: rgba(255,255,255,0.025);
+    cursor: pointer;
+    transition: all 0.13s ease;
+  }
+  .pick-item:hover { background: rgba(255,255,255,0.06); }
+  .pick-item.checked {
+    background: rgba(56, 189, 248, 0.1);
+    border-color: rgba(56, 189, 248, 0.38);
+  }
+  .pick-item input { margin-top: 2px; accent-color: var(--sky); cursor: pointer; }
+  .pick-title { font-size: 11.5px; font-weight: 600; color: #eef2f7; }
+  .pick-sub { font-size: 10px; color: var(--ui-muted); margin-top: 1px; }
+
+  .budget-box {
+    background: rgba(0,0,0,0.28);
+    border: 1px solid var(--ui-border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .budget-bar {
+    height: 7px;
+    background: rgba(255,255,255,0.08);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .budget-fill { height: 100%; border-radius: 3px; transition: width 0.25s ease; }
+
+  .json-drawer {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    width: min(520px, calc(100% - 32px));
+    max-height: 62%;
+    background: rgba(13, 15, 20, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    border-radius: 10px;
+    box-shadow: 0 22px 60px rgba(0,0,0,0.75);
+    z-index: 40;
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .json-drawer.open { display: flex; }
+  .json-drawer-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--ui-border);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .json-drawer pre {
+    padding: 11px 13px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.5;
+    color: #c8d6eb;
+    overflow: auto;
+  }
+
+  /* ── Footer ──────────────────────────────────────────────── */
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 8px 16px;
+    background: var(--ui-panel);
+    border-top: 1px solid var(--ui-border);
+    font-size: 11.5px;
+    color: var(--ui-muted);
+    flex-wrap: wrap;
+  }
+  .footer strong { color: #fff; font-weight: 600; }
+  .footer-pills { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 10.5px; }
+  .f-pill {
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.08);
+    color: #b7c2d6;
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="studio">
+  <!-- ── Top Studio Bar ──────────────────────────────────── -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-bars"><span></span><span></span><span></span></div>
+      <span>UNDERLAY</span>
+      <small>Widget Explorations</small>
+    </div>
+
+    <div class="seg" id="viewTabs">
+      <button class="active" data-view="desktop">Composed Desktops</button>
+      <button data-view="catalog">Widget Catalog (9)</button>
+      <button data-view="composer">Sandbox Composer</button>
+    </div>
+
+    <div class="controls">
+      <div class="seg" id="themeSeg" title="Switch Underlay built-in visual pack">
+        <button class="active" data-theme="ricer">Ricer TUI</button>
+        <button data-theme="flight">Flight Deck</button>
+      </div>
+
+      <div class="seg" id="scenarioSeg" title="Simulate host telemetry state">
+        <button class="active" data-scen="calm">Calm</button>
+        <button class="scen-heavy" data-scen="heavy">Heavy Dev</button>
+        <button class="scen-alert" data-scen="alert">Alert / Storm</button>
+      </div>
+
+      <select class="ctrl-select" id="wallSelect" aria-label="Wallpaper">
+        <option value="midnight">Midnight</option>
+        <option value="coast">Big Sur Coast</option>
+        <option value="forest">Misty Forest</option>
+        <option value="daylight">Daylight</option>
+      </select>
+
+      <button class="pill-btn" id="btnWindow">App Window</button>
+    </div>
+  </header>
+
+  <!-- ── Main Stage ──────────────────────────────────────── -->
+  <main class="stage">
+    <!-- View 1: Composed Desktops -->
+    <div id="viewDesktop" style="display:flex;flex-direction:column;flex:1;min-height:0">
+      <div class="subbar">
+        <div class="subbar-left" id="presetTabs">
+          <button class="chip-btn active" data-preset="ai">
+            <span class="chip-dot" style="background:var(--violet)"></span>AI Command (CodexBar-inspired)
+          </button>
+          <button class="chip-btn" data-preset="net">
+            <span class="chip-dot" style="background:var(--sky)"></span>NetWatch Atlas (Little Snitch-inspired)
+          </button>
+          <button class="chip-btn" data-preset="power">
+            <span class="chip-dot" style="background:var(--green)"></span>Silicon &amp; Battery Steward
+          </button>
+          <button class="chip-btn" data-preset="strips">
+            <span class="chip-dot" style="background:var(--amber)"></span>Minimal Perimeter Strips
+          </button>
+        </div>
+        <span class="subbar-note" id="presetNote">Live synthetic telemetry · 1.2s tick · Zero external dependencies</span>
+      </div>
+
+      <div class="desktop-stage">
+        <div class="desktop-frame" id="desktopFrame">
+          <div class="wallpaper wall-midnight" id="wallpaperEl"></div>
+
+          <div class="mac-menubar">
+            <div class="left">
+              <span></span>
+              <strong>Ghostty</strong>
+              <span>File</span><span>Edit</span><span>View</span><span>Window</span>
+            </div>
+            <div class="right mono" style="font-size:10.5px">
+              <span id="mbIcon">≡<span class="mb-status-dot" id="mbDot" style="background:#4ade80"></span></span>
+              <span id="mbBatt">84%</span>
+              <span>Wi-Fi</span>
+              <span id="mbClock">Mon 10:42 PM</span>
+            </div>
+          </div>
+
+          <div class="underlay-layer pack-ricer" id="underlayHost"></div>
+
+          <div class="sim-window" id="simWindow">
+            <div class="sim-titlebar">
+              <span class="tl" style="background:#ff5f57"></span>
+              <span class="tl" style="background:#febc2e"></span>
+              <span class="tl" style="background:#28c840"></span>
+              <span style="margin-left:6px">Sources/TelemetryCore/SocketSampler.swift — Underlay</span>
+            </div>
+            <div class="sim-code">
+              <div><span class="cm">// Zero-TCC socket &amp; listener probe for current user UID</span></div>
+              <div><span class="kw">public func</span> <span class="fn">sampleUserSockets</span>(pids: [Int32]) -&gt; <span class="fn">SocketSnapshot</span> {</div>
+              <div>&nbsp;&nbsp;<span class="kw">var</span> listeners: [<span class="fn">ListeningPort</span>] = []</div>
+              <div>&nbsp;&nbsp;<span class="kw">var</span> egress: [<span class="fn">RemoteEndpoint</span>] = []</div>
+              <div>&nbsp;&nbsp;<span class="kw">for</span> pid <span class="kw">in</span> pids {</div>
+              <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="kw">for</span> fd <span class="kw">in</span> <span class="fn">listSocketFDs</span>(pid) <span class="kw">where</span> fd.family == AF_INET || fd.family == AF_INET6 {</div>
+              <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="kw">if</span> fd.tcpState == TSI_S_LISTEN { listeners.<span class="fn">append</span>(fd.<span class="fn">asListener</span>()) }</div>
+              <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="kw">else if</span> fd.tcpState == TSI_S_ESTABLISHED { egress.<span class="fn">append</span>(fd.<span class="fn">asEgress</span>()) }</div>
+              <div>&nbsp;&nbsp;&nbsp;&nbsp;}</div>
+              <div>&nbsp;&nbsp;}</div>
+              <div>&nbsp;&nbsp;<span class="kw">return</span> <span class="fn">SocketSnapshot</span>(listeners: listeners, egress: egress)</div>
+              <div>}</div>
+            </div>
+          </div>
+
+          <div class="mac-dock">
+            <div class="dock-icon" style="background:linear-gradient(135deg,#38bdf8,#2563eb)"></div>
+            <div class="dock-icon" style="background:linear-gradient(135deg,#1e222d,#0f1117);border:1px solid rgba(255,255,255,0.18)"></div>
+            <div class="dock-icon" style="background:linear-gradient(135deg,#a78bfa,#6d28d9)"></div>
+            <div class="dock-icon" style="background:linear-gradient(135deg,#4ade80,#15803d)"></div>
+            <div class="dock-icon" style="background:linear-gradient(135deg,#fb923c,#ea580c)"></div>
+            <div class="dock-icon" style="background:linear-gradient(135deg,#f43f5e,#be123c)"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- View 2: Widget Catalog (All 9 Widgets + Feasibility Matrix) -->
+    <div id="viewCatalog" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+      <div class="subbar">
+        <div class="subbar-left" id="catFilters">
+          <button class="chip-btn active" data-filter="all">All 9 Widgets</button>
+          <button class="chip-btn" data-filter="codexbar"><span class="chip-dot" style="background:var(--violet)"></span>CodexBar / AI</button>
+          <button class="chip-btn" data-filter="snitch"><span class="chip-dot" style="background:var(--sky)"></span>Little Snitch / Net</button>
+          <button class="chip-btn" data-filter="silicon"><span class="chip-dot" style="background:var(--green)"></span>Power &amp; Sentinel</button>
+          <button class="chip-btn" data-filter="dev"><span class="chip-dot" style="background:var(--amber)"></span>Storage &amp; Dev</button>
+        </div>
+        <span class="subbar-note">Every widget lists its exact macOS zero-TCC API or opt-in local provider contract</span>
+      </div>
+      <div class="catalog-wrap">
+        <div class="catalog-grid" id="catalogGrid"></div>
+      </div>
+    </div>
+
+    <!-- View 3: Sandbox Composer -->
+    <div id="viewComposer" class="hidden" style="flex:1;min-height:0">
+      <div class="composer-wrap" style="height:100%">
+        <aside class="composer-side">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <h4>Select Widgets (1–6)</h4>
+            <button class="pill-btn" id="btnJson5" style="padding:3px 8px;font-size:10.5px">JSON5 Pack</button>
+          </div>
+
+          <div class="budget-box">
+            <div class="kv-row">
+              <span style="color:var(--ui-muted)">Est. Footprint</span>
+              <strong class="mono" id="budgetLabel">17.8 MB / 32 MB</strong>
+            </div>
+            <div class="budget-bar">
+              <div class="budget-fill" id="budgetFill" style="width:55%;background:var(--green)"></div>
+            </div>
+            <div class="kv-row" style="font-size:9.5px;color:var(--ui-muted)">
+              <span id="budgetBase">14.0 MB Underlay base</span>
+              <span id="budgetTier" class="mono">Zero-TCC</span>
+            </div>
+          </div>
+
+          <div class="pick-list" id="pickList"></div>
+        </aside>
+
+        <div class="desktop-stage" style="position:relative">
+          <div class="desktop-frame" id="composerFrame">
+            <div class="wallpaper wall-midnight" id="composerWall"></div>
+            <div class="mac-menubar">
+              <div class="left"><span></span><strong>Underlay Sandbox</strong><span>Custom Pack</span></div>
+              <div class="right mono" style="font-size:10.5px"><span>≡<span class="mb-status-dot" id="cmbDot" style="background:#4ade80"></span></span><span id="cmbBatt">84%</span><span>Mon 10:42 PM</span></div>
+            </div>
+            <div class="underlay-layer pack-ricer" id="composerHost"></div>
+            <div class="mac-dock">
+              <div class="dock-icon" style="background:linear-gradient(135deg,#38bdf8,#2563eb)"></div>
+              <div class="dock-icon" style="background:linear-gradient(135deg,#1e222d,#0f1117);border:1px solid rgba(255,255,255,0.18)"></div>
+              <div class="dock-icon" style="background:linear-gradient(135deg,#a78bfa,#6d28d9)"></div>
+              <div class="dock-icon" style="background:linear-gradient(135deg,#4ade80,#15803d)"></div>
+            </div>
+          </div>
+
+          <div class="json-drawer" id="jsonDrawer">
+            <div class="json-drawer-head">
+              <span>Proposed Pack Schema v2 (Draft — Not Yet in v1 Runtime)</span>
+              <button class="pill-btn" id="btnCloseJson" style="padding:2px 8px;font-size:10.5px">Close</button>
+            </div>
+            <pre id="jsonCode"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ── Footer ──────────────────────────────────────────── -->
+  <footer class="footer">
+    <div id="footerDesc"><strong>AI Command</strong> — CodexBar-inspired quota pace gauges, live coding agent ledger, local dev ports, and Underlay runaway watchdog.</div>
+    <div class="footer-pills">
+      <span class="f-pill" id="footerTier">Zero-TCC + Local Provider JSON</span>
+      <span class="f-pill" id="footerMem">Est. ~17.6 MB total</span>
+    </div>
+  </footer>
+</div>
+
+<script>
+// ── Widget Metadata & Feasibility Catalog ────────────────────
+const WIDGETS = [
+  {
+    id: "aiQuotas",
+    title: "AI Quotas & Burn Pace",
+    short: "AI QUOTAS",
+    pillar: "codexbar",
+    inspiration: "CodexBar",
+    tier: "HYBRID · LOCAL FEED",
+    tierKind: "sky",
+    memMB: 0.4,
+    cadence: "60s poll",
+    api: "~/.cache/underlay/providers/ai-quota.json (codexbar / agent-quota CLI)",
+    desc: "Tracks 5h session + 7d rolling caps across Claude, Codex, Gemini, and API credits with a vertical pace tick comparing burn vs elapsed reset window.",
+    bind: "provider.aiQuotas"
+  },
+  {
+    id: "aiAgents",
+    title: "Active Coding Agents",
+    short: "AGENT FLEET",
+    pillar: "codexbar",
+    inspiration: "CodexBar + libproc",
+    tier: "NATIVE · ZERO-TCC",
+    tierKind: "ok",
+    memMB: 0.5,
+    cadence: "2s tick",
+    api: "proc_listallpids + proc_pidpath + PROC_PIDVNODEPATHINFO (user UID cwd)",
+    desc: "Spots live claude, codex, agy, and build agents automatically, showing each agent's worktree, live status (THINKING / TESTING / WAITING), CPU cores, and RAM.",
+    bind: "proc.agents"
+  },
+  {
+    id: "netAtlas",
+    title: "Egress Geo Atlas & Flows",
+    short: "EGRESS ATLAS",
+    pillar: "snitch",
+    inspiration: "Little Snitch",
+    tier: "NATIVE · ZERO-TCC",
+    tierKind: "ok",
+    memMB: 1.8,
+    cadence: "3s tick",
+    api: "PROC_PIDLISTFDS + PROC_PIDFDSOCKETINFO (user UID) + bundled ~1MB GeoIP",
+    desc: "Calm dot-matrix world atlas plotting active outbound endpoints from your user-owned apps, grouped by region/ASN with anomaly highlighting.",
+    bind: "net.egressAtlas"
+  },
+  {
+    id: "devPorts",
+    title: "Local Dev Ports & Listeners",
+    short: "DEV PORTS",
+    pillar: "snitch",
+    inspiration: "Little Snitch + lsof",
+    tier: "NATIVE · ZERO-TCC",
+    tierKind: "ok",
+    memMB: 0.3,
+    cadence: "5s tick",
+    api: "PROC_PIDFDSOCKETINFO (TSI_S_LISTEN, user UID) + proc_pid_rusage",
+    desc: "Lists every listening local dev server (:3000, :5432, :5173, :8080), RAM footprint, active clients, and flags 0.0.0.0 LAN-exposed binds in amber.",
+    bind: "net.listeners"
+  },
+  {
+    id: "netRoute",
+    title: "Link, VPN, DNS & RTT Pulse",
+    short: "LINK & ROUTE",
+    pillar: "snitch",
+    inspiration: "Little Snitch Control",
+    tier: "NATIVE · ZERO-TCC",
+    tierKind: "ok",
+    memMB: 0.6,
+    cadence: "2s tick",
+    api: "nw_path_monitor + SCDynamicStore + NET_RT_IFLIST2 + gateway RTT",
+    desc: "Shows active interface (Wi-Fi/Ethernet), VPN tunnel & exit mode, DNS resolver (DoH/NextDNS), gateway latency/jitter scope, and 24h RX/TX totals.",
+    bind: "net.route"
+  },
+  {
+    id: "powerThermal",
+    title: "Power, Thermal & Sleep Locks",
+    short: "POWER & THERM",
+    pillar: "silicon",
+    inspiration: "macOS IOKit Native",
+    tier: "NATIVE · ZERO-TCC",
+    tierKind: "ok",
+    memMB: 0.5,
+    cadence: "5s tick",
+    api: "IOPSCopyPowerSourcesInfo + ProcessInfo.thermalState + IOPMCopyAssertionsByProcess",
+    desc: "Real-time system Watts trace, smoothed time-to-empty/full, battery health cycles, thermal state, and which apps currently hold PreventSleep assertions.",
+    bind: "sys.power"
+  },
+  {
+    id: "sentinel",
+    title: "Runaway & Wakeup Sentinel",
+    short: "SENTINEL",
+    pillar: "silicon",
+    inspiration: "Already in TelemetryCore",
+    tier: "SHIPPED · ZERO-TCC",
+    tierKind: "vio",
+    memMB: 0.2,
+    cadence: "2s tick",
+    api: "ProcessSampler two-lane detector (RUSAGE_INFO_V4 + ri_pkg_idle_wkups)",
+    desc: "Promotes Underlay's existing zero-TCC orphan CPU & idle-wakeup detector onto the desktop with wakeup hogs and live dossier alerts.",
+    bind: "proc.sentinel"
+  },
+  {
+    id: "diskApfs",
+    title: "NVMe I/O & APFS Space Reality",
+    short: "STORAGE & IO",
+    pillar: "dev",
+    inspiration: "APFS + RUSAGE_INFO_V4",
+    tier: "NATIVE · ZERO-TCC",
+    tierKind: "ok",
+    memMB: 0.5,
+    cadence: "5s tick",
+    api: "statfs + URLResourceKey.volumeAvailableCapacityForImportantUsage + IOBlockStorageDriver",
+    desc: "Exposes truly free space vs purgeable caches vs APFS local snapshots alongside live NVMe read/write waveforms and the top disk-writing process.",
+    bind: "sys.storage"
+  },
+  {
+    id: "devPulse",
+    title: "Builds, Containers & Worktrees",
+    short: "DEV PULSE",
+    pillar: "dev",
+    inspiration: "Developer Ops",
+    tier: "HYBRID · LOCAL FEED",
+    tierKind: "sky",
+    memMB: 0.4,
+    cadence: "5s tick",
+    api: "proc_listallpids (compilers/test runners) + optional local git/container JSON",
+    desc: "Tracks active compiler/test runs with elapsed timers, container/VM runtime memory (OrbStack/Docker), and dirty Git worktrees at a glance.",
+    bind: "dev.pulse"
+  }
+];
+
+const PRESETS = {
+  ai: {
+    name: "AI Command",
+    desc: "CodexBar-inspired quota pace gauges, live coding agent fleet, local dev ports, and Underlay's runaway watchdog.",
+    tier: "Zero-TCC + Local Provider JSON",
+    widgets: ["aiQuotas", "aiAgents", "devPorts", "sentinel", "netRoute"]
+  },
+  net: {
+    name: "NetWatch Atlas",
+    desc: "Little Snitch-inspired egress world atlas, active per-app outbound flows, listening dev ports, and VPN/DNS/RTT link pulse.",
+    tier: "100% Zero-TCC (User UID libproc)",
+    widgets: ["netAtlas", "netRoute", "devPorts", "sentinel"]
+  },
+  power: {
+    name: "Silicon & Battery Steward",
+    desc: "Unplugged MacBook instrument wall: live Watts waveform, sleep assertion blockers, runaway wakeup sentinel, APFS headroom, and P/E core matrix.",
+    tier: "Zero-TCC Native + Optional AI Feed",
+    widgets: ["powerThermal", "sentinel", "diskApfs", "devPulse", "aiQuotas"]
+  },
+  strips: {
+    name: "Minimal Perimeter Strips",
+    desc: "Compact floating edge rails combining CodexBar quotas, Little Snitch egress/VPN pill, dev ports, and power/sentinel while keeping 80% of the wallpaper open.",
+    tier: "Zero-TCC + Local Provider JSON",
+    widgets: ["aiQuotas", "netRoute", "powerThermal", "devPorts"]
+  }
+};
+
+// ── State & Synthetic Telemetry Engine ───────────────────────
+const app = {
+  view: "desktop",
+  preset: "ai",
+  theme: "ricer",
+  scenario: "calm",
+  wallpaper: "midnight",
+  showWindow: false,
+  catFilter: "all",
+  selected: ["aiQuotas", "aiAgents", "netAtlas", "devPorts", "powerThermal", "sentinel"],
+  jsonOpen: false,
+  tick: 0
+};
+
+const telem = {
+  cpu: 24,
+  cores: [28, 34, 19, 42, 22, 16, 12, 18, 8, 11, 9, 14, 7, 10, 6, 8],
+  memPct: 62,
+  watts: -13.4,
+  wattsHist: Array.from({ length: 48 }, (_, i) => 11 + Math.sin(i * 0.25) * 2.4 + Math.random() * 1.6),
+  rttHist: Array.from({ length: 48 }, () => 10 + Math.random() * 4.5),
+  rxHist: Array.from({ length: 48 }, () => 180 + Math.random() * 420),
+  txHist: Array.from({ length: 48 }, () => 45 + Math.random() * 160),
+  diskRHist: Array.from({ length: 48 }, () => 24 + Math.random() * 85),
+  diskWHist: Array.from({ length: 48 }, () => 12 + Math.random() * 55),
+  battPct: 84,
+  rxK: 412,
+  txK: 96,
+  rttMs: 11.8,
+  jitterMs: 1.4,
+  diskR: 68,
+  diskW: 34,
+  totalRxGB: 14.8,
+  totalTxGB: 3.1,
+  quotas: [],
+  agents: [],
+  egress: [],
+  ports: [],
+  wkups: [],
+  runaway: null,
+  sleepLocks: [],
+  builds: []
+};
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function stepTelemetry() {
+  app.tick++;
+  const s = app.scenario;
+  const isHeavy = s === "heavy";
+  const isAlert = s === "alert";
+
+  // CPU + cores
+  const targetCpu = isAlert ? 74 : isHeavy ? 52 : 22;
+  telem.cpu = Math.round(clamp(telem.cpu + (targetCpu - telem.cpu) * 0.35 + (Math.random() - 0.45) * 9, 6, 98));
+  telem.cores = telem.cores.map((v, i) => {
+    const isP = i < 12;
+    const base = isAlert ? (isP ? 76 : 42) : isHeavy ? (isP ? 54 : 26) : (isP ? 22 : 11);
+    return Math.round(clamp(v + (base - v) * 0.35 + (Math.random() - 0.5) * 18, 2, 99));
+  });
+
+  // Watts & battery
+  const targetW = isAlert ? 36.5 : isHeavy ? 23.8 : 12.6;
+  const wSample = clamp(targetW + (Math.random() - 0.45) * 4.2, 6.2, 58.0);
+  telem.watts = -wSample;
+  telem.wattsHist.push(wSample); telem.wattsHist.shift();
+  telem.battPct = isAlert ? 31 : isHeavy ? 68 : 84;
+
+  // Network & RTT
+  const rxBase = isAlert ? 4600 : isHeavy ? 2100 : 380;
+  const txBase = isAlert ? 1450 : isHeavy ? 540 : 95;
+  telem.rxK = Math.round(clamp(rxBase * (0.5 + Math.random()), 18, 18400));
+  telem.txK = Math.round(clamp(txBase * (0.4 + Math.random()), 8, 6200));
+  telem.rxHist.push(telem.rxK); telem.rxHist.shift();
+  telem.txHist.push(telem.txK); telem.txHist.shift();
+  telem.totalRxGB = +(telem.totalRxGB + telem.rxK / 1048576).toFixed(2);
+  telem.totalTxGB = +(telem.totalTxGB + telem.txK / 1048576).toFixed(2);
+
+  const rttBase = isAlert ? 46 : isHeavy ? 17 : 11;
+  telem.rttMs = +(rttBase + Math.random() * (isAlert ? 32 : 5.5)).toFixed(1);
+  telem.jitterMs = +(isAlert ? 9.4 + Math.random() * 4 : 1.1 + Math.random() * 1.4).toFixed(1);
+  telem.rttHist.push(telem.rttMs); telem.rttHist.shift();
+
+  // Disk NVMe
+  telem.diskR = Math.round(isAlert ? 420 + Math.random() * 380 : isHeavy ? 190 + Math.random() * 210 : 18 + Math.random() * 75);
+  telem.diskW = Math.round(isAlert ? 310 + Math.random() * 260 : isHeavy ? 115 + Math.random() * 130 : 10 + Math.random() * 44);
+  telem.diskRHist.push(telem.diskR); telem.diskRHist.shift();
+  telem.diskWHist.push(telem.diskW); telem.diskWHist.shift();
+
+  // CodexBar-inspired AI Quotas (used %, elapsed window %, weekly %, reset str, status)
+  const drift = (app.tick % 9) * 0.4;
+  telem.quotas = [
+    {
+      name: "Claude Max",
+      dot: "#f59e0b",
+      window: "5h",
+      used: Math.round(clamp((isAlert ? 89 : isHeavy ? 66 : 34) + drift, 10, 99)),
+      elapsed: 48,
+      weekly: isAlert ? 78 : isHeavy ? 54 : 38,
+      reset: "2h 36m",
+      status: isAlert ? "degraded" : "ok"
+    },
+    {
+      name: "Codex Pro",
+      dot: "#4ade80",
+      window: "5h",
+      used: Math.round(clamp((isAlert ? 72 : isHeavy ? 49 : 26) + drift * 0.6, 8, 98)),
+      elapsed: 54,
+      weekly: isAlert ? 62 : isHeavy ? 44 : 29,
+      reset: "2h 18m",
+      status: "ok"
+    },
+    {
+      name: "Gemini / AGY",
+      dot: "#38bdf8",
+      window: "24h",
+      used: Math.round(clamp((isAlert ? 61 : isHeavy ? 41 : 19) + drift * 0.3, 5, 96)),
+      elapsed: 60,
+      weekly: 31,
+      reset: "9h 40m",
+      status: "ok"
+    },
+    {
+      name: "API Credits",
+      dot: "#a78bfa",
+      window: "30d",
+      used: isAlert ? 84 : 42,
+      elapsed: 50,
+      weekly: null,
+      reset: "$28.40 left",
+      status: "ok"
+    }
+  ];
+
+  // Active Coding Agents
+  telem.agents = [
+    { name: "agy", repo: "underlay", state: isAlert ? "TESTING" : isHeavy ? "THINKING" : "WAITING", cpu: isAlert ? 84 : isHeavy ? 42 : 4.2, mem: "512M", age: "28m" },
+    { name: "claude", repo: "web-app/wt-auth", state: isHeavy || isAlert ? "THINKING" : "IDLE", cpu: isHeavy || isAlert ? 36 : 1.4, mem: "388M", age: "1h 12m" },
+    { name: "codex", repo: "infra-nix", state: isAlert ? "STALLED" : isHeavy ? "TESTING" : "THINKING", cpu: isAlert ? 148 : isHeavy ? 64 : 18.5, mem: "420M", age: "14m" },
+    { name: "swift-test", repo: "underlay", state: isHeavy || isAlert ? "RUNNING" : "IDLE", cpu: isAlert ? 245 : isHeavy ? 182 : 0.0, mem: isHeavy || isAlert ? "1.4G" : "—", age: "01:14" }
+  ];
+
+  // Little Snitch-inspired Egress Flows & Geo Points
+  telem.egress = [
+    { app: "claude", host: "api.anthropic.com", region: "US-East", lat: 39, lon: -77, port: 443, conns: 3, kb: isHeavy || isAlert ? 340 : 48, anomaly: false },
+    { app: "codex", host: "api.openai.com", region: "US-West", lat: 37.3, lon: -121.9, port: 443, conns: 2, kb: isHeavy ? 210 : 32, anomaly: false },
+    { app: "git-remote", host: "github.com", region: "US-East", lat: 38.9, lon: -77.4, port: 22, conns: 1, kb: isHeavy ? 680 : 12, anomaly: false },
+    { app: "pnpm", host: "registry.npmjs.org", region: "EU-West", lat: 51.5, lon: -0.1, port: 443, conns: 4, kb: isHeavy ? 920 : 18, anomaly: false },
+    { app: "Spotify", host: "audio-ak.cdn.net", region: "EU-Cent", lat: 50.1, lon: 8.7, port: 443, conns: 2, kb: 164, anomaly: false }
+  ];
+  if (isAlert) {
+    telem.egress.unshift({
+      app: "node-worker", host: "198.51.100.42", region: "AP-East", lat: 35.6, lon: 139.7, port: 8443, conns: 19, kb: 2480, anomaly: true
+    });
+  }
+
+  // Local Dev Ports
+  telem.ports = [
+    { port: 3000, app: "next-dev", bind: isAlert ? "0.0.0.0" : "127.0.0.1", clients: isHeavy || isAlert ? 4 : 1, mem: "640M", warn: isAlert },
+    { port: 5432, app: "postgres", bind: "127.0.0.1", clients: 6, mem: "218M", warn: false },
+    { port: 5173, app: "vite", bind: "127.0.0.1", clients: 2, mem: "184M", warn: false },
+    { port: 6379, app: "redis-server", bind: "127.0.0.1", clients: 3, mem: "42M", warn: false },
+    { port: 8080, app: "caddy", bind: "0.0.0.0", clients: isHeavy ? 5 : 0, mem: "36M", warn: true }
+  ];
+
+  // Sentinel (Runaways & Wakeups)
+  telem.wkups = [
+    { name: "WindowServer", pid: 412, wkups: Math.round(118 + Math.random() * 38), cpu: "6.4%" },
+    { name: "Chrome Helper", pid: 18442, wkups: Math.round((isHeavy ? 210 : 88) + Math.random() * 25), cpu: "3.8%" },
+    { name: "Electron Helper", pid: 29104, wkups: Math.round((isAlert ? 485 : 54) + Math.random() * 20), cpu: isAlert ? "24.1%" : "1.1%" }
+  ];
+  telem.runaway = isAlert
+    ? { name: "node-worker", pid: 48219, flag: "ORPHAN CPU", cpuCores: "2.1c", hotFor: "4m 18s", wkups: 542, path: "/tmp/worker/dist/loop.js" }
+    : null;
+
+  // Sleep assertions
+  telem.sleepLocks = isAlert
+    ? ["caffeinate (user)", "node-worker (PreventIdle)", "xcodebuild"]
+    : isHeavy
+    ? ["caffeinate (user)", "swift-test"]
+    : ["caffeinate (user)"];
+
+  // Builds / Dev Pulse
+  telem.builds = isAlert
+    ? [
+        { tool: "swift-frontend", repo: "underlay", elapsed: "02:41", state: "HOT" },
+        { tool: "tsc --watch", repo: "web-app", elapsed: "14:08", state: "ERR" }
+      ]
+    : isHeavy
+    ? [
+        { tool: "swift-frontend", repo: "underlay", elapsed: "00:38", state: "RUN" },
+        { tool: "nix-daemon", repo: "flake-check", elapsed: "01:12", state: "RUN" }
+      ]
+    : [
+        { tool: "tsc --watch", repo: "web-app", elapsed: "42:10", state: "IDLE" }
+      ];
+}
+
+function fmtRate(k) {
+  return k >= 1024 ? (k / 1024).toFixed(1) + " MB/s" : k + " KB/s";
+}
+
+// ── Canvas Renderers (1x Antialiased Instrument Style) ───────
+function prepCanvas(canvas) {
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 4 || rect.height < 4) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  return { ctx, w: rect.width, h: rect.height };
+}
+
+function drawTrace(canvas, values, opts) {
+  const c = prepCanvas(canvas);
+  if (!c) return;
+  const { ctx, w, h } = c;
+  const gutter = opts.gutter ? 30 : 0;
+  const pw = w - gutter;
+  const maxV = opts.max || Math.max(10, ...values) * 1.15;
+
+  // Grid + optional Y-axis labels
+  ctx.strokeStyle = "rgba(255,255,255,0.07)";
+  ctx.lineWidth = 1;
+  ctx.font = '8.5px "SF Mono", Menlo, monospace';
+  ctx.fillStyle = "rgba(154,164,181,0.75)";
+  ctx.textAlign = "right";
+  [0.25, 0.5, 0.75].forEach(frac => {
+    const y = Math.round(h * frac) + 0.5;
+    ctx.beginPath(); ctx.moveTo(gutter, y); ctx.lineTo(w, y); ctx.stroke();
+    if (opts.gutter && frac === 0.5) {
+      ctx.fillText(opts.fmtY ? opts.fmtY(maxV * 0.5) : Math.round(maxV * 0.5), gutter - 4, y + 3);
+    }
+  });
+  if (opts.gutter) {
+    ctx.fillText(opts.fmtY ? opts.fmtY(maxV) : Math.round(maxV), gutter - 4, 9);
+    ctx.fillText("0", gutter - 4, h - 2);
+  }
+
+  // Reference threshold line
+  if (opts.warnY && opts.warnY < maxV) {
+    const wy = h - (opts.warnY / maxV) * (h - 4) - 2;
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.45)";
+    ctx.beginPath(); ctx.moveTo(gutter, wy); ctx.lineTo(w, wy); ctx.stroke();
+    ctx.restore();
+  }
+
+  const step = pw / Math.max(1, values.length - 1);
+  ctx.beginPath();
+  values.forEach((v, i) => {
+    const x = gutter + i * step;
+    const y = h - clamp(v / maxV, 0, 1) * (h - 6) - 3;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = opts.stroke;
+  ctx.lineWidth = 1.65;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  if (opts.fill) {
+    ctx.lineTo(w, h);
+    ctx.lineTo(gutter, h);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, opts.fill);
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+}
+
+function drawMirrorTrace(canvas, topVals, botVals, opts) {
+  const c = prepCanvas(canvas);
+  if (!c) return;
+  const { ctx, w, h } = c;
+  const mid = Math.round(h * 0.5) + 0.5;
+  const maxV = Math.max(opts.floor || 100, ...topVals, ...botVals) * 1.15;
+
+  ctx.strokeStyle = "rgba(255,255,255,0.12)";
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+
+  const drawHalf = (vals, dir, stroke, fill) => {
+    const step = w / Math.max(1, vals.length - 1);
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = i * step;
+      const amp = clamp(v / maxV, 0, 1) * (mid - 4);
+      const y = dir < 0 ? mid - amp : mid + amp;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.lineTo(w, mid); ctx.lineTo(0, mid); ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  };
+
+  drawHalf(topVals, -1, opts.topStroke, opts.topFill);
+  drawHalf(botVals, +1, opts.botStroke, opts.botFill);
+}
+
+// Compact continent polygons (lon, lat) for crisp dot-matrix Little Snitch-inspired Atlas
+const LAND_POLYS = [
+  // North America
+  [[-166,64],[-140,70],[-110,68],[-82,62],[-64,46],[-76,34],[-82,25],[-98,18],[-86,10],[-105,20],[-124,40],[-136,56]],
+  // South America
+  [[-80,10],[-60,8],[-35,-6],[-42,-24],[-58,-38],[-68,-54],[-75,-46],[-72,-18]],
+  // Europe
+  [[-10,36],[4,43],[-4,50],[6,58],[28,70],[42,60],[34,46],[20,38],[10,44]],
+  // Africa
+  [[-16,15],[-6,36],[12,34],[32,31],[44,12],[40,-10],[32,-28],[18,-34],[12,-14],[8,4],[-10,6]],
+  // Asia
+  [[36,42],[56,66],[106,72],[158,64],[142,44],[126,35],[120,22],[104,10],[96,18],[78,8],[66,24],[48,30]],
+  // Australia
+  [[114,-22],[132,-12],[152,-26],[146,-38],[116,-34]]
+];
+
+function pointInPoly(lon, lat, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1];
+    const xj = poly[j][0], yj = poly[j][1];
+    const intersect = ((yi > lat) !== (yj > lat)) && (lon < (xj - xi) * (lat - yi) / ((yj - yi) || 1e-6) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function isLand(lon, lat) {
+  for (let i = 0; i < LAND_POLYS.length; i++) {
+    if (pointInPoly(lon, lat, LAND_POLYS[i])) return true;
+  }
+  return false;
+}
+
+function drawGeoAtlas(canvas) {
+  const c = prepCanvas(canvas);
+  if (!c) return;
+  const { ctx, w, h } = c;
+  const proj = (lon, lat) => [
+    ((lon + 180) / 360) * w,
+    ((78 - lat) / 138) * h
+  ];
+
+  // Subtle lat/lon graticule
+  ctx.strokeStyle = "rgba(255,255,255,0.045)";
+  ctx.lineWidth = 1;
+  [-30, 0, 30, 60].forEach(lat => {
+    const y = Math.round(proj(0, lat)[1]) + 0.5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  });
+
+  // Dot-matrix continents
+  const stepX = Math.max(5.5, w / 68);
+  const stepY = Math.max(5.5, h / 28);
+  ctx.fillStyle = app.theme === "flight" ? "rgba(255, 138, 80, 0.20)" : "rgba(148, 163, 184, 0.22)";
+  for (let y = 4; y < h - 3; y += stepY) {
+    const lat = 78 - (y / h) * 138;
+    for (let x = 4; x < w - 3; x += stepX) {
+      const lon = (x / w) * 360 - 180;
+      if (isLand(lon, lat)) {
+        ctx.fillRect(x, y, 2, 2);
+      }
+    }
+  }
+
+  // Home node (San Francisco synthetic origin)
+  const [hx, hy] = proj(-122.4, 37.7);
+
+  // Curved egress arcs + packet pulse
+  const primaryCol = app.theme === "flight" ? "#34d399" : "#38bdf8";
+  const critCol = "#fb7185";
+  telem.egress.forEach((flow, idx) => {
+    const [tx, ty] = proj(flow.lon, flow.lat);
+    const mx = (hx + tx) * 0.5;
+    const my = Math.min(hy, ty) - Math.max(14, Math.abs(tx - hx) * 0.18);
+    const col = flow.anomaly ? critCol : primaryCol;
+
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.quadraticCurveTo(mx, my, tx, ty);
+    ctx.strokeStyle = flow.anomaly ? "rgba(251, 113, 133, 0.72)" : (app.theme === "flight" ? "rgba(52, 211, 153, 0.45)" : "rgba(56, 189, 248, 0.42)");
+    ctx.lineWidth = flow.anomaly ? 1.8 : 1.15;
+    ctx.stroke();
+
+    // Animated pulse dot along Bezier curve
+    const t = ((app.tick * 0.18 + idx * 0.23) % 1);
+    const px = (1 - t) * (1 - t) * hx + 2 * (1 - t) * t * mx + t * t * tx;
+    const py = (1 - t) * (1 - t) * hy + 2 * (1 - t) * t * my + t * t * ty;
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(px, py, flow.anomaly ? 2.6 : 1.9, 0, Math.PI * 2); ctx.fill();
+
+    // Endpoint beacon
+    ctx.beginPath(); ctx.arc(tx, ty, flow.anomaly ? 4.2 : 2.8, 0, Math.PI * 2);
+    ctx.fillStyle = col; ctx.fill();
+    if (flow.anomaly) {
+      ctx.beginPath(); ctx.arc(tx, ty, 8.5, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(251, 113, 133, 0.55)"; ctx.lineWidth = 1.2; ctx.stroke();
+    }
+  });
+
+  // Home Mac beacon
+  ctx.beginPath(); ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffffff"; ctx.fill();
+  ctx.beginPath(); ctx.arc(hx, hy, 8, 0, Math.PI * 2);
+  ctx.strokeStyle = "rgba(255,255,255,0.45)"; ctx.lineWidth = 1; ctx.stroke();
+}
+
+// ── Individual Widget HTML Renderers ─────────────────────────
+function renderWidgetHTML(id, extraClass = "") {
+  const isFlight = app.theme === "flight";
+  const isAlert = app.scenario === "alert";
+
+  if (id === "aiQuotas") {
+    const hotAny = telem.quotas.some(q => q.used - q.elapsed > 22 || q.status !== "ok");
+    const rows = telem.quotas.map(q => {
+      const delta = q.used - q.elapsed;
+      const barCol = q.used > 82 ? "var(--p-crit)" : delta > 14 ? "var(--p-warn)" : q.dot;
+      const paceLabel = q.weekly === null
+        ? q.reset
+        : `${delta > 10 ? `+${delta}% hot` : delta < -10 ? `${delta}% cool` : "on pace"} · ${q.reset}`;
+      const stDot = q.status === "ok" ? "#4ade80" : "#fb7185";
+      return `
+        <div class="quota-row">
+          <div class="quota-top">
+            <span class="quota-name"><span class="status-dot" style="background:${stDot}"></span>${q.name} <span style="color:var(--p-dim);font-weight:500">${q.window}</span></span>
+            <span style="color:${delta > 14 ? 'var(--p-warn)' : 'var(--p-muted)'}">${q.used}% <span style="color:var(--p-dim)">· ${paceLabel}</span></span>
+          </div>
+          <div class="quota-track">
+            <div class="quota-fill" style="width:${q.used}%;background:${barCol}"></div>
+            <div class="pace-tick" style="left:${q.elapsed}%" title="Window elapsed ${q.elapsed}%"></div>
+          </div>
+          ${q.weekly !== null ? `<div class="quota-subtrack"><div class="quota-subfill" style="width:${q.weekly}%;background:${q.dot}"></div></div>` : ""}
+        </div>`;
+    }).join("");
+
+    return `
+      <div class="u-panel ${hotAny && isAlert ? 'warn-border' : ''} ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-3)">AI QUOTAS &amp; PACE</span>
+          <span class="u-meta">│ = WINDOW ELAPSED · 7D SUB-BAR</span>
+        </div>
+        <div class="u-body">
+          <div class="quota-list">${rows}</div>
+          <div class="quota-foot">
+            <span>TODAY <strong style="color:var(--p-ink)">${isAlert ? "$14.20" : app.scenario === "heavy" ? "$7.85" : "$2.40"}</strong> · ${isAlert ? "4.1M" : "1.6M"} TOK</span>
+            <span style="color:var(--p-accent-1)">82% CACHE HIT</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (id === "aiAgents") {
+    const waiting = telem.agents.filter(a => a.state === "WAITING").length;
+    const stalled = telem.agents.filter(a => a.state === "STALLED").length;
+    const rows = telem.agents.map(a => {
+      const cls = a.state === "STALLED" ? "tag-crit" : a.state === "WAITING" ? "tag-sky" : a.state === "THINKING" || a.state === "TESTING" || a.state === "RUNNING" ? "tag-ok" : "tag-dim";
+      return `<tr>
+        <td style="font-weight:600">${a.name}</td>
+        <td style="color:var(--p-muted)">${a.repo}</td>
+        <td><span class="tag ${cls}">${a.state}</span></td>
+        <td class="r" style="color:${a.cpu > 100 ? 'var(--p-warn)' : 'var(--p-ink)'}">${a.cpu.toFixed(0)}%</td>
+        <td class="r" style="color:var(--p-muted)">${a.mem}</td>
+      </tr>`;
+    }).join("");
+
+    return `
+      <div class="u-panel ${stalled ? 'alert-border' : ''} ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-1)">CODING AGENTS</span>
+          <span class="u-meta">${stalled ? "1 STALLED" : waiting ? `${waiting} WAITING INPUT` : "4 ACTIVE · LIBPROC CWD"}</span>
+        </div>
+        <div class="u-body">
+          <table class="u-table">
+            <thead><tr><th>AGENT</th><th>WORKTREE</th><th>STATE</th><th class="r">CPU</th><th class="r">MEM</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+          <div class="quota-foot">
+            <span>DETECTED VIA USER UID PROC TREE</span>
+            <span style="color:var(--p-accent-2)">ZERO-TCC</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (id === "netAtlas") {
+    const anom = telem.egress.some(e => e.anomaly);
+    const rows = telem.egress.slice(0, 4).map(e => `
+      <tr>
+        <td style="font-weight:600;color:${e.anomaly ? 'var(--p-crit)' : 'var(--p-ink)'}">${e.app}</td>
+        <td style="color:${e.anomaly ? 'var(--p-crit)' : 'var(--p-muted)'}">${e.host}</td>
+        <td><span class="tag ${e.anomaly ? 'tag-crit' : 'tag-dim'}">${e.region}</span></td>
+        <td class="r" style="color:var(--p-accent-2)">:${e.port}</td>
+      </tr>`).join("");
+
+    return `
+      <div class="u-panel ${anom ? 'alert-border' : ''} ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-2)">EGRESS ATLAS · ${telem.egress.length} FLOWS</span>
+          <span class="u-meta">${anom ? "1 UNVERIFIED (AP-EAST)" : "US-W · US-E · EU · GEOIP"}</span>
+        </div>
+        <div class="u-body">
+          <div class="u-canvas-wrap" style="min-height:68px;background:rgba(0,0,0,0.22);border-radius:4px;border:1px solid rgba(255,255,255,0.05)">
+            <canvas class="u-canvas" data-draw="atlas"></canvas>
+          </div>
+          <table class="u-table">
+            <thead><tr><th>APP</th><th>ENDPOINT</th><th>REGION</th><th class="r">PORT</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  if (id === "devPorts") {
+    const lanWarn = telem.ports.filter(p => p.warn).length;
+    const rows = telem.ports.map(p => `
+      <tr>
+        <td style="color:var(--p-accent-2);font-weight:700">:${p.port}</td>
+        <td>${p.app}</td>
+        <td><span class="tag ${p.warn ? 'tag-warn' : 'tag-dim'}">${p.warn ? "0.0.0.0 LAN" : "127.0.0.1"}</span></td>
+        <td class="r" style="color:var(--p-muted)">${p.clients}c</td>
+        <td class="r">${p.mem}</td>
+      </tr>`).join("");
+
+    return `
+      <div class="u-panel ${isAlert ? 'warn-border' : ''} ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-4)">LOCAL DEV PORTS</span>
+          <span class="u-meta">${telem.ports.length} LISTENING · ${lanWarn} LAN BIND</span>
+        </div>
+        <div class="u-body">
+          <table class="u-table">
+            <thead><tr><th>PORT</th><th>PROCESS</th><th>BIND</th><th class="r">CLI</th><th class="r">MEM</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  if (id === "netRoute") {
+    return `
+      <div class="u-panel ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-2)">LINK · VPN · DNS</span>
+          <span class="u-meta">en0 Wi-Fi 6E (-51 dBm) · utun4 Tailscale</span>
+        </div>
+        <div class="u-body">
+          <div class="kv-row">
+            <span class="tag tag-ok">TUNNEL DIRECT</span>
+            <span class="tag tag-sky">DoH 1.1.1.1</span>
+            <span style="margin-left:auto;color:${telem.rttMs > 35 ? 'var(--p-warn)' : 'var(--p-ink)'}">RTT <strong>${telem.rttMs}ms</strong> <span style="color:var(--p-dim)">±${telem.jitterMs}</span></span>
+          </div>
+          <div class="kv-row" style="font-size:9.5px">
+            <span style="color:var(--p-accent-2)">↓ ${fmtRate(telem.rxK)}</span>
+            <span style="color:var(--p-accent-3)">↑ ${fmtRate(telem.txK)}</span>
+            <span style="color:var(--p-muted);margin-left:auto">24h ↓${telem.totalRxGB}G ↑${telem.totalTxGB}G</span>
+          </div>
+          <div class="u-canvas-wrap">
+            <canvas class="u-canvas" data-draw="netMirror"></canvas>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (id === "powerThermal") {
+    const wAbs = Math.abs(telem.watts).toFixed(1);
+    const therm = isAlert ? "SERIOUS" : app.scenario === "heavy" ? "FAIR" : "NOMINAL";
+    const tCls = isAlert ? "tag-crit" : app.scenario === "heavy" ? "tag-warn" : "tag-ok";
+    const eta = isAlert ? "1h 42m" : app.scenario === "heavy" ? "3h 55m" : "7h 18m";
+
+    return `
+      <div class="u-panel ${isAlert ? 'alert-border' : ''} ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-1)">POWER &amp; THERMAL</span>
+          <span class="u-meta">${telem.battPct}% · ${eta} · 94% (142 CYC)</span>
+        </div>
+        <div class="u-body">
+          <div class="kv-row" style="align-items:baseline">
+            <span class="hero-num" style="color:${isAlert ? 'var(--p-crit)' : 'var(--p-ink)'}">-${wAbs}<span style="font-size:11px;color:var(--p-muted)"> W</span></span>
+            <span class="tag ${tCls}">THERM ${therm}</span>
+            <span class="tag ${telem.sleepLocks.length > 1 ? 'tag-warn' : 'tag-dim'}">${telem.sleepLocks.length} SLEEP LOCK${telem.sleepLocks.length > 1 ? 'S' : ''}</span>
+          </div>
+          <div class="u-canvas-wrap">
+            <canvas class="u-canvas" data-draw="watts"></canvas>
+          </div>
+          <div style="font-size:9px;color:var(--p-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+            ASSERTIONS: <span style="color:var(--p-ink)">${telem.sleepLocks.join(" · ")}</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (id === "sentinel") {
+    const r = telem.runaway;
+    const wkRows = telem.wkups.map(w => `
+      <tr>
+        <td>${w.name}</td>
+        <td style="color:var(--p-dim)">${w.pid}</td>
+        <td class="r" style="color:${w.wkups >= 300 ? 'var(--p-crit)' : 'var(--p-muted)'}">${w.wkups}/s</td>
+        <td class="r">${w.cpu}</td>
+      </tr>`).join("");
+
+    return `
+      <div class="u-panel ${r ? 'alert-border' : ''} ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:${r ? 'var(--p-crit)' : 'var(--p-accent-1)'}">RUNAWAY SENTINEL</span>
+          <span class="u-meta">${r ? "1 FLAGGED · SIGTERM READY" : "ARMED · 0 RUNAWAYS"}</span>
+        </div>
+        <div class="u-body">
+          ${r ? `
+            <div style="background:rgba(251,113,133,0.12);border:1px solid rgba(251,113,133,0.38);border-radius:4px;padding:6px 8px;display:flex;flex-direction:column;gap:3px">
+              <div class="kv-row">
+                <strong style="color:#fda4af">${r.name} (PID ${r.pid})</strong>
+                <span class="tag tag-crit">${r.flag}</span>
+              </div>
+              <div class="kv-row" style="font-size:9px;color:#fecdd3">
+                <span>${r.cpuCores} sustained ${r.hotFor} · ${r.wkups} wkups/s</span>
+                <span>UID+startAbstime ✓</span>
+              </div>
+            </div>` : `
+            <div class="kv-row" style="padding:2px 0">
+              <span class="tag tag-ok">NOMINAL</span>
+              <span style="font-size:9.5px;color:var(--p-muted)">Two-lane orphan &amp; wakeup detector active</span>
+            </div>`}
+          <table class="u-table">
+            <thead><tr><th>TOP IDLE WAKEUPS</th><th>PID</th><th class="r">WKUP</th><th class="r">CPU</th></tr></thead>
+            <tbody>${wkRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  if (id === "diskApfs") {
+    return `
+      <div class="u-panel ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-accent-4)">NVME I/O &amp; APFS</span>
+          <span class="u-meta">318G FREE · 64G PURGEABLE · 3 SNAPSHOTS</span>
+        </div>
+        <div class="u-body">
+          <div class="seg-bar" title="Used / Purgeable / Local Snapshots / Free">
+            <div style="width:54%;background:#7aa2f7"></div>
+            <div style="width:10%;background:#f59e0b"></div>
+            <div style="width:5%;background:#a78bfa"></div>
+          </div>
+          <div class="kv-row" style="font-size:9.5px">
+            <span style="color:var(--p-accent-2)">R ${telem.diskR} MB/s</span>
+            <span style="color:var(--p-accent-3)">W ${telem.diskW} MB/s</span>
+            <span style="color:var(--p-muted);margin-left:auto">TOP WRITER: <strong style="color:var(--p-ink)">${app.scenario === "calm" ? "Spotlight" : "swift-frontend"}</strong></span>
+          </div>
+          <div class="u-canvas-wrap">
+            <canvas class="u-canvas" data-draw="diskMirror"></canvas>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (id === "devPulse") {
+    const bRows = telem.builds.map(b => `
+      <tr>
+        <td style="font-weight:600">${b.tool}</td>
+        <td style="color:var(--p-muted)">${b.repo}</td>
+        <td><span class="tag ${b.state === 'ERR' || b.state === 'HOT' ? 'tag-crit' : b.state === 'RUN' ? 'tag-ok' : 'tag-dim'}">${b.state}</span></td>
+        <td class="r">${b.elapsed}</td>
+      </tr>`).join("");
+
+    const coreCells = telem.cores.slice(0, 8).map((v, i) => `
+      <div class="core-cell">
+        <div class="core-cell-top"><span>P${i}</span><span>${v}%</span></div>
+        <div class="core-cell-bar"><div style="height:100%;width:${v}%;background:${v > 75 ? 'var(--p-crit)' : v > 48 ? 'var(--p-warn)' : 'var(--p-accent-1)'}"></div></div>
+      </div>`).join("");
+
+    return `
+      <div class="u-panel ${extraClass}">
+        <div class="u-hdr">
+          <span class="u-title" style="color:var(--p-warn)">DEV PULSE &amp; CORES</span>
+          <span class="u-meta">ORBSTACK 3 CTR (1.1G) · 4 WORKTREES (2 DIRTY)</span>
+        </div>
+        <div class="u-body">
+          <table class="u-table">
+            <thead><tr><th>TOOLCHAIN</th><th>REPO</th><th>STATE</th><th class="r">ELAPSED</th></tr></thead>
+            <tbody>${bRows}</tbody>
+          </table>
+          <div class="core-grid" style="margin-top:auto">${coreCells}</div>
+        </div>
+      </div>`;
+  }
+
+  return "";
+}
+
+function hydrateCanvases(root) {
+  const isFlight = app.theme === "flight";
+  root.querySelectorAll('canvas[data-draw="atlas"]').forEach(drawGeoAtlas);
+  root.querySelectorAll('canvas[data-draw="watts"]').forEach(el => {
+    drawTrace(el, telem.wattsHist, {
+      max: 60,
+      gutter: true,
+      fmtY: v => Math.round(v) + "W",
+      warnY: 30,
+      stroke: app.scenario === "alert" ? "#fb7185" : (isFlight ? "#ff6a2b" : "#4ade80"),
+      fill: app.scenario === "alert" ? "rgba(251,113,133,0.28)" : (isFlight ? "rgba(255,106,43,0.24)" : "rgba(74,222,128,0.22)")
+    });
+  });
+  root.querySelectorAll('canvas[data-draw="netMirror"]').forEach(el => {
+    drawMirrorTrace(el, telem.rxHist, telem.txHist, {
+      floor: 600,
+      topStroke: isFlight ? "#34d399" : "#38bdf8",
+      topFill: isFlight ? "rgba(52,211,153,0.20)" : "rgba(56,189,248,0.22)",
+      botStroke: isFlight ? "#ff6a2b" : "#a78bfa",
+      botFill: isFlight ? "rgba(255,106,43,0.20)" : "rgba(167,139,250,0.22)"
+    });
+  });
+  root.querySelectorAll('canvas[data-draw="diskMirror"]').forEach(el => {
+    drawMirrorTrace(el, telem.diskRHist, telem.diskWHist, {
+      floor: 150,
+      topStroke: "#38bdf8",
+      topFill: "rgba(56,189,248,0.20)",
+      botStroke: "#a78bfa",
+      botFill: "rgba(167,139,250,0.20)"
+    });
+  });
+}
+
+// ── Render Composed Desktop Presets ──────────────────────────
+function renderDesktopPreset() {
+  const host = document.getElementById("underlayHost");
+  host.className = "underlay-layer pack-" + app.theme;
+
+  if (app.preset === "ai") {
+    host.innerHTML = `
+      <div class="grid-ai">
+        ${renderWidgetHTML("aiQuotas")}
+        ${renderWidgetHTML("aiAgents")}
+        ${renderWidgetHTML("sentinel")}
+        ${renderWidgetHTML("devPorts")}
+        ${renderWidgetHTML("netRoute", "span-2")}
+      </div>`;
+  } else if (app.preset === "net") {
+    host.innerHTML = `
+      <div class="grid-net">
+        ${renderWidgetHTML("netAtlas")}
+        ${renderWidgetHTML("netRoute")}
+        ${renderWidgetHTML("devPorts")}
+        ${renderWidgetHTML("sentinel")}
+      </div>`;
+  } else if (app.preset === "power") {
+    host.innerHTML = `
+      <div class="grid-power">
+        ${renderWidgetHTML("powerThermal")}
+        ${renderWidgetHTML("sentinel")}
+        ${renderWidgetHTML("aiQuotas")}
+        ${renderWidgetHTML("diskApfs")}
+        ${renderWidgetHTML("devPulse", "span-2")}
+      </div>`;
+  } else if (app.preset === "strips") {
+    const q0 = telem.quotas[0], q1 = telem.quotas[1];
+    const anom = telem.egress.some(e => e.anomaly);
+    host.innerHTML = `
+      <div class="strips-layout">
+        <!-- Top-left: CodexBar Quota Pill -->
+        <div class="strip-dock" style="top:4px;left:4px;display:flex;align-items:center;gap:14px;font-size:10.5px">
+          <span style="color:var(--p-accent-3);font-weight:700">AI</span>
+          <span>Claude <strong style="color:${q0.used > 80 ? 'var(--p-crit)' : 'var(--p-warn)'}">${q0.used}%</strong> <span style="color:var(--p-dim)">${q0.reset}</span></span>
+          <span>Codex <strong style="color:var(--p-accent-1)">${q1.used}%</strong> <span style="color:var(--p-dim)">${q1.reset}</span></span>
+          <span class="tag tag-sky">3 AGENTS</span>
+        </div>
+
+        <!-- Top-right: Little Snitch Egress & VPN Pill -->
+        <div class="strip-dock ${anom ? 'alert-border' : ''}" style="top:4px;right:4px;display:flex;align-items:center;gap:12px;font-size:10.5px">
+          <span style="color:var(--p-accent-2);font-weight:700">en0 · utun4</span>
+          <span>↓${fmtRate(telem.rxK)} ↑${fmtRate(telem.txK)}</span>
+          <span class="tag ${anom ? 'tag-crit' : 'tag-ok'}">${anom ? "1 ANOMALY" : `${telem.egress.length} FLOWS`}</span>
+        </div>
+
+        <!-- Bottom-left: Power & Sentinel Strip -->
+        <div class="strip-dock ${telem.runaway ? 'alert-border' : ''}" style="bottom:6px;left:4px;display:flex;align-items:center;gap:14px;font-size:10.5px">
+          <span style="color:var(--p-accent-1);font-weight:700">PWR</span>
+          <span>${telem.watts.toFixed(1)}W · ${telem.battPct}%</span>
+          <span style="color:var(--p-dim)">|</span>
+          <span style="color:${telem.runaway ? 'var(--p-crit)' : 'var(--p-muted)'}">${telem.runaway ? "RUNAWAY: node-worker 2.1c" : "SENTINEL NOMINAL"}</span>
+        </div>
+
+        <!-- Bottom-right: Local Dev Ports Strip -->
+        <div class="strip-dock" style="bottom:6px;right:4px;display:flex;align-items:center;gap:10px;font-size:10.5px">
+          <span style="color:var(--p-accent-4);font-weight:700">PORTS</span>
+          <span>:3000</span><span>:5432</span><span>:5173</span>
+          <span class="tag tag-warn">:8080 LAN</span>
+        </div>
+      </div>`;
+  }
+
+  hydrateCanvases(host);
+
+  // Sync footer
+  const p = PRESETS[app.preset];
+  const estMem = (14.0 + p.widgets.reduce((sum, wid) => sum + (WIDGETS.find(w => w.id === wid)?.memMB || 0), 0)).toFixed(1);
+  document.getElementById("footerDesc").innerHTML = `<strong>${p.name}</strong> — ${p.desc}`;
+  document.getElementById("footerTier").textContent = p.tier;
+  document.getElementById("footerMem").textContent = `Est. ~${estMem} MB total`;
+}
+
+// ── Render Widget Catalog ────────────────────────────────────
+let renderedCatalogFilter = null;
+
+function buildCatalogShells() {
+  const grid = document.getElementById("catalogGrid");
+  const filtered = app.catFilter === "all" ? WIDGETS : WIDGETS.filter(w => w.pillar === app.catFilter);
+  renderedCatalogFilter = app.catFilter;
+
+  grid.innerHTML = filtered.map(w => {
+    const pinned = app.selected.includes(w.id);
+    return `
+      <div class="cat-card" data-cat-card="${w.id}">
+        <div class="cat-preview pack-${app.theme}" data-cat-preview="${w.id}"></div>
+        <div class="cat-meta">
+          <div class="cat-head">
+            <h3>${w.title}</h3>
+            <span class="tag tag-${w.tierKind}">${w.tier}</span>
+          </div>
+          <p class="cat-desc">${w.desc}</p>
+          <div class="cat-specs">
+            <span class="spec-pill">Inspired by: ${w.inspiration}</span>
+            <span class="spec-pill">+${w.memMB.toFixed(1)} MB</span>
+            <span class="spec-pill">${w.cadence}</span>
+          </div>
+          <div class="cat-actions">
+            <span class="api-line" title="${w.api}">${w.api}</span>
+            <button class="pill-btn ${pinned ? 'active' : ''}" data-pin="${w.id}" style="flex-shrink:0">
+              ${pinned ? "✓ In Sandbox" : "+ Sandbox"}
+            </button>
+          </div>
+        </div>
+      </div>`;
+  }).join("");
+
+  grid.querySelectorAll("[data-pin]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      toggleSandboxWidget(btn.dataset.pin);
+      syncCatalogPinButtons();
+      syncComposerControls();
+    });
+  });
+}
+
+function syncCatalogPinButtons() {
+  document.querySelectorAll("#catalogGrid [data-pin]").forEach(btn => {
+    const pinned = app.selected.includes(btn.dataset.pin);
+    btn.classList.toggle("active", pinned);
+    btn.textContent = pinned ? "✓ In Sandbox" : "+ Sandbox";
+  });
+}
+
+function renderCatalog(forceRebuild = false) {
+  const grid = document.getElementById("catalogGrid");
+  if (forceRebuild || renderedCatalogFilter !== app.catFilter || !grid.children.length) {
+    buildCatalogShells();
+  } else {
+    syncCatalogPinButtons();
+  }
+
+  grid.querySelectorAll("[data-cat-preview]").forEach(el => {
+    const id = el.dataset.catPreview;
+    el.className = "cat-preview pack-" + app.theme;
+    el.innerHTML = `<div class="wallpaper wall-${app.wallpaper}"></div>${renderWidgetHTML(id)}`;
+  });
+
+  hydrateCanvases(grid);
+
+  document.getElementById("footerDesc").innerHTML = `<strong>Widget Catalog</strong> — Comparing 9 candidate Underlay widgets across CodexBar, Little Snitch, IOKit power, and developer workflows.`;
+  document.getElementById("footerTier").textContent = "7 Zero-TCC Native · 2 Optional Local Feeds";
+  document.getElementById("footerMem").textContent = "All widgets stay within 32 MB budget";
+}
+
+// ── Render Sandbox Composer ──────────────────────────────────
+function toggleSandboxWidget(id) {
+  const idx = app.selected.indexOf(id);
+  if (idx >= 0) {
+    if (app.selected.length > 1) app.selected.splice(idx, 1);
+  } else {
+    if (app.selected.length >= 6) app.selected.shift();
+    app.selected.push(id);
+  }
+}
+
+function composerGridDims(n) {
+  if (n <= 1) return { colCount: 1, rowCount: 1, cssCols: "1fr", cssRows: "1fr", colsTrack: ["1fr"], rowsTrack: ["1fr"] };
+  if (n === 2) return { colCount: 2, rowCount: 1, cssCols: "1fr 1fr", cssRows: "1fr", colsTrack: ["1fr", "1fr"], rowsTrack: ["1fr"] };
+  if (n === 3) return { colCount: 3, rowCount: 1, cssCols: "repeat(3, 1fr)", cssRows: "1fr", colsTrack: ["1fr", "1fr", "1fr"], rowsTrack: ["1fr"] };
+  if (n === 4) return { colCount: 2, rowCount: 2, cssCols: "1fr 1fr", cssRows: "1.05fr 1fr", colsTrack: ["1fr", "1fr"], rowsTrack: ["1.05fr", "1fr"] };
+  return { colCount: 3, rowCount: 2, cssCols: "repeat(3, 1fr)", cssRows: "1.05fr 1fr", colsTrack: ["1fr", "1fr", "1fr"], rowsTrack: ["1.05fr", "1fr"] };
+}
+
+let composerControlsBuilt = false;
+
+function buildComposerControls() {
+  if (composerControlsBuilt) return;
+  composerControlsBuilt = true;
+  const list = document.getElementById("pickList");
+  list.innerHTML = WIDGETS.map(w => `
+    <label class="pick-item" data-pick="${w.id}">
+      <input type="checkbox" />
+      <div style="min-width:0">
+        <div class="pick-title">${w.title}</div>
+        <div class="pick-sub">${w.inspiration} · +${w.memMB.toFixed(1)} MB · ${w.tier.split(" · ")[0]}</div>
+      </div>
+    </label>`).join("");
+
+  list.querySelectorAll(".pick-item").forEach(el => {
+    el.querySelector("input").addEventListener("change", () => {
+      toggleSandboxWidget(el.dataset.pick);
+      syncComposerControls();
+      renderComposerPreview();
+    });
+  });
+}
+
+function syncComposerControls() {
+  if (!composerControlsBuilt) return;
+  document.querySelectorAll("#pickList .pick-item").forEach(el => {
+    const checked = app.selected.includes(el.dataset.pick);
+    el.classList.toggle("checked", checked);
+    const input = el.querySelector("input");
+    if (input) input.checked = checked;
+  });
+}
+
+function buildPackJSON5() {
+  const picked = app.selected.map(id => WIDGETS.find(w => w.id === id)).filter(Boolean);
+  const dims = composerGridDims(picked.length);
+  const cols = `[${dims.colsTrack.map(t => `'${t}'`).join(", ")}]`;
+  const rows = `[${dims.rowsTrack.map(t => `'${t}'`).join(", ")}]`;
+  const panels = picked.map(w =>
+`    ${w.id}: {
+      title: '${w.short}', chrome: 'box', scrim: '$bg', border: '$hairline',
+      widgets: [{ kind: 'module', bind: '${w.bind}', cadence: '${w.cadence}' }],
+    }`).join(",\n");
+  const cells = picked.map((w, i) => {
+    const c = i % dims.colCount;
+    const r = Math.floor(i / dims.colCount);
+    return `      { panel: '${w.id}', cell: [${c}, ${r}, 1, 1] }`;
+  }).join(",\n");
+
+  return `{
+  // PROPOSED Pack Schema v2 draft (exploratory — not yet accepted by PackCompiler v1)
+  // Current v1 packs require schemaVersion: 1 and omit root 'theme' / 'module' widget kinds.
+  schemaVersion: 2,
+  id: 'custom-sandbox',
+  theme: '${app.theme}',
+  panels: {
+${panels}
+  },
+  layouts: {
+    full: {
+      regions: [{
+        anchor: 'fill', inset: 14, gap: 10,
+        cols: ${cols}, rows: ${rows},
+        cells: [
+${cells}
+        ],
+      }],
+    },
+  },
+}`;
+}
+
+function renderComposerPreview() {
+  const host = document.getElementById("composerHost");
+  host.className = "underlay-layer pack-" + app.theme;
+
+  const dims = composerGridDims(app.selected.length);
+  host.innerHTML = `
+    <div style="display:grid;grid-template-columns:${dims.cssCols};grid-template-rows:${dims.cssRows};gap:9px;height:100%">
+      ${app.selected.map(id => renderWidgetHTML(id)).join("")}
+    </div>`;
+  hydrateCanvases(host);
+
+  const extraMB = app.selected.reduce((s, id) => s + (WIDGETS.find(w => w.id === id)?.memMB || 0), 0);
+  const totalMB = +(14.0 + extraMB).toFixed(1);
+  const pct = clamp(Math.round((totalMB / 32) * 100), 10, 100);
+  const hasFeed = app.selected.some(id => WIDGETS.find(w => w.id === id)?.tier.includes("LOCAL FEED"));
+
+  document.getElementById("budgetLabel").textContent = `${totalMB} MB / 32 MB`;
+  const fill = document.getElementById("budgetFill");
+  fill.style.width = pct + "%";
+  fill.style.background = totalMB > 26 ? "var(--coral)" : totalMB > 20 ? "var(--amber)" : "var(--green)";
+  document.getElementById("budgetTier").textContent = hasFeed ? "Zero-TCC + JSON Feed" : "100% Zero-TCC";
+  document.getElementById("jsonCode").textContent = buildPackJSON5();
+
+  document.getElementById("footerDesc").innerHTML = `<strong>Sandbox Composer</strong> — Toggle 1–6 widgets on the left to test desktop density and inspect the proposed v2 JSON5 pack draft.`;
+  document.getElementById("footerTier").textContent = hasFeed ? "Zero-TCC + Local Provider JSON" : "100% Zero-TCC Native";
+  document.getElementById("footerMem").textContent = `Est. ~${totalMB} MB total`;
+}
+
+function renderComposer() {
+  buildComposerControls();
+  syncComposerControls();
+  renderComposerPreview();
+}
+
+function syncMenubarIndicators() {
+  document.getElementById("mbBatt").textContent = telem.battPct + "%";
+  document.getElementById("cmbBatt").textContent = telem.battPct + "%";
+  const dotCol = app.scenario === "alert" ? "#fb7185" : app.scenario === "heavy" ? "#f59e0b" : "#4ade80";
+  document.getElementById("mbDot").style.background = dotCol;
+  document.getElementById("cmbDot").style.background = dotCol;
+}
+
+// ── Master Render & Event Wiring ─────────────────────────────
+function renderAll() {
+  document.getElementById("viewDesktop").classList.toggle("hidden", app.view !== "desktop");
+  document.getElementById("viewCatalog").classList.toggle("hidden", app.view !== "catalog");
+  document.getElementById("viewComposer").classList.toggle("hidden", app.view !== "composer");
+
+  const isLight = app.wallpaper === "daylight";
+  document.getElementById("wallpaperEl").className = "wallpaper wall-" + app.wallpaper;
+  document.getElementById("composerWall").className = "wallpaper wall-" + app.wallpaper;
+  document.getElementById("desktopFrame").classList.toggle("wall-light", isLight);
+  document.getElementById("composerFrame").classList.toggle("wall-light", isLight);
+  document.getElementById("simWindow").classList.toggle("visible", app.showWindow);
+  document.getElementById("jsonDrawer").classList.toggle("open", app.jsonOpen);
+  syncMenubarIndicators();
+
+  if (app.view === "desktop") renderDesktopPreset();
+  else if (app.view === "catalog") renderCatalog();
+  else renderComposer();
+}
+
+document.querySelectorAll("#viewTabs button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    app.view = btn.dataset.view;
+    document.querySelectorAll("#viewTabs button").forEach(b => b.classList.toggle("active", b === btn));
+    renderAll();
+  });
+});
+
+document.querySelectorAll("#presetTabs button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    app.preset = btn.dataset.preset;
+    document.querySelectorAll("#presetTabs button").forEach(b => b.classList.toggle("active", b === btn));
+    renderAll();
+  });
+});
+
+document.querySelectorAll("#catFilters button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    app.catFilter = btn.dataset.filter;
+    document.querySelectorAll("#catFilters button").forEach(b => b.classList.toggle("active", b === btn));
+    renderCatalog();
+  });
+});
+
+document.querySelectorAll("#themeSeg button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    app.theme = btn.dataset.theme;
+    document.querySelectorAll("#themeSeg button").forEach(b => b.classList.toggle("active", b === btn));
+    renderAll();
+  });
+});
+
+document.querySelectorAll("#scenarioSeg button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    app.scenario = btn.dataset.scen;
+    document.querySelectorAll("#scenarioSeg button").forEach(b => b.classList.toggle("active", b === btn));
+    stepTelemetry();
+    renderAll();
+  });
+});
+
+document.getElementById("wallSelect").addEventListener("change", e => {
+  app.wallpaper = e.target.value;
+  renderAll();
+});
+
+document.getElementById("btnWindow").addEventListener("click", e => {
+  app.showWindow = !app.showWindow;
+  e.target.classList.toggle("active", app.showWindow);
+  renderAll();
+});
+
+document.getElementById("btnJson5").addEventListener("click", () => {
+  app.jsonOpen = !app.jsonOpen;
+  renderAll();
+});
+document.getElementById("btnCloseJson").addEventListener("click", () => {
+  app.jsonOpen = false;
+  renderAll();
+});
+
+window.addEventListener("resize", renderAll);
+
+stepTelemetry();
+renderAll();
+setInterval(() => {
+  stepTelemetry();
+  renderAll();
+}, 1200);
+</script>
+</body>
+</html>
