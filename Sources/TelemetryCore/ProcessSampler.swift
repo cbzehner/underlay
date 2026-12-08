@@ -5,6 +5,8 @@ import Darwin
 private func underlay_listallpids(_ buffer: UnsafeMutableRawPointer?, _ size: Int32) -> Int32
 @_silgen_name("proc_name")
 private func underlay_proc_name(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ size: UInt32) -> Int32
+@_silgen_name("proc_pidpath")
+private func underlay_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ size: UInt32) -> Int32
 
 public final class DarwinProcessProbe: ProcessProbe {
     private var pids = [Int32](repeating: 0, count: 1024)
@@ -32,13 +34,48 @@ public final class DarwinProcessProbe: ProcessProbe {
         guard result == 0 else {
             switch err { case EPERM: return .denied; case ESRCH: return .exited; default: return .unavailable }
         }
-        return .usage(RawProcessUsage(startAbstime: info.ri_proc_start_abstime, userTime: info.ri_user_time, systemTime: info.ri_system_time, footprintBytes: info.ri_phys_footprint))
+        return .usage(RawProcessUsage(
+            startAbstime: info.ri_proc_start_abstime,
+            userTime: info.ri_user_time,
+            systemTime: info.ri_system_time,
+            footprintBytes: info.ri_phys_footprint,
+            pkgIdleWakeups: info.ri_pkg_idle_wkups
+        ))
     }
     public func name(pid: Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: 1024)
         let length = buffer.withUnsafeMutableBytes { underlay_proc_name(pid, $0.baseAddress!, UInt32($0.count)) }
         guard length > 0 else { return nil }
         return String(cString: buffer)
+    }
+    public func executablePath(pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let length = buffer.withUnsafeMutableBytes { underlay_proc_pidpath(pid, $0.baseAddress!, UInt32($0.count)) }
+        guard length > 0 else { return nil }
+        return String(cString: buffer)
+    }
+    public func parentPid(pid: Int32) -> Int32? {
+        Self.procInfo(pid: pid)?.kp_eproc.e_ppid
+    }
+    public func currentAbsoluteTime() -> UInt64 {
+        mach_absolute_time()
+    }
+    public static func ownerUID(pid: Int32) -> uid_t? {
+        procInfo(pid: pid)?.kp_eproc.e_ucred.cr_uid
+    }
+    public static func verifyStartAbstime(pid: Int32, expected: UInt64) -> Bool {
+        guard case .usage(let u) = DarwinProcessProbe().readUsage(pid: pid) else { return false }
+        return u.startAbstime == expected
+    }
+    private static func procInfo(pid: Int32) -> kinfo_proc? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        let rc = mib.withUnsafeMutableBufferPointer { buf in
+            sysctl(buf.baseAddress, UInt32(buf.count), &info, &size, nil, 0)
+        }
+        guard rc == 0, size == MemoryLayout<kinfo_proc>.size else { return nil }
+        return info
     }
     public static func timebase() -> (numer: UInt32, denom: UInt32) {
         var info = mach_timebase_info_data_t()
@@ -48,28 +85,61 @@ public final class DarwinProcessProbe: ProcessProbe {
 }
 
 public final class ProcessSampler {
+    private struct RunawayTracker {
+        var hotSec: Double = 0
+        var coolSec: Double = 0
+        var wakeSec: Double = 0
+        var wakeCoolSec: Double = 0
+        var hotTicks: Int = 0
+        var flag: ProcessFlag = .none
+    }
+
     private let probe: ProcessProbe
     private let scale: Double
     private let maxGap: Double
     private let limit: Int
+    private let selfPid: Int32
     private var previous: [ProcessKey: RawProcessUsage] = [:]
     private var names: [ProcessKey: String] = [:]
+    private var trackers: [ProcessKey: RunawayTracker] = [:]
+    private var pathCache: [ProcessKey: String?] = [:]
     private var lastTime: UInt64?
     private var lastHostTicks: [CoreCPUTicks]?
 
-    public init(probe: ProcessProbe, timebaseNumer: UInt32, timebaseDenom: UInt32, maxSampleGapSeconds: Double, topLimit: Int = 16) {
+    public init(probe: ProcessProbe, timebaseNumer: UInt32, timebaseDenom: UInt32, maxSampleGapSeconds: Double, topLimit: Int = 16, selfPid: Int32 = getpid()) {
         precondition(timebaseNumer > 0 && timebaseDenom > 0 && maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && topLimit >= 0 && topLimit <= 40)
-        self.probe = probe; scale = Double(timebaseNumer) / Double(timebaseDenom); maxGap = maxSampleGapSeconds; limit = topLimit
+        self.probe = probe; scale = Double(timebaseNumer) / Double(timebaseDenom); maxGap = maxSampleGapSeconds; limit = topLimit; self.selfPid = selfPid
     }
-    public func reset() { previous.removeAll(); names.removeAll(); lastTime = nil; lastHostTicks = nil }
+    public func reset() {
+        previous.removeAll(); names.removeAll(); trackers.removeAll(); pathCache.removeAll()
+        lastTime = nil; lastHostTicks = nil
+    }
 
-    public func sample(at monotonicNs: UInt64, hostTicks: [CoreCPUTicks]) -> ProcessSnapshot {
+    private static func isOrphanExecutable(_ path: String?) -> Bool {
+        guard let path, !path.isEmpty else { return false }
+        if path.contains(".app/Contents/") || path.hasPrefix("/System/") || path.hasPrefix("/usr/libexec/") || path.hasPrefix("/usr/sbin/") || path.hasPrefix("/Library/") {
+            return false
+        }
+        return true
+    }
+
+    private static func sanitize(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+    }
+
+    public func sample(at monotonicNs: UInt64, hostTicks: [CoreCPUTicks], isOnBattery: Bool = false) -> ProcessSnapshot {
         let dt: Double? = lastTime.flatMap { monotonicNs > $0 ? Double(monotonicNs - $0) / 1e9 : nil }
         let baseline = dt == nil || dt! > maxGap
-        if baseline { previous.removeAll(); lastHostTicks = nil }
+        if baseline {
+            previous.removeAll(); lastHostTicks = nil
+            trackers.removeAll()
+        }
+        let nowAbs = probe.currentAbsoluteTime()
+        let minRunawaySec: Double = isOnBattery ? 180.0 : 300.0
         var current: [ProcessKey: RawProcessUsage] = [:]
         var rows: [ProcessRow] = []
         var denied = 0
+
         for pid in Set(probe.listPIDs()).sorted() where pid > 0 {
             switch probe.readUsage(pid: pid) {
             case .denied: denied += 1
@@ -78,13 +148,115 @@ public final class ProcessSampler {
                 let key = ProcessKey(pid: pid, startAbstime: usage.startAbstime)
                 current[key] = usage
                 var cpu = 0.0
+                var wakeRate = 0.0
                 if !baseline, let old = previous[key], usage.userTime >= old.userTime, usage.systemTime >= old.systemTime {
                     let delta = Double(usage.userTime - old.userTime) + Double(usage.systemTime - old.systemTime)
                     cpu = delta * scale / (dt! * 1e9) * 100
+                    if usage.pkgIdleWakeups >= old.pkgIdleWakeups {
+                        wakeRate = Double(usage.pkgIdleWakeups - old.pkgIdleWakeups) / dt!
+                    }
                 }
-                rows.append(ProcessRow(key: key, name: "", cpuPercent: cpu, footprintBytes: usage.footprintBytes))
+                let awakeAgeSec = nowAbs > usage.startAbstime ? Double(nowAbs - usage.startAbstime) * scale / 1e9 : 0
+                let lifetimeCpuSec = (Double(usage.userTime) + Double(usage.systemTime)) * scale / 1e9
+                let lifetimeAvgCorePct = awakeAgeSec >= 1.0 ? (lifetimeCpuSec / awakeAgeSec) * 100.0 : 0.0
+
+                var tracker = trackers[key] ?? RunawayTracker()
+                if !baseline, let stepDt = dt, pid != selfPid, pid != 1 {
+                    let isCpuFlagged = (tracker.flag == .highCpu || tracker.flag == .orphanCpu)
+                    if isCpuFlagged {
+                        if cpu < 25.0 {
+                            tracker.coolSec += stepDt
+                            if tracker.coolSec >= 30.0 {
+                                tracker.flag = .none
+                                tracker.hotSec = 0
+                                tracker.hotTicks = 0
+                                tracker.coolSec = 0
+                            }
+                        } else {
+                            tracker.coolSec = 0
+                            if cpu >= 65.0 { tracker.hotSec += stepDt }
+                        }
+                    } else {
+                        // Lane A1: instant historical runaway detection (catches already-spinning long-running processes on Tick 2)
+                        if cpu >= 65.0 { tracker.hotTicks += 1 } else { tracker.hotTicks = 0 }
+                        let historicalHit = tracker.hotTicks >= 2 && awakeAgeSec >= minRunawaySec && lifetimeAvgCorePct >= 50.0
+
+                        // Lane A2: live leaky-bucket sustained CPU
+                        if cpu >= 65.0 {
+                            tracker.hotSec += stepDt
+                        } else if cpu < 35.0 {
+                            tracker.hotSec = max(0, tracker.hotSec - 2.0 * stepDt)
+                        }
+
+                        if historicalHit {
+                            tracker.flag = .highCpu
+                            tracker.hotSec = max(tracker.hotSec, awakeAgeSec)
+                            tracker.coolSec = 0
+                        } else if tracker.hotSec >= minRunawaySec {
+                            tracker.flag = .highCpu
+                            tracker.coolSec = 0
+                        }
+                    }
+
+                    // Lane B: battery-only idle wakeup storms
+                    if !isOnBattery {
+                        tracker.wakeSec = 0
+                        tracker.wakeCoolSec = 0
+                        if tracker.flag == .wakeups { tracker.flag = .none }
+                    } else if tracker.flag == .wakeups {
+                        if wakeRate < 150.0 {
+                            tracker.wakeCoolSec += stepDt
+                            if tracker.wakeCoolSec >= 30.0 {
+                                tracker.flag = .none
+                                tracker.wakeSec = 0
+                                tracker.wakeCoolSec = 0
+                            }
+                        } else {
+                            tracker.wakeCoolSec = 0
+                        }
+                    } else {
+                        if wakeRate >= 300.0 && cpu >= 3.0 {
+                            tracker.wakeSec += stepDt
+                            tracker.wakeCoolSec = 0
+                        } else {
+                            tracker.wakeSec = max(0, tracker.wakeSec - 2.0 * stepDt)
+                        }
+                        if tracker.flag == .none && tracker.wakeSec >= 120.0 {
+                            tracker.flag = .wakeups
+                        }
+                    }
+                    trackers[key] = tracker
+                }
+
+                var path: String?
+                var ppid: Int32?
+                if tracker.flag != .none {
+                    if let cachedPath = pathCache[key] {
+                        path = cachedPath
+                    } else {
+                        let fetchedPath = probe.executablePath(pid: pid).map(Self.sanitize)
+                        pathCache[key] = fetchedPath
+                        path = fetchedPath
+                    }
+                    ppid = probe.parentPid(pid: pid)
+                    if tracker.flag == .highCpu && ppid == 1 && Self.isOrphanExecutable(path) {
+                        tracker.flag = .orphanCpu
+                        trackers[key] = tracker
+                    }
+                }
+
+                rows.append(ProcessRow(
+                    key: key, name: "", cpuPercent: cpu, footprintBytes: usage.footprintBytes,
+                    flag: tracker.flag, awakeAgeSeconds: awakeAgeSec, observedHotSeconds: tracker.hotSec,
+                    pkgWakeupsPerSec: wakeRate, executablePath: path, parentPid: ppid
+                ))
             }
         }
+
+        // Prune state for exited or replaced processes
+        trackers = trackers.filter { current[$0.key] != nil }
+        pathCache = pathCache.filter { current[$0.key] != nil }
+
         let sum = rows.reduce(0.0) { $0 + $1.cpuPercent }
         var other: Double?
         if !baseline, let old = lastHostTicks, !old.isEmpty, old.count == hostTicks.count {
@@ -98,20 +270,28 @@ public final class ProcessSampler {
             other = max(0, busyCores * 100 - sum)
         }
         func before(_ a: ProcessRow, _ b: ProcessRow) -> Bool { a.key.pid < b.key.pid }
+        func severity(_ f: ProcessFlag) -> Int {
+            switch f { case .orphanCpu: return 3; case .highCpu: return 2; case .wakeups: return 1; case .none: return 0 }
+        }
         let cpuRows = Array(rows.sorted { $0.cpuPercent == $1.cpuPercent ? before($0, $1) : $0.cpuPercent > $1.cpuPercent }.prefix(limit))
         let memRows = Array(rows.sorted { $0.footprintBytes == $1.footprintBytes ? before($0, $1) : $0.footprintBytes > $1.footprintBytes }.prefix(limit))
-        let displayed = Set((cpuRows + memRows).map(\.key))
+        let runawayRows = Array(rows.filter { $0.flag != .none }.sorted {
+            let sa = severity($0.flag), sb = severity($1.flag)
+            if sa != sb { return sa > sb }
+            return $0.cpuPercent == $1.cpuPercent ? before($0, $1) : $0.cpuPercent > $1.cpuPercent
+        })
+        let displayed = Set((cpuRows + memRows + runawayRows).map(\.key))
         names = names.filter { displayed.contains($0.key) }
         func named(_ row: ProcessRow) -> ProcessRow {
             var row = row
             if names[row.key] == nil, let name = probe.name(pid: row.key.pid) {
-                names[row.key] = String(String.UnicodeScalarView(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+                names[row.key] = Self.sanitize(name)
             }
             row.name = names[row.key].flatMap { $0.isEmpty ? nil : $0 } ?? String(row.key.pid)
             return row
         }
-        let topCpu = cpuRows.map(named), topMem = memRows.map(named)
+        let topCpu = cpuRows.map(named), topMem = memRows.map(named), runaways = runawayRows.map(named)
         previous = current; lastTime = monotonicNs; lastHostTicks = hostTicks
-        return ProcessSnapshot(topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline)
+        return ProcessSnapshot(topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline, runaways: runaways)
     }
 }

@@ -20,7 +20,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case cpuHistory = "cpu.history", memoryHistory = "memory.history", networkRxHistory = "network.rxHistory", networkTxHistory = "network.txHistory"
     case cpuCores = "cpu.cores", memorySegments = "memory.segments"
     case memoryPressure = "memory.pressure"
-    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem"
+    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem", procRunawayCount = "proc.runawayCount"
 
     public var kind: MetricKind {
         switch self {
@@ -37,7 +37,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         switch self {
         case .cpuCores: return .perCore
         case .networkRxRate, .networkTxRate, .networkInterface, .networkRxHistory, .networkTxHistory: return .network
-        case .procTopCpu, .procTopMem: return .processes
+        case .procTopCpu, .procTopMem, .procRunawayCount: return .processes
         default: return .coreFast
         }
     }
@@ -70,6 +70,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .memoryPressure: return "macOS memory pressure state (normal|warning|critical|unknown)"
         case .procTopCpu: return "Top processes sorted by CPU%"
         case .procTopMem: return "Top processes sorted by physical footprint"
+        case .procRunawayCount: return "Count of active flagged runaway or battery-draining processes"
         }
     }
 }

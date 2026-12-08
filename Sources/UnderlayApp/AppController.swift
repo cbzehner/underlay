@@ -65,10 +65,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
     let menu = NSMenu()
     var timer: DispatchSourceTimer?
+    var initialBurstWork: DispatchWorkItem?
     var decision: ScheduleDecision?
+    var scheduledOnBattery: Bool?
     var powerSource: CFRunLoopSource?
     var screenWork: DispatchWorkItem?
     var lastFrame: RenderFrame?
+    var ignoredRunaways: Set<ProcessKey> = []
+    var lastStatusDot: ProcessFlag = .none
     var ticks = 0, blits = 0, skipped = 0
     var renderTimes: [Double] = []
     let started = ProcessInfo.processInfo.systemUptime
@@ -112,12 +116,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-            NSColor.black.setFill()
-            for (y, width) in [(12.0, 14.0), (8.0, 10.0), (4.0, 6.0)] { NSRect(x: 2, y: y, width: width, height: 2).fill() }
-            return true
-        }
-        image.isTemplate = true; item.button?.image = image; menu.delegate = self; item.menu = menu; statusItem = item
+        menu.delegate = self; item.menu = menu; statusItem = item
+        updateStatusIcon(force: true)
 
         state.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         state.isOnBattery = readIsOnBattery()
@@ -162,6 +162,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        initialBurstWork?.cancel(); initialBurstWork = nil
         timer?.cancel(); timer = nil
         watcher?.stop(); packStore.stopWatching()
         packStore.clearLoadingSentinel()
@@ -220,8 +221,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let prev = setActiveCapabilities(caps)
         if prev.contains(.processes) && !caps.contains(.processes) {
+            clearStaleProcessSnapshot()
             tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }
         }
+    }
+
+    private func clearStaleProcessSnapshot() {
+        if let existing = lastFrame, existing.snapshot.processes != nil {
+            var snap = existing.snapshot
+            snap.processes = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+        updateStatusIcon()
     }
 
     func rebuildDisplays() {
@@ -260,57 +276,124 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reschedule()
     }
 
+    private func activeRunaways(verifyAlive: Bool = false) -> [ProcessRow] {
+        let rows = (lastFrame?.snapshot.processes?.runaways ?? []).filter { !ignoredRunaways.contains($0.key) }
+        guard verifyAlive else { return rows }
+        return rows.filter { DarwinProcessProbe.verifyStartAbstime(pid: $0.key.pid, expected: $0.key.startAbstime) }
+    }
+
+    private func removeRunawayFromLastFrame(_ key: ProcessKey) {
+        if let existing = lastFrame, var procs = existing.snapshot.processes {
+            procs.runaways.removeAll { $0.key == key }
+            var snap = existing.snapshot
+            snap.processes = procs
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+        updateStatusIcon()
+    }
+
+    private func updateStatusIcon(force: Bool = false) {
+        let topFlag = activeRunaways().first?.flag ?? .none
+        guard force || topFlag != lastStatusDot else { return }
+        lastStatusDot = topFlag
+        let image: NSImage
+        if topFlag == .none {
+            image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+                NSColor.black.setFill()
+                for (y, width) in [(12.0, 14.0), (8.0, 10.0), (4.0, 6.0)] { NSRect(x: 2, y: y, width: width, height: 2).fill() }
+                return true
+            }
+            image.isTemplate = true
+        } else {
+            let dotColor: NSColor = topFlag == .wakeups
+                ? NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
+                : NSColor(srgbRed: 0.984, green: 0.443, blue: 0.522, alpha: 1.0)
+            image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+                NSColor.labelColor.setFill()
+                for (y, width) in [(12.0, 10.0), (8.0, 10.0), (4.0, 6.0)] { NSRect(x: 2, y: y, width: width, height: 2).fill() }
+                dotColor.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 12.5, y: 11.5, width: 5, height: 5)).fill()
+                return true
+            }
+            image.isTemplate = false
+        }
+        statusItem?.button?.image = image
+    }
+
+    private func frameWithIgnored(_ frame: RenderFrame) -> RenderFrame {
+        RenderFrame(
+            snapshot: frame.snapshot,
+            cpuHistory: frame.cpuHistory, memoryHistory: frame.memoryHistory,
+            netRxHistory: frame.netRxHistory, netTxHistory: frame.netTxHistory,
+            packError: frame.packError, ignoredProcessKeys: ignoredRunaways
+        )
+    }
+
+    private func emitSample(runProcNow: Bool, gen: Int, onBattery: Bool) {
+        var caps = getActiveCapabilities()
+        if !runProcNow { caps.remove(.processes) }
+        let snapshot = engine.sample(
+            at: DarwinSystemProbe.monotonicContinuousNanoseconds(),
+            capabilities: caps,
+            isOnBattery: onBattery
+        )
+        let rawFrame = RenderFrame(
+            snapshot: snapshot,
+            cpuHistory: engine.cpuHistory.orderedElements(),
+            memoryHistory: engine.memoryHistory.orderedElements(),
+            netRxHistory: engine.netRxHistory.orderedElements(),
+            netTxHistory: engine.netTxHistory.orderedElements(),
+            packError: packStore.lastErrorSummary()
+        )
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == gen else { return }
+            let frame = self.frameWithIgnored(rawFrame)
+            self.lastFrame = frame; self.ticks += 1
+            self.updateStatusIcon()
+            if self.sentinelTicksRemaining > 0 {
+                self.sentinelTicksRemaining -= 1
+                if self.sentinelTicksRemaining == 0 { self.packStore.clearLoadingSentinel() }
+            }
+            for controller in self.controllers where !controller.isOccluded {
+                self.record(controller.render(frame: frame), for: controller)
+            }
+        }
+    }
+
     func reschedule() {
         let next = PowerPolicy.decide(state: state, config: config)
-        guard next != decision else { return }
-        decision = next; generation += 1
+        guard next != decision || state.isOnBattery != scheduledOnBattery else { return }
+        decision = next; scheduledOnBattery = state.isOnBattery; generation += 1
+        initialBurstWork?.cancel(); initialBurstWork = nil
         timer?.cancel(); timer = nil
-        guard case let .active(interval, leeway) = next else { return }
+        guard case let .active(interval, leeway) = next else {
+            clearStaleProcessSnapshot()
+            return
+        }
         let gen = generation
         let onBattery = state.isOnBattery
+        let procMod = onBattery ? max(1, 9_000 / max(1, interval)) : max(1, 4_000 / max(1, interval))
         var tickIndex = 0
         let timer = DispatchSource.makeTimerSource(queue: tickQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(interval), leeway: .milliseconds(leeway))
-        func emitSample(runProcNow: Bool) {
-            var caps = self.getActiveCapabilities()
-            if !runProcNow { caps.remove(.processes) }
-            let snapshot = self.engine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds(), capabilities: caps)
-            let frame = RenderFrame(
-                snapshot: snapshot,
-                cpuHistory: self.engine.cpuHistory.orderedElements(),
-                memoryHistory: self.engine.memoryHistory.orderedElements(),
-                netRxHistory: self.engine.netRxHistory.orderedElements(),
-                netTxHistory: self.engine.netTxHistory.orderedElements(),
-                packError: self.packStore.lastErrorSummary()
-            )
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == gen else { return }
-                self.lastFrame = frame; self.ticks += 1
-                if self.sentinelTicksRemaining > 0 {
-                    self.sentinelTicksRemaining -= 1
-                    if self.sentinelTicksRemaining == 0 { self.packStore.clearLoadingSentinel() }
-                }
-                for controller in self.controllers where !controller.isOccluded {
-                    self.record(controller.render(frame: frame), for: controller)
-                }
-            }
-        }
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let procMod = onBattery ? 1 : 2
             let runProcNow = (tickIndex == 0 || tickIndex % procMod == 0)
-            let isInitial = (tickIndex == 0)
             tickIndex += 1
-            emitSample(runProcNow: runProcNow)
-            // Follow initial baseline with a quick 400ms delta so CPU, NET, and PROC populate immediately.
-            if isInitial {
-                self.tickQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
-                    guard let self else { return }
-                    emitSample(runProcNow: true)
-                }
-            }
+            self.emitSample(runProcNow: runProcNow, gen: gen, onBattery: onBattery)
         }
         self.timer = timer; timer.resume()
+        // Follow initial baseline with a quick 400ms delta so CPU, NET, and PROC populate immediately.
+        let burst = DispatchWorkItem { [weak self] in
+            self?.emitSample(runProcNow: true, gen: gen, onBattery: onBattery)
+        }
+        self.initialBurstWork = burst
+        tickQueue.asyncAfter(deadline: .now() + .milliseconds(400), execute: burst)
     }
 
     func record(_ duration: Double?, for controller: DisplaySurfaceController) {
@@ -336,6 +419,59 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if bootFallbackTriggered {
             add("Recovered to built-in Ricer after unclean exit", nil)
+        }
+
+        let culprits = activeRunaways(verifyAlive: true)
+        if culprits.isEmpty && lastStatusDot != .none {
+            clearStaleProcessSnapshot()
+        }
+        if !culprits.isEmpty {
+            menu.addItem(.separator())
+            add("Needs Attention", nil)
+            let cores = Double(lastFrame?.logicalCoreCount ?? max(1, ProcessInfo.processInfo.processorCount))
+            func populateCulpritActions(_ target: NSMenu, row: ProcessRow) {
+                let canQuit = Self.canSafelySignal(row: row)
+                let quitItem = NSMenuItem(
+                    title: "Quit \(row.name) (SIGTERM)…",
+                    action: canQuit ? #selector(confirmQuitProcess(_:)) : nil,
+                    keyEquivalent: ""
+                )
+                quitItem.target = self
+                quitItem.isEnabled = canQuit
+                quitItem.representedObject = row
+                if !canQuit { quitItem.toolTip = "Owned by another user or protected macOS system process" }
+                target.addItem(quitItem)
+
+                let copyItem = NSMenuItem(title: "Copy \"kill \(row.key.pid)\"", action: #selector(copyKillCommand(_:)), keyEquivalent: "")
+                copyItem.target = self
+                copyItem.representedObject = row
+                target.addItem(copyItem)
+
+                let ignoreItem = NSMenuItem(title: "Ignore for This Run", action: #selector(ignoreRunawayProcess(_:)), keyEquivalent: "")
+                ignoreItem.target = self
+                ignoreItem.representedObject = row
+                target.addItem(ignoreItem)
+            }
+            if culprits.count == 1, let row = culprits.first {
+                let macPct = row.cpuPercent / cores
+                let coresVal = row.cpuPercent / 100.0
+                let memStr = formatBytes(Double(row.footprintBytes))
+                add("● \(row.name) · \(formatRunawayTag(row))", nil)
+                add(String(format: "   PID %d · %.2fc (%.1f%% Mac) · %@", row.key.pid, coresVal, macPct, memStr), nil)
+                populateCulpritActions(menu, row: row)
+            } else {
+                for row in culprits.prefix(3) {
+                    let macPct = row.cpuPercent / cores
+                    let title = String(format: "● %@ · %@ (%.1f%% Mac)", row.name, formatRunawayTag(row), macPct)
+                    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                    let sub = NSMenu(title: row.name)
+                    addTo(sub, String(format: "PID %d · %.2fc · %@", row.key.pid, row.cpuPercent / 100.0, formatBytes(Double(row.footprintBytes))), nil)
+                    sub.addItem(.separator())
+                    populateCulpritActions(sub, row: row)
+                    item.submenu = sub
+                    menu.addItem(item)
+                }
+            }
         }
         menu.addItem(.separator())
 
@@ -511,7 +647,107 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0, percent)
     }
 
+    private static let protectedProcessNames: Set<String> = [
+        "WindowServer", "loginwindow", "Finder", "Dock", "SystemUIServer", "launchd", "kernel_task", "Underlay"
+    ]
+
+    private static func canSafelySignal(row: ProcessRow) -> Bool {
+        guard row.key.pid > 1, row.key.pid != getpid() else { return false }
+        if protectedProcessNames.contains(row.name) { return false }
+        if let path = row.executablePath {
+            let base = (path as NSString).lastPathComponent
+            if protectedProcessNames.contains(base) || path.hasPrefix("/System/Library/CoreServices/") { return false }
+        }
+        guard let owner = DarwinProcessProbe.ownerUID(pid: row.key.pid), owner == getuid() else { return false }
+        return true
+    }
+
+    @objc func confirmQuitProcess(_ sender: NSMenuItem) {
+        guard let row = sender.representedObject as? ProcessRow else { return }
+        let cores = Double(lastFrame?.logicalCoreCount ?? max(1, ProcessInfo.processInfo.processorCount))
+        let macPct = row.cpuPercent / cores
+        let coresVal = row.cpuPercent / 100.0
+        var details = [
+            String(format: "PID %d%@ · %.2fc (%.1f%% Mac) · %@",
+                   row.key.pid,
+                   row.parentPid.map { " · PPID \($0)" } ?? "",
+                   coresVal, macPct, formatBytes(Double(row.footprintBytes))),
+            "Flag: \(formatRunawayTag(row))"
+        ]
+        if let path = row.executablePath, !path.isEmpty {
+            details.append("Path: \(path)")
+        }
+        details.append("\nSends SIGTERM so the process can exit cleanly.")
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Quit \"\(row.name)\"?"
+        alert.informativeText = details.joined(separator: "\n")
+        alert.addButton(withTitle: "Cancel")
+        let quitBtn = alert.addButton(withTitle: "Quit Process")
+        quitBtn.hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
+        guard Self.canSafelySignal(row: row),
+              DarwinProcessProbe.verifyStartAbstime(pid: row.key.pid, expected: row.key.startAbstime) else {
+            removeRunawayFromLastFrame(row.key)
+            let info = NSAlert()
+            info.alertStyle = .informational
+            info.messageText = "\"\(row.name)\" already exited or changed."
+            info.informativeText = "No signal was sent."
+            info.addButton(withTitle: "OK")
+            info.runModal()
+            return
+        }
+
+        if Darwin.kill(row.key.pid, SIGTERM) != 0 {
+            let err = errno
+            NSLog("Failed to SIGTERM pid %d: errno=%d", row.key.pid, err)
+            let fail = NSAlert()
+            fail.alertStyle = .informational
+            fail.messageText = "Could not quit \"\(row.name)\"."
+            fail.informativeText = String(cString: strerror(err))
+            fail.addButton(withTitle: "OK")
+            fail.runModal()
+            return
+        }
+        if getActiveCapabilities().contains(.processes), case .active = PowerPolicy.decide(state: state, config: config) {
+            let gen = generation
+            let onBattery = state.isOnBattery
+            tickQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+                self?.emitSample(runProcNow: true, gen: gen, onBattery: onBattery)
+            }
+        } else {
+            removeRunawayFromLastFrame(row.key)
+        }
+    }
+
+    @objc func copyKillCommand(_ sender: NSMenuItem) {
+        guard let row = sender.representedObject as? ProcessRow else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("kill \(row.key.pid)", forType: .string)
+    }
+
+    @objc func ignoreRunawayProcess(_ sender: NSMenuItem) {
+        guard let row = sender.representedObject as? ProcessRow else { return }
+        ignoredRunaways.insert(row.key)
+        if ignoredRunaways.count > 64 {
+            ignoredRunaways = ignoredRunaways.filter { DarwinProcessProbe.verifyStartAbstime(pid: $0.pid, expected: $0.startAbstime) }
+        }
+        updateStatusIcon()
+        if let existing = lastFrame {
+            let updated = frameWithIgnored(existing)
+            lastFrame = updated
+            for controller in controllers where !controller.isOccluded {
+                record(controller.render(frame: updated, force: true), for: controller)
+            }
+        }
+    }
+
     @objc func quit() {
+        initialBurstWork?.cancel(); initialBurstWork = nil
         timer?.cancel(); timer = nil; generation += 1
         if options.json {
             let impact = selfImpact(sinceLaunch: true), sorted = renderTimes.sorted()

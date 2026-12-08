@@ -22,10 +22,10 @@ public final class TelemetryEngine {
         sample(at: monotonicNs, capabilities: [.coreFast, .perCore, .network])
     }
     public func resetProcessBaselines() { processSampler?.reset(); lastProcesses = nil }
-    public func sample(at monotonicNs: UInt64, capabilities: SampleCapabilities) -> TelemetrySnapshot {
+    public func sample(at monotonicNs: UInt64, capabilities: SampleCapabilities, isOnBattery: Bool = false) -> TelemetrySnapshot {
         let raw = probe.readSample(capabilities: capabilities)
         if capabilities.contains(.processes), let processSampler {
-            lastProcesses = processSampler.sample(at: monotonicNs, hostTicks: raw.cpuTicks)
+            lastProcesses = processSampler.sample(at: monotonicNs, hostTicks: raw.cpuTicks, isOnBattery: isOnBattery)
         }
         let sampleCPU = capabilities.contains(.coreFast) || capabilities.contains(.perCore)
         let cpu: CPUSnapshot

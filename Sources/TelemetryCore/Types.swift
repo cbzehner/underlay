@@ -19,18 +19,29 @@ public struct ProcessKey: Hashable, Codable, Sendable {
     public init(pid: Int32, startAbstime: UInt64) { self.pid = pid; self.startAbstime = startAbstime }
 }
 public struct RawProcessUsage: Equatable, Sendable {
-    public var startAbstime, userTime, systemTime, footprintBytes: UInt64
-    public init(startAbstime: UInt64, userTime: UInt64, systemTime: UInt64, footprintBytes: UInt64) {
-        self.startAbstime = startAbstime; self.userTime = userTime; self.systemTime = systemTime; self.footprintBytes = footprintBytes
+    public var startAbstime, userTime, systemTime, footprintBytes, pkgIdleWakeups: UInt64
+    public init(startAbstime: UInt64, userTime: UInt64, systemTime: UInt64, footprintBytes: UInt64, pkgIdleWakeups: UInt64 = 0) {
+        self.startAbstime = startAbstime; self.userTime = userTime; self.systemTime = systemTime; self.footprintBytes = footprintBytes; self.pkgIdleWakeups = pkgIdleWakeups
     }
 }
 public enum ProcessReadResult: Equatable, Sendable {
     case usage(RawProcessUsage), denied, exited, unavailable
 }
+public enum ProcessFlag: String, Equatable, Codable, Sendable {
+    case none, highCpu, orphanCpu, wakeups
+}
 public protocol ProcessProbe {
     func listPIDs() -> [Int32]
     func readUsage(pid: Int32) -> ProcessReadResult
     func name(pid: Int32) -> String?
+    func executablePath(pid: Int32) -> String?
+    func parentPid(pid: Int32) -> Int32?
+    func currentAbsoluteTime() -> UInt64
+}
+public extension ProcessProbe {
+    func executablePath(pid: Int32) -> String? { nil }
+    func parentPid(pid: Int32) -> Int32? { nil }
+    func currentAbsoluteTime() -> UInt64 { 0 }
 }
 public struct ProcessRow: Equatable, Codable, Sendable {
     public var key: ProcessKey
@@ -38,17 +49,29 @@ public struct ProcessRow: Equatable, Codable, Sendable {
     // CPU percentage is expressed in percent of one core: 100 means one full core.
     public var cpuPercent: Double
     public var footprintBytes: UInt64
-    public init(key: ProcessKey, name: String, cpuPercent: Double, footprintBytes: UInt64) {
+    public var flag: ProcessFlag
+    public var awakeAgeSeconds: Double
+    public var observedHotSeconds: Double
+    public var pkgWakeupsPerSec: Double
+    public var executablePath: String?
+    public var parentPid: Int32?
+    public init(
+        key: ProcessKey, name: String, cpuPercent: Double, footprintBytes: UInt64,
+        flag: ProcessFlag = .none, awakeAgeSeconds: Double = 0, observedHotSeconds: Double = 0,
+        pkgWakeupsPerSec: Double = 0, executablePath: String? = nil, parentPid: Int32? = nil
+    ) {
         self.key = key; self.name = name; self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes
+        self.flag = flag; self.awakeAgeSeconds = awakeAgeSeconds; self.observedHotSeconds = observedHotSeconds
+        self.pkgWakeupsPerSec = pkgWakeupsPerSec; self.executablePath = executablePath; self.parentPid = parentPid
     }
 }
 public struct ProcessSnapshot: Equatable, Codable, Sendable {
-    public var topCpu, topMem: [ProcessRow]
+    public var topCpu, topMem, runaways: [ProcessRow]
     public var deniedCount: Int
     public var otherCpuPercent: Double?
     public var isBaseline: Bool
-    public init(topCpu: [ProcessRow], topMem: [ProcessRow], deniedCount: Int, otherCpuPercent: Double?, isBaseline: Bool) {
-        self.topCpu = topCpu; self.topMem = topMem; self.deniedCount = deniedCount; self.otherCpuPercent = otherCpuPercent; self.isBaseline = isBaseline
+    public init(topCpu: [ProcessRow], topMem: [ProcessRow], deniedCount: Int, otherCpuPercent: Double?, isBaseline: Bool, runaways: [ProcessRow] = []) {
+        self.topCpu = topCpu; self.topMem = topMem; self.deniedCount = deniedCount; self.otherCpuPercent = otherCpuPercent; self.isBaseline = isBaseline; self.runaways = runaways
     }
 }
 public struct PerfLevelInfo: Equatable, Codable, Sendable {

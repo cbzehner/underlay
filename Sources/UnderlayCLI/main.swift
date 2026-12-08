@@ -54,6 +54,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .memorySwapUsedBytes: .number(2.1 * 1_073_741_824), .networkRxRate: .number(420 * 1024),
                 .networkTxRate: .number(115 * 1024), .networkInterface: .string("en0"),
                 .hostLoad1m: .number(2.15), .hostUptimeSec: .number(185_400), .memoryPressure: .state("NORMAL"),
+                .procRunawayCount: .number(0),
             ]
             var i = 1
             while i < options.count {

@@ -370,10 +370,47 @@ final class SteppedRateScale {
     }
 }
 
+func formatShortDuration(_ seconds: Double) -> String {
+    let total = max(0, Int(seconds.rounded()))
+    if total >= 86_400 { return "\(total / 86_400)d \((total % 86_400) / 3_600)h" }
+    if total >= 3_600 { return "\(total / 3_600)h" }
+    if total >= 60 { return "\(total / 60)m" }
+    return "\(total)s"
+}
+
+func formatRunawayTag(_ row: ProcessRow) -> String {
+    switch row.flag {
+    case .orphanCpu:
+        return "ORPHAN \(formatShortDuration(max(row.observedHotSeconds, row.awakeAgeSeconds)))"
+    case .highCpu:
+        return "RUNAWAY \(formatShortDuration(row.observedHotSeconds))"
+    case .wakeups:
+        return "WAKE \(Int(row.pkgWakeupsPerSec.rounded()))/s"
+    case .none:
+        return ""
+    }
+}
+
 struct RenderFrame: Sendable {
     let snapshot: TelemetrySnapshot
     let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
     let packError: String?
+    let ignoredProcessKeys: Set<ProcessKey>
+
+    init(
+        snapshot: TelemetrySnapshot,
+        cpuHistory: [Double], memoryHistory: [Double], netRxHistory: [Double], netTxHistory: [Double],
+        packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
+    ) {
+        self.snapshot = snapshot
+        self.cpuHistory = cpuHistory; self.memoryHistory = memoryHistory
+        self.netRxHistory = netRxHistory; self.netTxHistory = netTxHistory
+        self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
+    }
+
+    var activeRunaways: [ProcessRow] {
+        (snapshot.processes?.runaways ?? []).filter { !ignoredProcessKeys.contains($0.key) }
+    }
 
     var logicalCoreCount: Int {
         max(1, snapshot.cpu.perCoreBusy.isEmpty ? ProcessInfo.processInfo.processorCount : snapshot.cpu.perCoreBusy.count)
@@ -401,6 +438,7 @@ struct RenderFrame: Sendable {
         case .hostLoad1m: return .number(s.host.load1m)
         case .hostUptimeSec: return .number(s.host.uptimeSeconds)
         case .memoryPressure: return .state(s.memory.pressure.label.uppercased())
+        case .procRunawayCount: return .number(Double(activeRunaways.count))
         default: return .unavailable
         }
     }
@@ -676,7 +714,8 @@ final class DisplaySurfaceController {
         let procSig = requiredGroups.contains(.processes) ? (frame.snapshot.processes.map {
             let cpuList = $0.topCpu.prefix(10).map { "\($0.key.pid):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
             let memList = $0.topMem.prefix(10).map { "\($0.key.pid):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
-            return "\($0.isBaseline)-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)"
+            let runList = frame.activeRunaways.map { "\($0.key.pid):\(formatRunawayTag($0)):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
+            return "\($0.isBaseline)-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)-\(runList)"
         } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
@@ -1041,8 +1080,9 @@ final class DisplaySurfaceController {
     }
 
     private func renderProcessTable(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame) {
-        let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: scale)
-        let hdrAtlas = GlyphAtlasCache.shared.atlas(size: max(9.5, CGFloat(w.fontSize) - 1.5), scale: scale)
+        let s = slot.scale
+        let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: s)
+        let hdrAtlas = GlyphAtlasCache.shared.atlas(size: max(9.5, CGFloat(w.fontSize) - 1.5), scale: s)
         let maxChars = max(24, slot.width / atlas.cellW)
         let prefix = w.prefix ?? ""
         let isMem = (w.bind.first == .procTopMem)
@@ -1050,20 +1090,45 @@ final class DisplaySurfaceController {
         let normalInk = w.color
         let mutedInk = RGBA8(r: 132, g: 142, b: 160, a: 230)
         let dividerCol = RGBA8(r: 255, g: 255, b: 255, a: 24)
+        let coral = RGBA8(r: 251, g: 113, b: 133, a: 255)
+        let amber = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11, a: 255)
 
         let showCoresCol = maxChars >= 34
         let tailWidth = showCoresCol ? 21 : 14 // " 100.0%  1.00c   420M" vs " 100.0%   420M"
         let nameWidth = max(6, maxChars - prefix.count - tailWidth)
 
-        var rowsToDraw: [(String, RGBA8)] = []
+        struct DisplayRow {
+            let nameText: String
+            let tagText: String?
+            let tailText: String
+            let ink: RGBA8
+            let flag: ProcessFlag
+        }
+
+        var rowsToDraw: [DisplayRow] = []
         if let procs = frame.snapshot.processes {
             if procs.isBaseline {
-                rowsToDraw.append(("\(prefix)Sampling processes...", mutedInk))
+                rowsToDraw.append(DisplayRow(nameText: "\(prefix)Sampling processes...", tagText: nil, tailText: "", ink: mutedInk, flag: .none))
             } else {
-                let src = isMem ? procs.topMem : procs.topCpu
                 let showOther = !isMem && (procs.otherCpuPercent ?? 0) >= 0.5
                 let rowBudget = max(1, w.rows - (showOther ? 1 : 0))
-                for row in src.prefix(rowBudget) {
+                let activeRunaways = frame.activeRunaways
+                let ordered: [ProcessRow]
+                if isMem {
+                    ordered = Array(procs.topMem.prefix(rowBudget))
+                } else {
+                    var seen = Set<ProcessKey>()
+                    var combined: [ProcessRow] = []
+                    for r in activeRunaways {
+                        if seen.insert(r.key).inserted { combined.append(r) }
+                    }
+                    for r in procs.topCpu {
+                        if seen.insert(r.key).inserted { combined.append(r) }
+                    }
+                    ordered = Array(combined.prefix(rowBudget))
+                }
+                for row in ordered {
+                    let isFlagged = row.flag != .none && !frame.ignoredProcessKeys.contains(row.key)
                     let macPct = row.cpuPercent / coreCount
                     let cpuStr = formatFixed(macPct, digits: 1) + "%"
                     let coresVal = row.cpuPercent / 100.0
@@ -1072,8 +1137,24 @@ final class DisplaySurfaceController {
                     let tail = showCoresCol
                         ? " \(cpuStr.leftPad(6)) \(coresStr.leftPad(6)) \(memStr.leftPad(6))"
                         : " \(cpuStr.leftPad(6)) \(memStr.leftPad(6))"
-                    let name = row.name.truncated(to: nameWidth).rightPad(nameWidth)
-                    rowsToDraw.append(("\(prefix)\(name)\(tail)", normalInk))
+                    let tag: String? = isFlagged ? formatRunawayTag(row) : nil
+                    let effNameWidth = max(4, nameWidth - (isFlagged ? 1 : 0))
+                    let namePart: String
+                    let renderedTag: String?
+                    if let tag, effNameWidth >= tag.count + 6 {
+                        namePart = row.name.truncated(to: effNameWidth - tag.count - 1)
+                        renderedTag = tag
+                    } else {
+                        namePart = row.name.truncated(to: effNameWidth)
+                        renderedTag = nil
+                    }
+                    rowsToDraw.append(DisplayRow(
+                        nameText: "\(prefix)\(namePart)",
+                        tagText: renderedTag,
+                        tailText: tail,
+                        ink: normalInk,
+                        flag: isFlagged ? row.flag : .none
+                    ))
                 }
                 if showOther, let other = procs.otherCpuPercent {
                     let macPct = other / coreCount
@@ -1083,12 +1164,12 @@ final class DisplaySurfaceController {
                     let tail = showCoresCol
                         ? " \(cpuStr.leftPad(6)) \(coresStr.leftPad(6))    sys"
                         : " \(cpuStr.leftPad(6))    sys"
-                    let label = "system / other".truncated(to: nameWidth).rightPad(nameWidth)
-                    rowsToDraw.append(("\(prefix)\(label)\(tail)", mutedInk))
+                    let label = "system / other".truncated(to: nameWidth)
+                    rowsToDraw.append(DisplayRow(nameText: "\(prefix)\(label)", tagText: nil, tailText: tail, ink: mutedInk, flag: .none))
                 }
             }
         } else {
-            rowsToDraw.append(("\(prefix)Waiting for processes...", mutedInk))
+            rowsToDraw.append(DisplayRow(nameText: "\(prefix)Waiting for processes...", tagText: nil, tailText: "", ink: mutedInk, flag: .none))
         }
 
         slot.drawAndPresent { ptr, bpr in
@@ -1103,16 +1184,37 @@ final class DisplaySurfaceController {
                 hdrAtlas.drawText("CORES", x: max(0, coresRightX - 5 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
             }
             hdrAtlas.drawText("MEM", x: max(0, memRightX - 3 * hdrAtlas.cellW), y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-            let divY = hdrAtlas.cellH + Int(3 * scale)
-            fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: divY, w: slot.width, h: max(1, Int(scale * 0.5)), color: dividerCol)
+            let divY = hdrAtlas.cellH + Int(3 * s)
+            fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: divY, w: slot.width, h: max(1, Int(s * 0.5)), color: dividerCol)
 
-            let bodyTop = divY + Int(5 * scale)
+            let bodyTop = divY + Int(5 * s)
             let availH = max(1, slot.height - bodyTop)
-            let rowH = max(atlas.cellH + Int(3 * scale), min(Int(24 * scale), availH / max(1, w.rows)))
-            for (idx, (line, col)) in rowsToDraw.prefix(w.rows).enumerated() {
+            let rowH = max(atlas.cellH + Int(3 * s), min(Int(24 * s), availH / max(1, w.rows)))
+            let barW = max(2, Int((2.0 * s).rounded()))
+            for (idx, row) in rowsToDraw.prefix(w.rows).enumerated() {
                 let y = bodyTop + idx * rowH
                 if y + atlas.cellH > slot.height { break }
-                atlas.drawText(line, x: 0, y: y, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                let textX: Int
+                if row.flag != .none {
+                    let accent = row.flag == .wakeups ? amber : coral
+                    let wash = RGBA8(r: accent.r, g: accent.g, b: accent.b, a: 28)
+                    let bgY = max(bodyTop, y - Int(1 * s))
+                    let bgH = min(slot.height - bgY, atlas.cellH + Int(2 * s))
+                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: bgY, w: slot.width, h: bgH, color: wash)
+                    fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: bgY, w: barW, h: bgH, color: accent)
+                    textX = atlas.cellW
+                } else {
+                    textX = 0
+                }
+                atlas.drawText(row.nameText, x: textX, y: y, color: row.ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                if let tag = row.tagText {
+                    let accent = row.flag == .wakeups ? amber : coral
+                    let tagX = textX + (row.nameText.unicodeScalars.count + 1) * atlas.cellW
+                    atlas.drawText(tag, x: tagX, y: y, color: accent, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                }
+                if !row.tailText.isEmpty {
+                    atlas.drawText(row.tailText, x: nameEndX, y: y, color: row.ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                }
             }
         }
     }

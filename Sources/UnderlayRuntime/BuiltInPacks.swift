@@ -119,6 +119,7 @@ public enum BuiltInPacks {
               rules: [
                 { scope: 'cpu', metric: 'cpu.total', op: 'gt', value: 0.80, clearValue: 0.70, set: { border: '$coral', accent: '$coral' } },
                 { scope: 'mem', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral' } },
+                { scope: 'proc', metric: 'proc.runawayCount', op: 'gt', value: 0, holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
               ],
             }
             """
@@ -641,6 +642,7 @@ public enum BuiltInPacks {
               rules: [
                 { scope: 'coreBank', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { chrome: 'hazard', border: '$alert', accent: '$alert' } },
                 { scope: 'scopeCpu', metric: 'cpu.total', op: 'gt', value: 0.85, clearValue: 0.75, set: { chrome: 'hazard', border: '$alert', accent: '$alert' } },
+                { scope: 'dossier', metric: 'proc.runawayCount', op: 'gt', value: 0, holdTicks: 0, set: { border: '$alert', accent: '$alert' } },
               ],
             }
             """
