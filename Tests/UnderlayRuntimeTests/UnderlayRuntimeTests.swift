@@ -7,7 +7,7 @@ import Testing
     @Test func defaultsAndParsing() {
         let defaults = UnderlayConfig()
         #expect(defaults.intervalAcMs == 2_000)
-        #expect(defaults.intervalBatteryMs == 15_000)
+        #expect(defaults.intervalBatteryMs == 3_000)
         #expect(defaults.pauseOnLowPower && !defaults.hideInScreenCapture)
         #expect(defaults.builtInAssignment == .pack(id: "ricer", mode: .full))
         #expect(defaults.externalAssignment == .pack(id: "ricer", mode: .full))
@@ -99,7 +99,7 @@ import Testing
         state.allSurfacesOccluded = false
         #expect(PowerPolicy.decide(state: state, config: config) == .active(intervalMs: 2_000, leewayMs: 500))
         state.isOnBattery = true
-        #expect(PowerPolicy.decide(state: state, config: config) == .active(intervalMs: 15_000, leewayMs: 500))
+        #expect(PowerPolicy.decide(state: state, config: config) == .active(intervalMs: 3_000, leewayMs: 500))
         #expect(PowerPolicy.decide(state: RuntimeState(), config: UnderlayConfig(intervalAcMs: 500)) == .active(intervalMs: 500, leewayMs: 125))
     }
 }
@@ -184,7 +184,7 @@ import Testing
     @Test func limits() throws {
         if case .success = PackCompiler.compile(data: Data(repeating: 32, count: 256 * 1024 + 1)) { Issue.record("Expected file size error") }
         let source = try #require(BuiltInPacks.all.first)
-        for text in [source.json5.replacingOccurrences(of: "columns: 240", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
+        for text in [source.json5.replacingOccurrences(of: "columns: 84", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
             if case .success = PackCompiler.compile(data: Data(text.utf8)) { Issue.record("Expected validation error") }
         }
         let lowAlpha = source.json5.replacingOccurrences(of: "#eef1f6ff", with: "#eef1f640")

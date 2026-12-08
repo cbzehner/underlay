@@ -47,7 +47,7 @@ Underlay selects its config path in this order: `--config <path>`, `UNDERLAY_CON
 
 ```ini
 interval_ac_ms = 2000
-interval_battery_ms = 15000
+interval_battery_ms = 3000
 pause_on_low_power = true
 hide_in_screen_capture = false
 display.built-in = ricer:full

@@ -9,7 +9,7 @@ Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built arou
    - Owns fixed-capacity history buffers, counter-wrap math, and rate derivation.
    - No timers, no AppKit, no UI state. A headless CLI exercises the exact same core against recorded traces, `vm_stat`, `memory_pressure`, `top -l`, and `netstat -ib`.
 2. **`UnderlayRuntime` (pure Swift/Foundation):**
-   - Owns power policy and the canonical plain-text config at `~/.config/underlay/config`, including semantic display rules (`built-in`, `external`).
+   - Owns power policy, canonical plain-text config (`~/.config/underlay/config` with `display.built-in`, `display.external`, `display.<UUID>`), the declarative JSON5 Pack Engine (`PackModel`, `PackCompiler`, `PackStore`, `RuleEvaluator`), and 7 built-in starter packs (`ricer`, `visor`, `arena`, `reactor`, `noir`, `deck`, `flight`).
 3. **`UnderlayApp` (pure AppKit, zero SwiftUI):**
    - `NSStatusItem` + `NSMenu` (static template icon; self-impact computed lazily in `menuWillOpen`).
    - Owns scheduling (`DispatchSourceTimer` on `.utility` QoS with leeway), power/sleep/lock/Low Power Mode transitions, occlusion pausing, and display lifecycle.
@@ -19,8 +19,7 @@ Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built arou
 
 - **Window level:** `CGWindowLevelForKey(.desktopWindow) + 1` (above `WallpaperAgent`, strictly below Finder's `.desktopIconWindow`).
 - **Behavior:** Borderless, non-activating (`canBecomeKey = false`, `canBecomeMain = false`), `ignoresMouseEvents = true`, `hasShadow = false`, `collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]`.
-- **Tight-frame default (`Horizon`):** A compact window sized to the instrument strip (`~520×64pt`, bottom-left inside `visibleFrame` with automatic flip when the Dock is on the left). Avoids full-screen backing stores, avoids menu-bar contrast collisions over light wallpapers, and unlocks per-window `occlusionState` cutoff.
-- **Full-bleed (`Canvas`):** Must earn inclusion in the Phase 1 spike on both `WindowServer` memory delta and visual clarity over real wallpapers and widgets.
+- **Full-desktop default (`ricer:full`) & Compact overlays:** Each active display runs 1 properly layer-hosted desktop `NSWindow` sized tightly to the resolved pack's `windowBounds` (`view.layer = root` before `view.wantsLayer = true`, `allowsGroupOpacity = false`, `hasShadow = false`, `masksToBounds = false`), rendering backing-free chrome + `64×64` 9-slice templates, `.nearest` low-res `IOSurface` plots, bounded radial `CAShapeLayer` arcs, and 1:1 `GlyphAtlas` text/process tables. Users can pick any built-in or `~/.config/underlay/packs/` JSON5 pack in `full` or `compact` mode per display.
 - **Idle discipline:** Wrap every tick commit in `CATransaction.setDisableActions(true)`. Quantize displayed values (integer CPU%, network idle floor) and skip commits when nothing visible changed.
 
 ## Metrics contract (v1)

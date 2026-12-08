@@ -20,7 +20,7 @@ final class GlyphAtlas {
         self.scale = scale
         self.fontSizePt = fontSizePt
         let pxSize = fontSizePt * scale
-        let weight: NSFont.Weight = fontSizePt >= 20 ? .semibold : .medium
+        let weight: NSFont.Weight = fontSizePt >= 15 ? .semibold : .medium
         let font = NSFont.monospacedSystemFont(ofSize: pxSize, weight: weight) as CTFont
         let ascent = CTFontGetAscent(font)
         let descent = CTFontGetDescent(font)
@@ -347,7 +347,7 @@ private enum WidgetNode {
     case table(CompiledWidget, SurfaceSlot)
     case arc(CompiledWidget, CAShapeLayer, CAShapeLayer)
     case segments(CompiledWidget, [CALayer])
-    case matrix(CompiledWidget, [(CALayer, CGFloat)])
+    case matrix(CompiledWidget, [(CALayer, CGFloat, CGFloat, Bool)])
     case hazard(CompiledWidget, CALayer)
 }
 
@@ -551,26 +551,27 @@ final class DisplaySurfaceController {
                         nodes.append(.segments(w, segs))
                     case .matrix:
                         let cols = max(1, w.columns), rows = max(1, w.rows)
-                        let gap: CGFloat = 3
+                        let gap: CGFloat = 4
                         let cellW = max(2, (wFrame.width - gap * CGFloat(cols - 1)) / CGFloat(cols))
                         let cellH = max(2, (wFrame.height - gap * CGFloat(rows - 1)) / CGFloat(rows))
-                        var cells: [(CALayer, CGFloat)] = []
+                        let horizontal = cellW > cellH * 1.4
+                        var cells: [(CALayer, CGFloat, CGFloat, Bool)] = []
                         for r in 0..<rows {
                             for c in 0..<cols {
                                 let x = wFrame.minX + CGFloat(c) * (cellW + gap)
                                 let y = wFrame.maxY - CGFloat(r + 1) * cellH - CGFloat(r) * gap
                                 let track = CALayer()
                                 track.frame = CGRect(x: x, y: y, width: cellW, height: cellH)
-                                track.backgroundColor = cgColor(RGBA8(r: 255, g: 255, b: 255, a: 20))
-                                track.cornerRadius = 2
+                                track.backgroundColor = cgColor(RGBA8(r: 255, g: 255, b: 255, a: 22))
+                                track.cornerRadius = 2.5
                                 disableActions(track); scrim.addSublayer(track)
 
                                 let fill = CALayer()
-                                fill.frame = CGRect(x: 0, y: 0, width: cellW, height: 2)
+                                fill.frame = horizontal ? CGRect(x: 0, y: 0, width: 3, height: cellH) : CGRect(x: 0, y: 0, width: cellW, height: 3)
                                 fill.backgroundColor = cgColor(w.color)
-                                fill.cornerRadius = 1.5
+                                fill.cornerRadius = 2
                                 disableActions(fill); track.addSublayer(fill)
-                                cells.append((fill, cellH))
+                                cells.append((fill, cellW, cellH, horizontal))
                             }
                         }
                         nodes.append(.matrix(w, cells))
@@ -597,11 +598,16 @@ final class DisplaySurfaceController {
         let evaluated = evaluator.evaluate(rules: pack.rules) { frame.resolveMetric($0) }
         let q = frame.snapshot.quantized
         let coreSig = requiredGroups.contains(.perCore) ? frame.snapshot.cpu.perCoreBusy.map { Int(($0 * 16).rounded()) }.description : ""
-        let procSig = requiredGroups.contains(.processes) ? (frame.snapshot.processes.map { "\($0.isBaseline)-\(Int(($0.otherCpuPercent ?? 0) * 10))-\($0.topCpu.prefix(10).map { "\($0.key.pid):\(Int($0.cpuPercent * 10))" }.joined(separator: ","))" } ?? "none") : ""
+        let procSig = requiredGroups.contains(.processes) ? (frame.snapshot.processes.map {
+            let cpuList = $0.topCpu.prefix(10).map { "\($0.key.pid):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
+            let memList = $0.topMem.prefix(10).map { "\($0.key.pid):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
+            return "\($0.isBaseline)-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)"
+        } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .dotPlot = $0 { return true }; if case .trace = $0 { return true }; return false } }
-        let seriesSig = hasSeries ? "\(frame.cpuHistory.suffix(4).map { Int(($0 * 100).rounded()) })-\(frame.netRxHistory.suffix(2).map { Int($0 / 1024) })-\(frame.snapshot.monotonicNs / 1_000_000_000)" : ""
-        let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
-        let sig = "\(q.cpuPercent)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(seriesSig)"
+        let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 1_000_000_000)" : ""
+        let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
+        let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -653,25 +659,29 @@ final class DisplaySurfaceController {
                         let primary = accentOverride ?? w.color
                         let secondary = w.secondaryColor ?? RGBA8(r: 255, g: 168, b: 76)
                         let style = w.style ?? .braille
+                        let gridColor = RGBA8(r: 255, g: 255, b: 255, a: 22)
                         if style == .mirror, w.bind.count == 2 {
                             let rx = frame.resolveSeries(w.bind[0]), tx = frame.resolveSeries(w.bind[1])
                             let maxRate = max(4096.0, max(rx.suffix(slot.width).max() ?? 0, tx.suffix(slot.width).max() ?? 0))
                             slot.drawAndPresent { ptr, bpr in
                                 guard slot.height >= 2 else { return }
                                 let mid = slot.height / 2
-                                for x in 0..<slot.width { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: mid, color: RGBA8(r: 255, g: 255, b: 255, a: 40)) }
+                                for g in [slot.height / 4, (slot.height * 3) / 4] {
+                                    for x in 0..<slot.width where x % 2 == 0 { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: g, color: gridColor) }
+                                }
+                                for x in 0..<slot.width { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: mid, color: RGBA8(r: 255, g: 255, b: 255, a: 48)) }
                                 let rxTail = rx.suffix(slot.width), txTail = tx.suffix(slot.width)
                                 let rxOff = max(0, slot.width - rxTail.count), txOff = max(0, slot.width - txTail.count)
                                 let topSpan = max(0, mid - 1)
                                 let botSpan = max(0, slot.height - mid - 1)
                                 for (i, v) in rxTail.enumerated() {
-                                    let h = max(0, Int((min(1, max(0, v / maxRate)) * Double(topSpan)).rounded()))
+                                    let h = max(v > 0 ? 1 : 0, Int((min(1, max(0, v / maxRate)) * Double(topSpan)).rounded()))
                                     for dy in 0..<h where dy % 2 == 0 {
                                         setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: rxOff + i, y: mid - 1 - dy, color: primary)
                                     }
                                 }
                                 for (i, v) in txTail.enumerated() {
-                                    let h = max(0, Int((min(1, max(0, v / maxRate)) * Double(botSpan)).rounded()))
+                                    let h = max(v > 0 ? 1 : 0, Int((min(1, max(0, v / maxRate)) * Double(botSpan)).rounded()))
                                     for dy in 0..<h where dy % 2 == 0 {
                                         setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: txOff + i, y: mid + 1 + dy, color: secondary)
                                     }
@@ -684,15 +694,19 @@ final class DisplaySurfaceController {
                             let tail = series.suffix(slot.width)
                             let xOff = max(0, slot.width - tail.count)
                             slot.drawAndPresent { ptr, bpr in
+                                for qg in 1..<4 {
+                                    let gy = slot.height * qg / 4
+                                    for x in 0..<slot.width where x % 2 == 0 { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: gy, color: gridColor) }
+                                }
                                 for (i, v) in tail.enumerated() {
                                     let norm = min(1, max(0, v / maxV))
-                                    let lit = Int((norm * Double(slot.height)).rounded())
+                                    let lit = max(v > 0 ? 1 : 0, Int((norm * Double(slot.height)).rounded()))
                                     let x = xOff + i
                                     if style == .lagometer {
                                         let barColor = norm > 0.78 ? secondary : (norm > 0.45 ? RGBA8(r: 255, g: 184, b: 64) : primary)
                                         for row in 0..<lit { setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: slot.height - 1 - row, color: barColor) }
                                     } else {
-                                        for row in 0..<lit where (row % 2 == 0) && (x % 2 == 0 || style != .braille) {
+                                        for row in 0..<lit where (row % 2 == 0 || style != .braille) {
                                             let frac = Double(row) / Double(max(1, slot.height))
                                             setPixelBGRA(ptr, bpr: bpr, w: slot.width, h: slot.height, x: x, y: slot.height - 1 - row, color: blendColor(primary, secondary, t: frac))
                                         }
@@ -779,10 +793,16 @@ final class DisplaySurfaceController {
                         let base = accentOverride ?? w.color
                         let hot = w.secondaryColor ?? RGBA8(r: 240, g: 112, b: 112)
                         let mid = RGBA8(r: 255, g: 198, b: 109)
-                        for (i, (fill, maxH)) in cells.enumerated() {
+                        for (i, (fill, maxW, maxH, horizontal)) in cells.enumerated() {
                             let v = i < cores.count ? min(1, max(0, cores[i])) : 0
                             var f = fill.frame
-                            f.size.height = max(2, maxH * CGFloat(v))
+                            if horizontal {
+                                f.size.width = max(3, maxW * CGFloat(v))
+                                f.size.height = maxH
+                            } else {
+                                f.size.width = maxW
+                                f.size.height = max(3, maxH * CGFloat(v))
+                            }
                             fill.frame = f
                             let col = v > 0.78 ? hot : (v > 0.48 ? mid : base)
                             fill.backgroundColor = cgColor(col)

@@ -459,7 +459,7 @@ public enum PackCompiler {
 
                 guard let panel = pack.panels[cell.panel] else { throw PackValidationError("Missing panel '\(cell.panel)'") }
                 placedPanelIDs.insert(panel.id)
-                resources.expandedLayers += 2 // panel scrim + optional chrome/title layer
+                resources.expandedLayers += 4 // scrim + chrome + hazard replicator + tile
                 guard resources.expandedLayers <= 1500 else {
                     throw PackValidationError("Resource budget exceeded in panel '\(panel.id)'")
                 }

@@ -271,15 +271,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var tickIndex = 0
         let timer = DispatchSource.makeTimerSource(queue: tickQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(interval), leeway: .milliseconds(leeway))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
+        func emitSample(runProcNow: Bool) {
             var caps = self.getActiveCapabilities()
-            // Run ProcessSampler on first two ticks (baseline + first delta) then every 2nd tick on AC (4s) or every tick on battery (15s).
-            let procMod = onBattery ? 1 : 2
-            let runProcNow = caps.contains(.processes) && (tickIndex < 2 || tickIndex % procMod == 0)
             if !runProcNow { caps.remove(.processes) }
-            tickIndex += 1
-
             let snapshot = self.engine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds(), capabilities: caps)
             let frame = RenderFrame(
                 snapshot: snapshot,
@@ -301,6 +295,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let procMod = onBattery ? 1 : 2
+            let runProcNow = (tickIndex == 0 || tickIndex % procMod == 0)
+            let isInitial = (tickIndex == 0)
+            tickIndex += 1
+            emitSample(runProcNow: runProcNow)
+            // Follow initial baseline with a quick 400ms delta so CPU, NET, and PROC populate immediately.
+            if isInitial {
+                self.tickQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+                    guard let self else { return }
+                    emitSample(runProcNow: true)
+                }
+            }
+        }
         self.timer = timer; timer.resume()
     }
 
@@ -312,14 +321,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
-        add(state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden))
-        let status: String
-        if case let .paused(reason) = PowerPolicy.decide(state: state, config: config) { status = reason.label }
-        else if let q = lastFrame?.snapshot.quantized { status = "CPU \(q.cpuPercent)% · MEM \(q.memoryPercent)% (\(q.memoryPressure.label))" }
-        else { status = "Waiting for telemetry" }
-        add(status, nil)
         let impact = selfImpact(sinceLaunch: false)
-        add(String(format: "Self: %.1f MiB · %.1f%% CPU", impact.0, impact.1), nil)
+        let statusLine: String
+        if case let .paused(reason) = PowerPolicy.decide(state: state, config: config) {
+            statusLine = String(format: "%@ · %.0f MiB", reason.label, impact.0)
+        } else if let q = lastFrame?.snapshot.quantized {
+            statusLine = String(format: "CPU %d%% · MEM %d%% (%@) · %.0f MiB", q.cpuPercent, q.memoryPercent, q.memoryPressure.label, impact.0)
+        } else {
+            statusLine = String(format: "Starting telemetry · %.0f MiB", impact.0)
+        }
+        add(statusLine, nil)
         if let err = packStore.lastErrorSummary() {
             add("⚠ Pack Error: \(err.prefix(64))", nil)
         }
@@ -329,52 +340,105 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let descriptors = packStore.allDescriptors()
-        for screen in NSScreen.screens {
-            guard let identity = DisplayIdentity(screen: screen) else { continue }
-            let item = NSMenuItem(title: identity.name, action: nil, keyEquivalent: "")
-            let submenu = NSMenu(title: identity.name)
-            let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
+        let screens = NSScreen.screens.compactMap { DisplayIdentity(screen: $0) }
 
-            for desc in descriptors {
-                let packItem = NSMenuItem(title: desc.isUserPack ? "\(desc.name) (User)" : desc.name, action: nil, keyEquivalent: "")
-                let modeMenu = NSMenu(title: desc.name)
-                for mode in PackMode.allCases {
-                    let choice = NSMenuItem(title: mode.label, action: #selector(selectAssignment(_:)), keyEquivalent: "")
-                    choice.target = self
-                    choice.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(mode.rawValue)"]
-                    choice.state = (current == .pack(id: desc.id, mode: mode)) ? .on : .off
-                    modeMenu.addItem(choice)
-                }
-                if case .pack(let curID, _) = current, curID == desc.id { packItem.state = .mixed }
-                packItem.submenu = modeMenu
-                submenu.addItem(packItem)
+        func populateDisplayMenu(_ targetMenu: NSMenu, identity: DisplayIdentity) {
+            let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
+            let activePackID: String
+            let activeMode: PackMode?
+            switch current {
+            case .pack(let id, let mode): activePackID = id; activeMode = mode
+            case .off: activePackID = "ricer"; activeMode = nil
             }
-            submenu.addItem(.separator())
+            for mode in PackMode.allCases {
+                let item = NSMenuItem(title: mode.label, action: #selector(selectAssignment(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(activePackID):\(mode.rawValue)"]
+                item.state = (activeMode == mode) ? .on : .off
+                targetMenu.addItem(item)
+            }
             let offItem = NSMenuItem(title: "Off", action: #selector(selectAssignment(_:)), keyEquivalent: "")
             offItem.target = self
             offItem.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "off"]
             offItem.state = (current == .off) ? .on : .off
-            submenu.addItem(offItem)
+            targetMenu.addItem(offItem)
+            targetMenu.addItem(.separator())
 
-            item.submenu = submenu; menu.addItem(item)
+            let modeForPack = activeMode ?? .full
+            let builtIns = descriptors.filter { !$0.isUserPack }
+            let userPacks = descriptors.filter { $0.isUserPack }
+            for desc in builtIns {
+                let item = NSMenuItem(title: desc.name, action: #selector(selectAssignment(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
+                item.state = (activeMode != nil && activePackID == desc.id) ? .on : .off
+                targetMenu.addItem(item)
+            }
+            if !userPacks.isEmpty {
+                targetMenu.addItem(.separator())
+                for desc in userPacks {
+                    let item = NSMenuItem(title: "\(desc.name) (Custom)", action: #selector(selectAssignment(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
+                    item.state = (activeMode != nil && activePackID == desc.id) ? .on : .off
+                    targetMenu.addItem(item)
+                }
+            }
+        }
+
+        if screens.count == 1, let only = screens.first {
+            // Single display: zero submenus — 1-click mode toggle + 1-click pack switching!
+            populateDisplayMenu(menu, identity: only)
+        } else {
+            // Multiple displays: 1-level submenu per display with live pack/mode inline.
+            for identity in screens {
+                let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
+                let summary: String
+                switch current {
+                case .off: summary = "Off"
+                case .pack(let id, let mode):
+                    let packName = descriptors.first { $0.id == id }?.name ?? id
+                    summary = "\(packName) · \(mode == .full ? "Full" : "Compact")"
+                }
+                let item = NSMenuItem(title: "\(identity.name) — \(summary)", action: nil, keyEquivalent: "")
+                let sub = NSMenu(title: identity.name)
+                populateDisplayMenu(sub, identity: identity)
+                item.submenu = sub
+                menu.addItem(item)
+            }
         }
 
         menu.addItem(.separator())
-        add("Duplicate & Edit Current Pack…", #selector(duplicateCurrentPack))
-        add("Open Packs Folder…", #selector(openPacksFolder))
-        add("Restore Built-in Default (Ricer)", #selector(restoreDefaultPack))
+        let customItem = NSMenuItem(title: "Customize", action: nil, keyEquivalent: "")
+        let customMenu = NSMenu(title: "Customize")
+        addTo(customMenu, "Duplicate & Edit Current Pack…", #selector(duplicateCurrentPack))
+        addTo(customMenu, "Open Packs Folder…", #selector(openPacksFolder))
+        customMenu.addItem(.separator())
+        addTo(customMenu, "Restore Built-in Default (Ricer)", #selector(restoreDefaultPack))
+        customItem.submenu = customMenu
+        menu.addItem(customItem)
+
+        let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        let settingsMenu = NSMenu(title: "Settings")
+        addTo(settingsMenu, "Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
+        addTo(settingsMenu, "Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
+        settingsMenu.addItem(.separator())
+        addTo(settingsMenu, "Open Config File…", #selector(openConfig))
+        settingsItem.submenu = settingsMenu
+        menu.addItem(settingsItem)
+
         menu.addItem(.separator())
-        add("Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
-        add("Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
-        add("Open Config File…", #selector(openConfig))
-        menu.addItem(.separator())
+        add(state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden), key: "h")
         add("Quit Underlay", #selector(quit), key: "q")
     }
 
     func add(_ title: String, _ action: Selector?, checked: Bool = false, key: String = "", toolTip: String? = nil) {
+        addTo(menu, title, action, checked: checked, key: key, toolTip: toolTip)
+    }
+    func addTo(_ targetMenu: NSMenu, _ title: String, _ action: Selector?, checked: Bool = false, key: String = "", toolTip: String? = nil) {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self; item.isEnabled = action != nil; item.state = checked ? .on : .off; item.toolTip = toolTip
-        menu.addItem(item)
+        targetMenu.addItem(item)
     }
 
     func save() { do { try config.saveAtomically(to: configURL) } catch { NSLog("Cannot save Underlay config: %@", error.localizedDescription) } }

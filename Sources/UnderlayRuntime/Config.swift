@@ -42,7 +42,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
 
     public init(
         intervalAcMs: Int = 2_000,
-        intervalBatteryMs: Int = 15_000,
+        intervalBatteryMs: Int = 3_000,
         pauseOnLowPower: Bool = true,
         hideInScreenCapture: Bool = false,
         builtInAssignment: DisplayAssignment = .pack(id: "ricer", mode: .full),
