@@ -1,5 +1,56 @@
 import Foundation
 
+public struct SampleCapabilities: OptionSet, Sendable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public static let coreFast = Self(rawValue: 1 << 0)
+    public static let perCore = Self(rawValue: 1 << 1)
+    public static let network = Self(rawValue: 1 << 2)
+    public static let processes = Self(rawValue: 1 << 3)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes]
+}
+public struct HostSnapshot: Equatable, Codable, Sendable {
+    public var load1m, uptimeSeconds: Double
+    public init(load1m: Double, uptimeSeconds: Double) { self.load1m = load1m; self.uptimeSeconds = uptimeSeconds }
+}
+public struct ProcessKey: Hashable, Codable, Sendable {
+    public var pid: Int32
+    public var startAbstime: UInt64
+    public init(pid: Int32, startAbstime: UInt64) { self.pid = pid; self.startAbstime = startAbstime }
+}
+public struct RawProcessUsage: Equatable, Sendable {
+    public var startAbstime, userTime, systemTime, footprintBytes: UInt64
+    public init(startAbstime: UInt64, userTime: UInt64, systemTime: UInt64, footprintBytes: UInt64) {
+        self.startAbstime = startAbstime; self.userTime = userTime; self.systemTime = systemTime; self.footprintBytes = footprintBytes
+    }
+}
+public enum ProcessReadResult: Equatable, Sendable {
+    case usage(RawProcessUsage), denied, exited, unavailable
+}
+public protocol ProcessProbe {
+    func listPIDs() -> [Int32]
+    func readUsage(pid: Int32) -> ProcessReadResult
+    func name(pid: Int32) -> String?
+}
+public struct ProcessRow: Equatable, Codable, Sendable {
+    public var key: ProcessKey
+    public var name: String
+    // CPU percentage is expressed in percent of one core: 100 means one full core.
+    public var cpuPercent: Double
+    public var footprintBytes: UInt64
+    public init(key: ProcessKey, name: String, cpuPercent: Double, footprintBytes: UInt64) {
+        self.key = key; self.name = name; self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes
+    }
+}
+public struct ProcessSnapshot: Equatable, Codable, Sendable {
+    public var topCpu, topMem: [ProcessRow]
+    public var deniedCount: Int
+    public var otherCpuPercent: Double?
+    public var isBaseline: Bool
+    public init(topCpu: [ProcessRow], topMem: [ProcessRow], deniedCount: Int, otherCpuPercent: Double?, isBaseline: Bool) {
+        self.topCpu = topCpu; self.topMem = topMem; self.deniedCount = deniedCount; self.otherCpuPercent = otherCpuPercent; self.isBaseline = isBaseline
+    }
+}
 public struct PerfLevelInfo: Equatable, Codable, Sendable {
     public var name: String
     public var logicalCPUCount: Int
@@ -35,9 +86,16 @@ public struct RawSystemSample: Equatable, Codable, Sendable {
     public var perfLevels: [PerfLevelInfo]
     public var memory: RawMemoryStats
     public var network: RawNetworkStats?
-    public init(cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats, network: RawNetworkStats?) { self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory; self.network = network }
+    public var host: HostSnapshot
+    public init(cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats, network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0)) { self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory; self.network = network; self.host = host }
 }
-public protocol SystemProbe { func readSample() -> RawSystemSample }
+public protocol SystemProbe {
+    func readSample() -> RawSystemSample
+    func readSample(capabilities: SampleCapabilities) -> RawSystemSample
+}
+public extension SystemProbe {
+    func readSample(capabilities: SampleCapabilities) -> RawSystemSample { readSample() }
+}
 public struct CPUSnapshot: Equatable, Codable, Sendable {
     public var totalBusy, user, system, idle: Double
     public var perCoreBusy: [Double]
@@ -77,8 +135,10 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var memory: MemorySnapshot
     public var network: NetworkSnapshot
     public var quantized: QuantizedTelemetry
-    public init(monotonicNs: UInt64, cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry) {
-        self.monotonicNs = monotonicNs; self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
+    public var host: HostSnapshot
+    public var processes: ProcessSnapshot?
+    public init(monotonicNs: UInt64, cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil) {
+        self.monotonicNs = monotonicNs; self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized; self.host = host; self.processes = processes
     }
 }
 public struct RingBuffer<Element> {

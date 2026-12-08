@@ -5,7 +5,7 @@ Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built arou
 ## Core split
 
 1. **`TelemetryCore` (pure Swift + C Darwin/Mach/IOKit):**
-   - Pure, synchronous state machine driven by `sample(at:)` with caller-supplied monotonic timestamps.
+   - Pure, synchronous state machine driven by `sample(at:)` / `sample(at:capabilities:)` with caller-supplied monotonic timestamps.
    - Owns fixed-capacity history buffers, counter-wrap math, and rate derivation.
    - No timers, no AppKit, no UI state. A headless CLI exercises the exact same core against recorded traces, `vm_stat`, `memory_pressure`, `top -l`, and `netstat -ib`.
 2. **`UnderlayRuntime` (pure Swift/Foundation):**
@@ -28,7 +28,7 @@ Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry app built arou
 - **CPU:** Machine busy fraction from aggregate host CPU tick deltas (`0–100%`), plus Apple Silicon P/E cluster traces where verified.
 - **Memory:** Lead with macOS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` + `kern.memorystatus_vm_pressure_level`) alongside documented byte accounting using runtime `vm_kernel_page_size`.
 - **Network:** 64-bit counters (`NET_RT_IFLIST2` / `if_data64`) on one named primary interface so VPN tunnels never double-count traffic.
-- **Processes:** Deferred from v1. Planned for v1.1 as a threshold-gated culprit line (AC-only, triggered only during sustained high CPU).
+- **Processes:** Zero-TCC `proc_listallpids` + `proc_pid_rusage(RUSAGE_INFO_V4)` scanner (`ProcessSampler`) gated by `SampleCapabilities.processes`, reporting top-K processes in percent-of-one-core (Mach timebase scaled) and `ri_phys_footprint`, plus a matched-window `otherCpuPercent` remainder covering root/`EPERM` daemons.
 - **Privacy & permissions:** Zero TCC prompts, zero root helpers. Do not rely on `NSWindow.SharingType.none` as a capture guarantee; one-click **Hide** orders out all windows and stops sampling immediately.
 
 ## Build phases

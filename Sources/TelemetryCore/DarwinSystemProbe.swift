@@ -35,7 +35,26 @@ public final class DarwinSystemProbe: SystemProbe {
         return String(cString: bytes)
     }
     public func readSample() -> RawSystemSample {
-        RawSystemSample(cpuTicks: readCPU(), perfLevels: perfLevels, memory: readMemory(), network: readNetwork())
+        readSample(capabilities: [.coreFast, .perCore, .network])
+    }
+    public func readSample(capabilities: SampleCapabilities) -> RawSystemSample {
+        var load = 0.0
+        if getloadavg(&load, 1) != 1 { load = 0 }
+        let needsCPU = !capabilities.intersection([.coreFast, .perCore, .processes]).isEmpty
+        let memory = capabilities.contains(.coreFast) ? readMemory() : RawMemoryStats(totalBytes: totalMemory, pageSize: UInt64(vm_kernel_page_size), activePages: 0, inactivePages: 0, wiredPages: 0, freePages: 0, speculativePages: 0, internalPages: 0, purgeablePages: 0, externalPages: 0, compressorPages: 0, swapUsedBytes: 0, swapTotalBytes: 0, pressure: .unknown)
+        return RawSystemSample(cpuTicks: needsCPU ? readCPU() : [], perfLevels: perfLevels, memory: memory, network: capabilities.contains(.network) ? readNetwork() : nil, host: HostSnapshot(load1m: load, uptimeSeconds: readUptimeSeconds()))
+    }
+    private func readUptimeSeconds() -> Double {
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0, size == MemoryLayout<timeval>.size else {
+            return ProcessInfo.processInfo.systemUptime
+        }
+        var now = timeval()
+        gettimeofday(&now, nil)
+        let bootSec = Double(boot.tv_sec) + Double(boot.tv_usec) / 1_000_000.0
+        let nowSec = Double(now.tv_sec) + Double(now.tv_usec) / 1_000_000.0
+        return max(0, nowSec - bootSec)
     }
     private func readCPU() -> [CoreCPUTicks] {
         var count: natural_t = 0, infoCount: mach_msg_type_number_t = 0

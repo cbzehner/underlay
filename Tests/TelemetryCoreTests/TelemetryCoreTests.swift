@@ -1,3 +1,4 @@
+import Darwin
 import Testing
 @testable import TelemetryCore
 
@@ -63,8 +64,80 @@ import Testing
         let result = run(); #expect(result == run()); #expect(result[1].network.rxBytesPerSec == 2048); #expect(result[2].network.interfaceName == "none"); #expect(result[2].network.isBaseline)
     }
     @Test func testLiveProbe() {
-        let result = DarwinSystemProbe().readSample()
+        let probe = DarwinSystemProbe()
+        let result = probe.readSample()
         #expect(result.memory.totalBytes > 0); #expect(result.memory.pageSize >= 4096); #expect(!result.cpuTicks.isEmpty)
+        #expect(result.host.uptimeSeconds > 0)
         #expect(DarwinSystemProbe.monotonicContinuousNanoseconds() > 0)
+        let fastOnly = probe.readSample(capabilities: [.coreFast])
+        #expect(fastOnly.network == nil)
+        let procProbe = DarwinProcessProbe()
+        let me = getpid()
+        #expect(procProbe.listPIDs().contains(me))
+        if case .usage(let u) = procProbe.readUsage(pid: me) {
+            #expect(u.footprintBytes > 0)
+        } else { Issue.record("Expected readable rusage for self pid") }
+        #expect(procProbe.name(pid: me) != nil)
+    }
+    @Test func interleavedCapabilitiesPreserveBaselines() {
+        let engine = TelemetryEngine(probe: Trace([
+            raw([tick(0, 0, 0)], net("en0", 1_000, 500)),
+            raw([tick(0, 0, 0)], nil),
+            raw([tick(20, 0, 80)], net("en0", 5_000, 1_500)),
+            raw([], net("en0", 9_000, 2_500)),
+            raw([tick(40, 0, 160)], net("en0", 9_000, 2_500)),
+        ]), maxSampleGapSeconds: 60)
+        _ = engine.sample(at: 1_000_000_000, capabilities: [.coreFast, .network])
+        _ = engine.sample(at: 2_000_000_000, capabilities: [.coreFast])
+        let s3 = engine.sample(at: 3_000_000_000, capabilities: [.coreFast, .network])
+        #expect(!s3.network.isBaseline)
+        #expect(abs(s3.network.rxBytesPerSec - 2_000) < 0.01)
+        #expect(engine.netRxHistory.count == 2)
+        let s4 = engine.sample(at: 4_000_000_000, capabilities: [.network])
+        #expect(!s4.network.isBaseline)
+        #expect(abs(s4.network.rxBytesPerSec - 4_000) < 0.01)
+        let s5 = engine.sample(at: 5_000_000_000, capabilities: [.coreFast])
+        #expect(abs(s5.cpu.totalBusy - 0.2) < 0.001)
+    }
+    final class ProcessTrace: ProcessProbe {
+        var frames: [[Int32: ProcessReadResult]]
+        var index = 0
+        var scans = 0
+        init(_ frames: [[Int32: ProcessReadResult]]) { self.frames = frames }
+        func listPIDs() -> [Int32] { scans += 1; return Array(frames[index].keys) }
+        func readUsage(pid: Int32) -> ProcessReadResult { frames[index][pid] ?? .exited }
+        func name(pid: Int32) -> String? { "proc\(pid)\n" }
+        func advance() { index = min(index + 1, frames.count - 1) }
+    }
+    func usage(_ start: UInt64, _ time: UInt64, _ memory: UInt64 = 1) -> ProcessReadResult {
+        .usage(RawProcessUsage(startAbstime: start, userTime: time, systemTime: 0, footprintBytes: memory))
+    }
+    @Test func processWindowsAndErrors() {
+        let trace = ProcessTrace([[1: usage(10, 0), 2: .denied, 3: .exited, 0: .denied], [1: usage(10, 24_000_000), 2: .denied, 3: .exited]])
+        let sampler = ProcessSampler(probe: trace, timebaseNumer: 125, timebaseDenom: 3, maxSampleGapSeconds: 2)
+        let first = sampler.sample(at: 1_000_000_000, hostTicks: [tick(0, 0, 0), tick(0, 0, 0)])
+        #expect(first.isBaseline); #expect(first.otherCpuPercent == nil); #expect(first.deniedCount == 1)
+        trace.advance()
+        let next = sampler.sample(at: 2_000_000_000, hostTicks: [tick(100, 0, 0), tick(50, 0, 50)])
+        #expect(!next.isBaseline); #expect(abs(next.topCpu[0].cpuPercent - 100) < 0.00001)
+        #expect(abs((next.otherCpuPercent ?? -1) - 50) < 0.00001)
+        #expect(next.deniedCount == 1); #expect(next.topCpu[0].name == "proc1")
+        let gap = sampler.sample(at: 5_000_000_000, hostTicks: [tick(200, 0, 0), tick(100, 0, 100)])
+        #expect(gap.isBaseline); #expect(gap.otherCpuPercent == nil); #expect(gap.topCpu[0].cpuPercent == 0)
+    }
+    @Test func processPIDReuseAndCapabilities() {
+        let trace = ProcessTrace([[1: usage(10, 1)], [1: usage(11, 24_000_001)]])
+        let sampler = ProcessSampler(probe: trace, timebaseNumer: 125, timebaseDenom: 3, maxSampleGapSeconds: 10)
+        let engine = TelemetryEngine(probe: Trace([raw([tick(0, 0, 0)]), raw([tick(1, 0, 1)]), raw([tick(2, 0, 2)]), raw([tick(3, 0, 3)])]), processSampler: sampler)
+        #expect(engine.sample(at: 1, capabilities: [.coreFast]).processes == nil)
+        #expect(trace.scans == 0)
+        let first = engine.sample(at: 1_000_000_000, capabilities: [.processes]).processes
+        #expect(first?.isBaseline == true)
+        trace.advance()
+        let second = engine.sample(at: 2_000_000_000, capabilities: [.processes]).processes
+        #expect(second?.topCpu.first?.cpuPercent == 0)
+        #expect(engine.sample(at: 3_000_000_000, capabilities: [.coreFast]).processes == second)
+        engine.resetProcessBaselines()
+        #expect(engine.sample(at: 4_000_000_000, capabilities: [.processes]).processes?.isBaseline == true)
     }
 }
