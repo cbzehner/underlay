@@ -187,9 +187,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func updatePower() { state.isOnBattery = readIsOnBattery(); reschedule() }
     @objc func sleeping() { state.isSleeping = true; reschedule() }
-    @objc func waking() { state.isSleeping = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }; reschedule() }
+    @objc func waking() { state.isSleeping = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines(); self?.engine.resetPowerBaselines() }; reschedule() }
     @objc func locked() { state.isScreenLocked = true; reschedule() }
-    @objc func unlocked() { state.isScreenLocked = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }; reschedule() }
+    @objc func unlocked() { state.isScreenLocked = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines(); self?.engine.resetPowerBaselines() }; reschedule() }
     @objc func powerModeChanged() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -220,11 +220,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.perCore) { caps.insert(.perCore) }
             if g.contains(.network) { caps.insert(.network) }
             if g.contains(.processes) { caps.insert(.processes) }
+            if g.contains(.power) { caps.insert(.power) }
         }
         let prev = setActiveCapabilities(caps)
         if prev.contains(.processes) && !caps.contains(.processes) {
             clearStaleProcessSnapshot()
             tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }
+        }
+        if prev.contains(.power) && !caps.contains(.power) {
+            clearStalePowerSnapshot()
+            tickQueue.async { [weak self] in self?.engine.resetPowerBaselines() }
         }
     }
 
@@ -236,10 +241,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 snapshot: snap,
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
         updateStatusIcon()
+    }
+
+    private func clearStalePowerSnapshot() {
+        if let existing = lastFrame, existing.snapshot.power != nil {
+            var snap = existing.snapshot
+            snap.power = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
     }
 
     func rebuildDisplays() {
@@ -331,6 +351,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 snapshot: snap,
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -370,6 +391,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             snapshot: frame.snapshot,
             cpuHistory: frame.cpuHistory, memoryHistory: frame.memoryHistory,
             netRxHistory: frame.netRxHistory, netTxHistory: frame.netTxHistory,
+            powerWattsHistory: frame.powerWattsHistory, powerSystemWattsHistory: frame.powerSystemWattsHistory,
             packError: frame.packError, ignoredProcessKeys: ignoredRunaways
         )
     }
@@ -389,6 +411,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             memoryHistory: engine.memoryHistory.orderedElements(),
             netRxHistory: engine.netRxHistory.orderedElements(),
             netTxHistory: engine.netTxHistory.orderedElements(),
+            powerWattsHistory: engine.powerWattsHistory.orderedElements(),
+            powerSystemWattsHistory: engine.powerSystemWattsHistory.orderedElements(),
             packError: packStore.lastErrorSummary()
         )
         DispatchQueue.main.async { [weak self] in
@@ -414,6 +438,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer?.cancel(); timer = nil
         guard case let .active(interval, leeway) = next else {
             clearStaleProcessSnapshot()
+            clearStalePowerSnapshot()
             return
         }
         let gen = generation

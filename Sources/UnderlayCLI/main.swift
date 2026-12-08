@@ -19,7 +19,11 @@ func printJSON(_ value: Any) throws {
     print(String(decoding: data, as: UTF8.self))
 }
 func groupName(_ group: MetricGroup) -> String {
-    if group == .perCore { return "perCore" }; if group == .network { return "network" }; if group == .processes { return "processes" }; return "coreFast"
+    if group == .perCore { return "perCore" }
+    if group == .network { return "network" }
+    if group == .processes { return "processes" }
+    if group == .power { return "power" }
+    return "coreFast"
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
 if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "simulate"].contains(command) {
@@ -56,6 +60,12 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .hostLoad1m: .number(2.15), .hostUptimeSec: .number(185_400), .memoryPressure: .state("NORMAL"),
                 .procRunawayCount: .number(0), .procWakeupsTotal: .number(184),
                 .procSentinelState: .state("NOMINAL"), .procDeniedCount: .number(18),
+                .powerBatteryFraction: .number(0.72), .powerBatteryHealth: .number(0.95),
+                .powerCycleCount: .number(112), .powerTimeRemainingSec: .number(15_300),
+                .powerWatts: .number(-14.8), .powerSystemWatts: .number(14.8), .powerAdapterWatts: .number(0),
+                .powerSleepLockCount: .number(1), .powerSource: .state("BATTERY"),
+                .powerChargeState: .state("DISCHARGING"), .powerThermalState: .state("NOMINAL"),
+                .powerLowPowerMode: .state("OFF"),
             ]
             var i = 1
             while i < options.count {
@@ -164,17 +174,29 @@ func output(_ snapshot: TelemetrySnapshot) {
         }
     } else {
         let q = snapshot.quantized
-        print("CPU \(q.cpuPercent)%  Memory \(q.memoryPercent)% (\(q.memoryPressure.label))  \(q.networkInterface) ↓\(q.rxKBPerSec) ↑\(q.txKBPerSec) KiB/s")
+        var line = "CPU \(q.cpuPercent)%  Memory \(q.memoryPercent)% (\(q.memoryPressure.label))  \(q.networkInterface) ↓\(q.rxKBPerSec) ↑\(q.txKBPerSec) KiB/s"
+        if let p = snapshot.power, p.status.freshness != .unavailable {
+            var bits: [String] = [p.source.label]
+            if let f = p.batteryFraction { bits.append("\(Int((f * 100).rounded()))%") }
+            if let w = p.batteryWatts { bits.append(formatSignedWatts(w)) }
+            else if let sw = p.systemWatts { bits.append(formatWatts(sw)) }
+            if let eta = p.timeRemainingSeconds { bits.append(formatDuration(eta)) }
+            bits.append("Therm \(p.thermalLevel.label)")
+            bits.append(p.assertionsAvailable ? "\(p.totalSleepAssertionCount) locks" : "locks n/a")
+            line += "  Power \(bits.joined(separator: " "))"
+        }
+        print(line)
     }
     fflush(stdout)
 }
+let cliCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power]
 switch mode {
 case .once:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970))
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps))
 case .watch:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970)
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps)
     var emitted = 0
-    while count == 0 || emitted < count { pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970)); emitted += 1 }
+    while count == 0 || emitted < count { pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliCaps)); emitted += 1 }
 case .bench:
     var durations = [Double](); durations.reserveCapacity(iterations)
     for _ in 0..<iterations { let start = now(); _ = engine.sample(at: start); durations.append(Double(now() - start) / 1000) }

@@ -7,7 +7,8 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let perCore = Self(rawValue: 1 << 1)
     public static let network = Self(rawValue: 1 << 2)
     public static let processes = Self(rawValue: 1 << 3)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes]
+    public static let power = Self(rawValue: 1 << 4)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -105,7 +106,16 @@ public struct ProcessSnapshot: Equatable, Codable, Sendable {
         if let status {
             self.status = status
         } else {
-            let freshness: SampleFreshness = (obs == 0 && deniedCount > 0) ? .permissionDenied : (isBaseline ? .baseline : .live)
+            let freshness: SampleFreshness
+            if obs == 0 && deniedCount > 0 {
+                freshness = .permissionDenied
+            } else if obs == 0 {
+                freshness = .unavailable
+            } else if isBaseline {
+                freshness = .baseline
+            } else {
+                freshness = .live
+            }
             self.status = DomainStatus(freshness: freshness, coverage: SampleCoverage(observedCount: obs, deniedCount: deniedCount))
         }
     }
@@ -140,13 +150,146 @@ public struct RawNetworkStats: Equatable, Codable, Sendable {
     public var rxBytes, txBytes: UInt64
     public init(interfaceName: String, rxBytes: UInt64, txBytes: UInt64) { self.interfaceName = interfaceName; self.rxBytes = rxBytes; self.txBytes = txBytes }
 }
+public enum ThermalLevel: Int, Equatable, Codable, Sendable {
+    case nominal = 0, fair = 1, serious = 2, critical = 3
+    public var label: String {
+        switch self {
+        case .nominal: return "Nominal"
+        case .fair: return "Fair"
+        case .serious: return "Serious"
+        case .critical: return "Critical"
+        }
+    }
+}
+public enum PowerSourceKind: String, Equatable, Codable, Sendable {
+    case ac, battery, ups, unknown
+    public var label: String {
+        switch self {
+        case .ac: return "AC"
+        case .battery: return "Battery"
+        case .ups: return "UPS"
+        case .unknown: return "Unknown"
+        }
+    }
+}
+public enum SleepAssertionScope: String, Equatable, Codable, Sendable {
+    case display, system, hardSystem, disk
+    public var pillLabel: String {
+        switch self {
+        case .display: return "DISPLAY"
+        case .system: return "SYS SLEEP"
+        case .hardSystem: return "NO SLEEP"
+        case .disk: return "DISK"
+        }
+    }
+    public var severity: Int {
+        switch self {
+        case .hardSystem: return 3
+        case .display: return 2
+        case .system: return 1
+        case .disk: return 0
+        }
+    }
+}
+public struct RawSleepAssertion: Equatable, Codable, Sendable {
+    public var pid: Int32
+    public var processName: String
+    public var assertionType: String
+    public var assertionName: String
+    public var startUnixSeconds: Double?
+    public init(pid: Int32, processName: String, assertionType: String, assertionName: String, startUnixSeconds: Double? = nil) {
+        self.pid = pid; self.processName = processName; self.assertionType = assertionType
+        self.assertionName = assertionName; self.startUnixSeconds = startUnixSeconds
+    }
+}
+public struct SleepAssertionRow: Equatable, Codable, Sendable {
+    public var pid: Int32
+    public var processName: String
+    public var assertionType: String
+    public var assertionName: String
+    public var scope: SleepAssertionScope
+    public var ageSeconds: Double?
+    public init(pid: Int32, processName: String, assertionType: String, assertionName: String, scope: SleepAssertionScope, ageSeconds: Double? = nil) {
+        self.pid = pid; self.processName = processName; self.assertionType = assertionType
+        self.assertionName = assertionName; self.scope = scope; self.ageSeconds = ageSeconds
+    }
+}
+public struct RawPowerStats: Equatable, Codable, Sendable {
+    public var source: PowerSourceKind
+    public var hasBattery: Bool
+    public var isCharging: Bool
+    public var isCharged: Bool
+    public var isLowPowerMode: Bool
+    public var batteryFraction: Double?
+    public var batteryHealthFraction: Double?
+    public var cycleCount: Int?
+    public var timeRemainingSeconds: Double?
+    public var batteryWatts: Double?
+    public var systemWatts: Double?
+    public var adapterWatts: Double?
+    public var thermalLevel: ThermalLevel
+    public var assertions: [RawSleepAssertion]?
+    public init(
+        source: PowerSourceKind, hasBattery: Bool, isCharging: Bool, isCharged: Bool, isLowPowerMode: Bool,
+        batteryFraction: Double? = nil, batteryHealthFraction: Double? = nil, cycleCount: Int? = nil,
+        timeRemainingSeconds: Double? = nil, batteryWatts: Double? = nil, systemWatts: Double? = nil,
+        adapterWatts: Double? = nil, thermalLevel: ThermalLevel = .nominal, assertions: [RawSleepAssertion]? = []
+    ) {
+        self.source = source; self.hasBattery = hasBattery; self.isCharging = isCharging; self.isCharged = isCharged
+        self.isLowPowerMode = isLowPowerMode; self.batteryFraction = batteryFraction
+        self.batteryHealthFraction = batteryHealthFraction; self.cycleCount = cycleCount
+        self.timeRemainingSeconds = timeRemainingSeconds; self.batteryWatts = batteryWatts
+        self.systemWatts = systemWatts; self.adapterWatts = adapterWatts
+        self.thermalLevel = thermalLevel; self.assertions = assertions
+    }
+}
+public struct PowerSnapshot: Equatable, Codable, Sendable {
+    public var source: PowerSourceKind
+    public var hasBattery: Bool
+    public var isCharging: Bool
+    public var isCharged: Bool
+    public var isLowPowerMode: Bool
+    public var batteryFraction: Double?
+    public var batteryHealthFraction: Double?
+    public var cycleCount: Int?
+    public var timeRemainingSeconds: Double?
+    public var batteryWatts: Double?
+    public var systemWatts: Double?
+    public var adapterWatts: Double?
+    public var thermalLevel: ThermalLevel
+    public var sleepAssertions: [SleepAssertionRow]
+    public var totalSleepAssertionCount: Int
+    public var assertionsAvailable: Bool
+    public var status: DomainStatus
+    public init(
+        source: PowerSourceKind, hasBattery: Bool, isCharging: Bool, isCharged: Bool, isLowPowerMode: Bool,
+        batteryFraction: Double? = nil, batteryHealthFraction: Double? = nil, cycleCount: Int? = nil,
+        timeRemainingSeconds: Double? = nil, batteryWatts: Double? = nil, systemWatts: Double? = nil,
+        adapterWatts: Double? = nil, thermalLevel: ThermalLevel = .nominal, sleepAssertions: [SleepAssertionRow] = [],
+        totalSleepAssertionCount: Int? = nil, assertionsAvailable: Bool = true,
+        status: DomainStatus = DomainStatus(freshness: .live)
+    ) {
+        self.source = source; self.hasBattery = hasBattery; self.isCharging = isCharging; self.isCharged = isCharged
+        self.isLowPowerMode = isLowPowerMode; self.batteryFraction = batteryFraction
+        self.batteryHealthFraction = batteryHealthFraction; self.cycleCount = cycleCount
+        self.timeRemainingSeconds = timeRemainingSeconds; self.batteryWatts = batteryWatts
+        self.systemWatts = systemWatts; self.adapterWatts = adapterWatts
+        self.thermalLevel = thermalLevel; self.sleepAssertions = sleepAssertions
+        self.totalSleepAssertionCount = totalSleepAssertionCount ?? sleepAssertions.count
+        self.assertionsAvailable = assertionsAvailable
+        self.status = status
+    }
+}
 public struct RawSystemSample: Equatable, Codable, Sendable {
     public var cpuTicks: [CoreCPUTicks]
     public var perfLevels: [PerfLevelInfo]
     public var memory: RawMemoryStats
     public var network: RawNetworkStats?
     public var host: HostSnapshot
-    public init(cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats, network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0)) { self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory; self.network = network; self.host = host }
+    public var power: RawPowerStats?
+    public init(cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats, network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), power: RawPowerStats? = nil) {
+        self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory; self.network = network; self.host = host; self.power = power
+    }
 }
 public protocol SystemProbe {
     func readSample() -> RawSystemSample
@@ -197,14 +340,16 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var quantized: QuantizedTelemetry
     public var host: HostSnapshot
     public var processes: ProcessSnapshot?
+    public var power: PowerSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
-        host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil
+        host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
+        power: PowerSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
-        self.host = host; self.processes = processes
+        self.host = host; self.processes = processes; self.power = power
     }
 }
 public struct RingBuffer<Element> {

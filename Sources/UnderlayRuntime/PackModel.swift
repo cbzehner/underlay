@@ -7,6 +7,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let perCore = Self(rawValue: 1 << 1)
     public static let network = Self(rawValue: 1 << 2)
     public static let processes = Self(rawValue: 1 << 3)
+    public static let power = Self(rawValue: 1 << 4)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -24,14 +25,22 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case procRunaways = "proc.runaways", procSentinel = "proc.sentinel"
     case procRunawayCount = "proc.runawayCount", procWakeupsTotal = "proc.wakeupsTotal"
     case procSentinelState = "proc.sentinelState", procDeniedCount = "proc.deniedCount"
+    case powerBatteryFraction = "power.batteryFraction", powerBatteryHealth = "power.batteryHealth"
+    case powerCycleCount = "power.cycleCount", powerTimeRemainingSec = "power.timeRemainingSec"
+    case powerWatts = "power.watts", powerSystemWatts = "power.systemWatts", powerAdapterWatts = "power.adapterWatts"
+    case powerSleepLockCount = "power.sleepLockCount"
+    case powerSource = "power.source", powerChargeState = "power.chargeState"
+    case powerThermalState = "power.thermalState", powerLowPowerMode = "power.lowPowerMode"
+    case powerWattsHistory = "power.wattsHistory", powerSystemWattsHistory = "power.systemWattsHistory"
+    case powerSleepAssertions = "power.sleepAssertions"
 
     public var kind: MetricKind {
         switch self {
         case .networkInterface: return .string
-        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory: return .series
+        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory: return .series
         case .cpuCores, .memorySegments: return .vector
-        case .memoryPressure, .procSentinelState: return .state
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel: return .table
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel, .powerSleepAssertions: return .table
         default: return .scalar
         }
     }
@@ -43,6 +52,11 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel,
              .procRunawayCount, .procWakeupsTotal, .procSentinelState, .procDeniedCount:
             return .processes
+        case .powerBatteryFraction, .powerBatteryHealth, .powerCycleCount, .powerTimeRemainingSec,
+             .powerWatts, .powerSystemWatts, .powerAdapterWatts, .powerSleepLockCount,
+             .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode,
+             .powerWattsHistory, .powerSystemWattsHistory, .powerSleepAssertions:
+            return .power
         default: return .coreFast
         }
     }
@@ -51,6 +65,24 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         switch self {
         case .memoryPressure: return ["unknown", "normal", "warning", "critical"]
         case .procSentinelState: return ["nominal", "wakeups", "runaway", "sampling", "unavailable"]
+        case .powerSource: return ["ac", "battery", "ups", "unknown", "unavailable"]
+        case .powerChargeState: return ["charging", "discharging", "charged", "ac", "unavailable"]
+        case .powerThermalState: return ["nominal", "fair", "serious", "critical", "unavailable"]
+        case .powerLowPowerMode: return ["on", "off", "unavailable"]
+        default: return nil
+        }
+    }
+
+    public enum SeriesUnit: Equatable, Sendable {
+        case fraction, bytesPerSec, watts, signedWatts
+    }
+
+    public var seriesUnit: SeriesUnit? {
+        switch self {
+        case .cpuHistory, .memoryHistory: return .fraction
+        case .networkRxHistory, .networkTxHistory: return .bytesPerSec
+        case .powerSystemWattsHistory: return .watts
+        case .powerWattsHistory: return .signedWatts
         default: return nil
         }
     }
@@ -62,6 +94,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procTopWakeups: return .procTopWakeups
         case .procRunaways: return .procRunaways
         case .procSentinel: return .procSentinel
+        case .powerSleepAssertions: return .powerSleepAssertions
         default: return nil
         }
     }
@@ -101,12 +134,27 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procWakeupsTotal: return "Aggregate observed package idle wakeups/sec"
         case .procSentinelState: return "Runaway sentinel state (nominal|wakeups|runaway|sampling|unavailable)"
         case .procDeniedCount: return "Count of processes denied rusage inspection"
+        case .powerBatteryFraction: return "Battery charge fraction (0..1)"
+        case .powerBatteryHealth: return "Battery full-charge health fraction vs design capacity (0..1)"
+        case .powerCycleCount: return "Battery charge cycle count"
+        case .powerTimeRemainingSec: return "Estimated battery time to empty or full in seconds"
+        case .powerWatts: return "Signed battery net power in Watts (negative discharging, positive charging)"
+        case .powerSystemWatts: return "Total system power load in Watts"
+        case .powerAdapterWatts: return "External AC/USB-C adapter input power in Watts"
+        case .powerSleepLockCount: return "Count of active sleep-blocking power assertions"
+        case .powerSource: return "Active power source (ac|battery|ups|unknown|unavailable)"
+        case .powerChargeState: return "Battery charge state (charging|discharging|charged|ac|unavailable)"
+        case .powerThermalState: return "macOS thermal pressure state (nominal|fair|serious|critical|unavailable)"
+        case .powerLowPowerMode: return "Low Power Mode state (on|off|unavailable)"
+        case .powerWattsHistory: return "Recent signed battery power series in Watts"
+        case .powerSystemWattsHistory: return "Recent system power load series in Watts"
+        case .powerSleepAssertions: return "Active sleep-blocking IOPM power assertions"
         }
     }
 }
 
 public enum ValueFormat: String, CaseIterable, Codable, Sendable {
-    case pct0, pct1, gib1, bytes, rate, perSec, int, float1, float2, str, state, uptime
+    case pct0, pct1, gib1, bytes, rate, perSec, watts, signedWatts, duration, int, float1, float2, str, state, uptime
 }
 
 public enum MetricValue: Equatable, Sendable {
@@ -202,6 +250,9 @@ public struct TextTemplate: Equatable, Sendable {
                     case .bytes: return formatBytes(value)
                     case .rate: return formatRate(value)
                     case .perSec: return formatPerSec(value)
+                    case .watts: return formatWatts(value)
+                    case .signedWatts: return formatSignedWatts(value)
+                    case .duration: return formatDuration(value)
                     case .int: return formatFixed(value, digits: 0)
                     case .float2: return formatFixed(value, digits: 2)
                     case .uptime: return formatUptime(value)
@@ -246,6 +297,27 @@ public func formatPerSec(_ value: Double) -> String {
     if value >= 10_000 { return formatFixed(value / 1_000, digits: 0) + "k/s" }
     if value >= 1_000 { return formatFixed(value / 1_000, digits: 1) + "k/s" }
     return formatFixed(value, digits: 0) + "/s"
+}
+
+public func formatWatts(_ value: Double) -> String {
+    guard value.isFinite, abs(value) < 1e6 else { return "--" }
+    return formatFixed(value, digits: 1) + "W"
+}
+
+public func formatSignedWatts(_ value: Double) -> String {
+    guard value.isFinite, abs(value) < 1e6 else { return "--" }
+    let rounded = (value * 10).rounded() / 10
+    let normalized = rounded == 0 ? 0.0 : rounded
+    if normalized > 0 { return "+" + formatFixed(normalized, digits: 1) + "W" }
+    return formatFixed(normalized, digits: 1) + "W"
+}
+
+public func formatDuration(_ value: Double) -> String {
+    guard value.isFinite, value >= 0, value < 1e12 else { return "--" }
+    let totalMin = Int((value / 60.0).rounded())
+    if totalMin >= 60 { return "\(totalMin / 60)h \(totalMin % 60)m" }
+    if totalMin >= 1 { return "\(totalMin)m" }
+    return value > 0 ? "<1m" : "0m"
 }
 
 public func formatUptime(_ value: Double) -> String {
@@ -303,11 +375,14 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
     case procTopWakeups = "proc.topWakeups"
     case procRunaways = "proc.runaways"
     case procSentinel = "proc.sentinel"
+    case powerSleepAssertions = "power.sleepAssertions"
 
     public var supportedFields: [TableField] {
         switch self {
         case .procTopCpu, .procTopMem, .procTopWakeups, .procRunaways, .procSentinel:
             return [.name, .pid, .cpuPct, .cores, .mem, .wakeups, .flag, .hotFor]
+        case .powerSleepAssertions:
+            return [.name, .pid, .assertionType, .reason, .age]
         }
     }
 }
@@ -322,6 +397,7 @@ public enum TableTone: String, CaseIterable, Equatable, Codable, Sendable {
 
 public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
     case name, pid, cpuPct, cores, mem, wakeups, flag, hotFor
+    case assertionType, reason, age
 
     public var defaultLabel: String {
         switch self {
@@ -333,17 +409,20 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .wakeups: return "WKUP"
         case .flag: return "STATE"
         case .hotFor: return "HOT"
+        case .assertionType: return "LOCK"
+        case .reason: return "REASON"
+        case .age: return "HELD"
         }
     }
 
     public var defaultKind: TableColumnKind {
-        self == .flag ? .pill : .text
+        (self == .flag || self == .assertionType) ? .pill : .text
     }
 
     public var defaultAlign: TextAlign {
         switch self {
-        case .name, .flag: return .leading
-        case .pid, .cpuPct, .cores, .mem, .wakeups, .hotFor: return .trailing
+        case .name, .flag, .assertionType, .reason: return .leading
+        case .pid, .cpuPct, .cores, .mem, .wakeups, .hotFor, .age: return .trailing
         }
     }
 
@@ -357,6 +436,9 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .wakeups: return .pt(58)
         case .flag: return .pt(100)
         case .hotFor: return .pt(46)
+        case .assertionType: return .pt(80)
+        case .reason: return .fr(1.2)
+        case .age: return .pt(48)
         }
     }
 }

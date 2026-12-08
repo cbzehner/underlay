@@ -181,9 +181,19 @@ public enum PackCompiler {
                 }
                 let countOK = (kind == .text) ? bindings.isEmpty
                     : (kind == .hazard) ? bindings.count <= 1
-                    : (bindings.count == 1 || (kind == .dotPlot && style == .mirror && bindings.count == 2))
+                    : (bindings.count == 1 || ((kind == .dotPlot || kind == .trace) && style == .mirror && bindings.count == 2))
                 guard countOK, bindings.allSatisfy({ allowed.contains($0.kind) }) else {
                     throw PackValidationError("Metric kind mismatch at \(path).bind")
+                }
+                if kind == .hazard, let b = bindings.first,
+                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState].contains(b) {
+                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', or 'power.thermalState'")
+                }
+                if (kind == .dotPlot || kind == .trace) && bindings.count == 2 {
+                    guard let u0 = bindings[0].seriesUnit, let u1 = bindings[1].seriesUnit,
+                          u0 == u1, u0 != .signedWatts else {
+                        throw PackValidationError("Two-series mirror plot at \(path).bind requires two unsigned series with matching units")
+                    }
                 }
                 let template = kind == .text ? try TextTemplate(string(w["text"], path + ".text")) : nil
                 if let template {

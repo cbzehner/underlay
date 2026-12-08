@@ -11,7 +11,7 @@ let package = Package(
         .executable(name: "Underlay", targets: ["UnderlayApp"]),
     ],
     targets: [
-        .target(name: "TelemetryCore", linkerSettings: [.linkedFramework("SystemConfiguration")]),
+        .target(name: "TelemetryCore", linkerSettings: [.linkedFramework("SystemConfiguration"), .linkedFramework("IOKit")]),
         .target(name: "UnderlayRuntime", dependencies: ["TelemetryCore"]),
         .executableTarget(name: "UnderlayCLI", dependencies: ["TelemetryCore", "UnderlayRuntime"]),
         .executableTarget(name: "UnderlayApp", dependencies: ["TelemetryCore", "UnderlayRuntime"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("CoreGraphics"), .linkedFramework("CoreText"), .linkedFramework("IOSurface"), .linkedFramework("QuartzCore"), .linkedFramework("IOKit")]),

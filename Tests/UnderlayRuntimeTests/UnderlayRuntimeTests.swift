@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 8)
+        #expect(BuiltInPacks.all.count == 9)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -239,7 +239,7 @@ import Testing
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PackStore(packsDirectory: dir.appendingPathComponent("packs"), sentinelDirectory: dir)
-        #expect(store.allDescriptors().count == 8)
+        #expect(store.allDescriptors().count == 9)
         let (dupID, url) = try store.duplicatePack(id: "ricer")
         #expect(dupID == "my-ricer")
         #expect(store.pack(id: dupID)?.isUserPack == true)
@@ -441,6 +441,191 @@ import Testing
         ]
         let extremeWidths = TableProjector.resolveColumnPixelWidths(columns: extremeCols, totalPx: 200, gapPx: 6, scale: 1.0)
         #expect(extremeWidths.count == 2 && extremeWidths.reduce(0, +) + 6 <= 200)
+
+        // Ultra-narrow widths clamp gaps and never overflow totalPx.
+        let ultraCols = [
+            TableColumnSpec(field: .name, width: .fr(1)),
+            TableColumnSpec(field: .pid, width: .pt(48)),
+            TableColumnSpec(field: .flag, width: .pt(100)),
+            TableColumnSpec(field: .cpuPct, width: .pt(50)),
+        ]
+        let ultraWidths = TableProjector.resolveColumnPixelWidths(columns: ultraCols, totalPx: 12, gapPx: 8, scale: 1.0)
+        #expect(ultraWidths.count == 4 && ultraWidths.reduce(0, +) <= 12)
+        let tinyWidths = TableProjector.resolveColumnPixelWidths(columns: ultraCols, totalPx: 2, gapPx: 8, scale: 1.0)
+        #expect(tinyWidths == [1, 1, 0, 0])
+        #expect(TableProjector.resolveColumnPixelWidths(columns: ultraCols, totalPx: 0, gapPx: 8, scale: 1.0) == [0, 0, 0, 0])
+    }
+
+    @Test func stewardPackPowerMetricsFormatsAndAssertionsTable() throws {
+        let stewardSrc = try #require(BuiltInPacks.source(id: "steward"))
+        let steward = try PackCompiler.compile(data: Data(stewardSrc.json5.utf8)).get()
+        #expect(steward.requiredGroups.contains(.power))
+        #expect(steward.requiredGroups.contains(.processes))
+
+        // Validate steward across every standard display fixture and mode with zero warnings.
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: steward, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+            }
+        }
+
+        // Formatters
+        #expect(formatWatts(18.46) == "18.5W")
+        #expect(formatWatts(-14.2) == "-14.2W")
+        #expect(formatSignedWatts(32.44) == "+32.4W")
+        #expect(formatSignedWatts(-18.5) == "-18.5W")
+        #expect(formatSignedWatts(-0.04) == "0.0W")
+        #expect(formatSignedWatts(0.0) == "0.0W")
+        #expect(formatDuration(13_500) == "3h 45m")
+        #expect(formatDuration(45 * 60) == "45m")
+        #expect(formatDuration(20) == "<1m")
+
+        // Validation catches invalid thermal state and invalid assertion table field.
+        let badTherm = stewardSrc.json5.replacingOccurrences(of: "value: 'serious'", with: "value: 'molten'")
+        if case .failure(let err) = PackCompiler.compile(data: Data(badTherm.utf8)) {
+            #expect(err.message.contains("Invalid state 'molten' for 'power.thermalState'"))
+        } else { Issue.record("Expected invalid power.thermalState error") }
+
+        let badField = stewardSrc.json5.replacingOccurrences(of: "field: 'reason'", with: "field: 'wakeups'")
+        if case .failure(let err) = PackCompiler.compile(data: Data(badField.utf8)) {
+            #expect(err.message.contains("not valid for 'power.sleepAssertions'"))
+        } else { Issue.record("Expected invalid field on power.sleepAssertions error") }
+
+        // Reject signed or mixed-unit 2-series mirror plots and non-alert hazard state bindings.
+        let badMirrorSigned = """
+        {
+          schemaVersion: 1, id: 'bad-mirror', name: 'Bad Mirror',
+          panels: { p: { widgets: [{ kind: 'trace', bind: ['power.systemWattsHistory', 'power.wattsHistory'], style: 'mirror' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        if case .success = PackCompiler.compile(data: Data(badMirrorSigned.utf8)) {
+            Issue.record("Expected 2-series mirror with signed wattsHistory to fail")
+        }
+        let badMirrorMixed = badMirrorSigned.replacingOccurrences(of: "'power.wattsHistory'", with: "'cpu.history'")
+        if case .success = PackCompiler.compile(data: Data(badMirrorMixed.utf8)) {
+            Issue.record("Expected 2-series mirror with mixed units to fail")
+        }
+        let badHazard = """
+        {
+          schemaVersion: 1, id: 'bad-hazard', name: 'Bad Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'power.lowPowerMode' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        if case .failure(let err) = PackCompiler.compile(data: Data(badHazard.utf8)) {
+            #expect(err.message.contains("Hazard widget"))
+        } else { Issue.record("Expected non-alert hazard state binding to fail") }
+
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 10), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16_000_000_000, usedBytes: 8_000_000_000, appBytes: 4_000_000_000, wiredBytes: 2_000_000_000, compressedBytes: 2_000_000_000, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let hardLock = SleepAssertionRow(pid: 500, processName: "backupd", assertionType: "PreventSystemSleep", assertionName: "Time Machine", scope: .hardSystem, ageSeconds: 180)
+        let dispLock = SleepAssertionRow(pid: 69196, processName: "Amphetamine", assertionType: "PreventUserIdleDisplaySleep", assertionName: "Display Session", scope: .display, ageSeconds: 3600)
+        let powerSnap = PowerSnapshot(
+            source: .battery, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+            batteryFraction: 0.56, batteryHealthFraction: 0.96, cycleCount: 101,
+            timeRemainingSeconds: 13_500, batteryWatts: -22.4, systemWatts: 22.4, adapterWatts: 0,
+            thermalLevel: .serious, sleepAssertions: [hardLock, dispLock],
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let frame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, power: powerSnap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [],
+            powerWattsHistory: [-18.0, -22.4], powerSystemWattsHistory: [18.0, 22.4], packError: nil
+        )
+        #expect(frame.resolveMetric(.powerWatts) == .number(-22.4))
+        #expect(frame.resolveMetric(.powerSystemWatts) == .number(22.4))
+        #expect(frame.resolveMetric(.powerBatteryFraction) == .number(0.56))
+        #expect(frame.resolveMetric(.powerChargeState) == .state("DISCHARGING"))
+        #expect(frame.resolveMetric(.powerThermalState) == .state("SERIOUS"))
+        #expect(frame.resolveMetric(.powerSleepLockCount) == .number(2))
+        #expect(frame.resolveSeries(.powerWattsHistory) == [-18.0, -22.4])
+
+        // Sleep assertions table projects typed pills and tones.
+        let lockWidget = try #require(steward.panels["assertions"]?.widgets.first { $0.kind == .table })
+        let lockProj = TableProjector.project(widget: lockWidget, availableWidthPt: 480, frame: frame)
+        #expect(lockProj.rows.count == 2)
+        #expect(lockProj.rows[0].highlightTone == .critical && lockProj.rows[0].cells[1].text == "NO SLEEP" && lockProj.rows[0].cells[1].kind == .pill)
+        #expect(lockProj.rows[1].highlightTone == .warning && lockProj.rows[1].cells[1].text == "DISPLAY" && lockProj.rows[1].cells[3].text == "1h")
+
+        // RuleEvaluator activates amber on thermal SERIOUS and assertions > 0, hazard on thermal CRITICAL.
+        let eval = RuleEvaluator()
+        let rSerious = eval.evaluate(rules: steward.rules, sampleMonotonicNs: 1_000) { frame.resolveMetric($0) }
+        #expect(rSerious.perPanel["power"]?.chrome == nil && rSerious.perPanel["power"]?.accent != nil)
+        #expect(rSerious.perPanel["assertions"]?.accent != nil)
+        let rCrit = eval.evaluate(rules: steward.rules, sampleMonotonicNs: 2_000) { $0 == .powerThermalState ? .state("CRITICAL") : frame.resolveMetric($0) }
+        #expect(rCrit.perPanel["power"]?.chrome == .hazard)
+
+        // Desktop Mac with no battery and zero locks projects CLEAR status + unavailable battery scalars.
+        let desktopPower = PowerSnapshot(
+            source: .ac, hasBattery: false, isCharging: false, isCharged: false, isLowPowerMode: false,
+            thermalLevel: .nominal, sleepAssertions: [],
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 3_000)
+        )
+        let desktopFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 3_000, cpu: cpu, memory: mem, network: net, quantized: quant, power: desktopPower),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(desktopFrame.resolveMetric(.powerBatteryFraction) == .unavailable)
+        #expect(desktopFrame.resolveMetric(.powerChargeState) == .state("AC"))
+        let clearProj = TableProjector.project(widget: lockWidget, availableWidthPt: 480, frame: desktopFrame)
+        #expect(clearProj.rows.isEmpty && clearProj.statusTone == .ok && clearProj.statusMessage == "CLEAR · No active sleep locks")
+
+        // Stale empty power projects Stale power snapshot warning.
+        var stalePower = desktopPower
+        stalePower.status.freshness = .stale
+        let staleFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 4_000, cpu: cpu, memory: mem, network: net, quantized: quant, power: stalePower),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        let staleProj = TableProjector.project(widget: lockWidget, availableWidthPt: 480, frame: staleFrame)
+        #expect(staleProj.statusMessage == "Stale power snapshot" && staleProj.statusTone == .warning)
+
+        // Unplugged at 100% (isCharged=true on battery) and UPS discharging both report DISCHARGING.
+        let unpluggedFull = PowerSnapshot(
+            source: .battery, hasBattery: true, isCharging: false, isCharged: true, isLowPowerMode: false,
+            batteryFraction: 1.0, thermalLevel: .nominal, sleepAssertions: [],
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 5_000)
+        )
+        let unpluggedFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 5_000, cpu: cpu, memory: mem, network: net, quantized: quant, power: unpluggedFull),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(unpluggedFrame.resolveMetric(.powerChargeState) == .state("DISCHARGING"))
+
+        let upsPower = PowerSnapshot(
+            source: .ups, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+            batteryFraction: 0.85, thermalLevel: .nominal, sleepAssertions: [],
+            totalSleepAssertionCount: 35, assertionsAvailable: true,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 6_000)
+        )
+        let upsFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 6_000, cpu: cpu, memory: mem, network: net, quantized: quant, power: upsPower),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(upsFrame.resolveMetric(.powerSource) == .state("UPS"))
+        #expect(upsFrame.resolveMetric(.powerChargeState) == .state("DISCHARGING"))
+        #expect(upsFrame.resolveMetric(.powerSleepLockCount) == .number(35))
+
+        // Failed assertion query reports unavailable lock count and table message while battery stays live.
+        let unavailAsserts = PowerSnapshot(
+            source: .battery, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+            batteryFraction: 0.50, thermalLevel: .nominal, sleepAssertions: [],
+            totalSleepAssertionCount: 0, assertionsAvailable: false,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 7_000)
+        )
+        let unavailAssertsFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 7_000, cpu: cpu, memory: mem, network: net, quantized: quant, power: unavailAsserts),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(unavailAssertsFrame.resolveMetric(.powerBatteryFraction) == .number(0.50))
+        #expect(unavailAssertsFrame.resolveMetric(.powerSleepLockCount) == .unavailable)
+        let unavailAssertsProj = TableProjector.project(widget: lockWidget, availableWidthPt: 480, frame: unavailAssertsFrame)
+        #expect(unavailAssertsProj.statusMessage == "Sleep assertions unavailable" && unavailAssertsProj.statusTone == .warning)
     }
 
     @Test func multiDisplayAggregateResourceBudget() throws {

@@ -326,20 +326,27 @@ final class DesktopWindow: NSWindow {
 }
 
 final class SteppedRateScale {
-    private static let steps: [Double] = [16_384, 65_536, 262_144, 1_048_576, 5_242_880, 26_214_400, 104_857_600, 524_288_000]
-    private(set) var ceiling: Double = 65_536
+    static let networkSteps: [Double] = [16_384, 65_536, 262_144, 1_048_576, 5_242_880, 26_214_400, 104_857_600, 524_288_000]
+    static let wattSteps: [Double] = [15, 30, 60, 100, 150, 240]
+    private let steps: [Double]
+    private(set) var ceiling: Double
     private var belowSinceNs: UInt64?
+
+    init(steps: [Double] = SteppedRateScale.networkSteps, initialCeiling: Double = 65_536) {
+        self.steps = steps
+        self.ceiling = initialCeiling
+    }
 
     func update(visiblePeak: Double, nowNs: UInt64) -> Double {
         if visiblePeak > ceiling {
-            ceiling = Self.steps.first(where: { $0 >= visiblePeak }) ?? (visiblePeak * 1.25)
+            ceiling = steps.first(where: { $0 >= visiblePeak }) ?? (visiblePeak * 1.25)
             belowSinceNs = nil
             return ceiling
         }
         let lower: Double?
-        if let idx = Self.steps.firstIndex(of: ceiling) {
-            lower = idx > 0 ? Self.steps[idx - 1] : nil
-        } else if let top = Self.steps.last, ceiling > top {
+        if let idx = steps.firstIndex(of: ceiling) {
+            lower = idx > 0 ? steps[idx - 1] : nil
+        } else if let top = steps.last, ceiling > top {
             lower = top
         } else {
             lower = nil
@@ -368,13 +375,22 @@ final class SteppedRateScale {
         }
         return "\(Int((bytesPerSec / 1024).rounded()))K"
     }
+
+    static func shortWattLabel(_ watts: Double) -> String {
+        "\(Int(watts.rounded()))W"
+    }
 }
 
 typealias RenderFrame = TelemetryFrame
 
 private final class PlotAxisState {
-    let scale = SteppedRateScale()
+    let scale: SteppedRateScale
     var lastAxisKey: String?
+    init(isWatts: Bool = false) {
+        self.scale = isWatts
+            ? SteppedRateScale(steps: SteppedRateScale.wattSteps, initialCeiling: 30)
+            : SteppedRateScale(steps: SteppedRateScale.networkSteps, initialCeiling: 65_536)
+    }
 }
 
 private enum WidgetNode {
@@ -575,7 +591,8 @@ final class DisplaySurfaceController {
                                     scrim.addSublayer(a.layer); axisSlot = a
                                 }
                             }
-                            nodes.append(.plot(w, plotSlot, axisSlot, PlotAxisState()))
+                            let isWattPlot = w.bind.contains(.powerWattsHistory) || w.bind.contains(.powerSystemWattsHistory)
+                            nodes.append(.plot(w, plotSlot, axisSlot, PlotAxisState(isWatts: isWattPlot)))
                         }
                     case .table:
                         let maxPtW = min(wFrame.width, 780)
@@ -664,11 +681,29 @@ final class DisplaySurfaceController {
             let runList = frame.activeRunaways.map { "\($0.key.pid):\(formatRunawayTag($0)):\(Int($0.cpuPercent * 10)):\($0.footprintBytes / 1_048_576)" }.joined(separator: ",")
             return "\($0.status.freshness.rawValue)-\($0.isBaseline)-\($0.observedCount)-\($0.deniedCount)-\(Int($0.totalPkgWakeupsPerSec.rounded()))-\(Int(($0.otherCpuPercent ?? 0) * 10))-\(cpuList)-\(memList)-\(wkList)-\(runList)"
         } ?? "none") : ""
+        let powerSig = requiredGroups.contains(.power) ? (frame.snapshot.power.map {
+            let battPct = $0.batteryFraction.map { Int(($0 * 100).rounded()) } ?? -1
+            let healthPct = $0.batteryHealthFraction.map { Int(($0 * 100).rounded()) } ?? -1
+            let etaMin = $0.timeRemainingSeconds.map { Int(($0 / 60.0).rounded()) } ?? -1
+            let bw = $0.batteryWatts.map { Int(($0 * 10).rounded()) } ?? Int.min
+            let sw = $0.systemWatts.map { Int(($0 * 10).rounded()) } ?? -1
+            let aw = $0.adapterWatts.map { Int(($0 * 10).rounded()) } ?? -1
+            let locks = $0.sleepAssertions.map {
+                let ageBucket: Int
+                if let age = $0.ageSeconds {
+                    ageBucket = age < 60 ? Int(age.rounded(.down)) : (60 + Int(age / 60))
+                } else {
+                    ageBucket = -1
+                }
+                return "\($0.pid):\($0.scope.rawValue):\($0.assertionName):\(ageBucket)"
+            }.joined(separator: ",")
+            return "\($0.status.freshness.rawValue)-\($0.source.rawValue)-\($0.hasBattery)-\($0.isCharging)-\($0.isCharged)-\($0.isLowPowerMode)-\($0.thermalLevel.rawValue)-\(battPct)-\(healthPct)-\($0.cycleCount ?? -1)-\(etaMin)-\(bw)-\(sw)-\(aw)-\($0.assertionsAvailable)-\($0.totalSleepAssertionCount)-\(locks)"
+        } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
-        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(seriesSig)"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -778,12 +813,18 @@ final class DisplaySurfaceController {
                         renderTable(widget: w, slot: slot, frame: frame, panelAccent: eff.accent)
 
                     case .hazard(let w, let layer):
-                        if w.bind.first == .procSentinelState {
+                        switch w.bind.first {
+                        case .procSentinelState:
                             let state = frame.sentinelStateLabel
                             layer.isHidden = (state != "RUNAWAY" && state != "WAKEUPS")
-                        } else {
+                        case .powerThermalState:
+                            let state = frame.powerThermalStateLabel
+                            layer.isHidden = (state != "SERIOUS" && state != "CRITICAL")
+                        case .memoryPressure, nil:
                             let p = frame.snapshot.memory.pressure
                             layer.isHidden = (p != .warning && p != .critical)
+                        default:
+                            layer.isHidden = true
                         }
                     }
                 }
@@ -801,16 +842,27 @@ final class DisplaySurfaceController {
     ) {
         let primary = accentOverride ?? w.color
         let secondary = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11)
-        let style = w.kind == .trace ? .line : (w.style ?? .braille)
+        let style = w.style ?? (w.kind == .trace ? .line : .braille)
         let maxSamples = min(256, max(48, w.columns))
-        let isMirror = (style == .mirror && w.bind.count == 2)
+        let isSignedWatts = (w.bind.count == 1 && w.bind[0] == .powerWattsHistory)
+        let isSystemWatts = !isSignedWatts && w.bind.contains(.powerSystemWattsHistory)
+        let isWatts = isSignedWatts || isSystemWatts
+        let isMirror = (style == .mirror && w.bind.count == 2) || isSignedWatts
         let isRate = w.bind.contains(.networkRxHistory) || w.bind.contains(.networkTxHistory)
         let deadband = isRate ? 128.0 : 0.0
 
-        let rxSeries = w.bind.first.map { Array(frame.resolveSeries($0).suffix(maxSamples)) } ?? []
-        let txSeries = w.bind.count > 1 ? Array(frame.resolveSeries(w.bind[1]).suffix(maxSamples)) : []
+        let rxSeries: [Double]
+        let txSeries: [Double]
+        if isSignedWatts {
+            let signed = Array(frame.resolveSeries(.powerWattsHistory).suffix(maxSamples))
+            rxSeries = signed.map { max(0, $0) }
+            txSeries = signed.map { max(0, -$0) }
+        } else {
+            rxSeries = w.bind.first.map { Array(frame.resolveSeries($0).suffix(maxSamples)) } ?? []
+            txSeries = w.bind.count > 1 ? Array(frame.resolveSeries(w.bind[1]).suffix(maxSamples)) : []
+        }
         let maxV: Double
-        if isRate {
+        if isRate || isWatts {
             let peak = max(rxSeries.max() ?? 0, txSeries.max() ?? 0)
             maxV = axisState.scale.update(visiblePeak: peak, nowNs: frame.snapshot.monotonicNs)
         } else {
@@ -864,15 +916,29 @@ final class DisplaySurfaceController {
         }
 
         if let axisSlot {
-            let axisKey = (isMirror ? "m-" : "s-") + (isRate ? "net-\(Int(maxV))" : "pct")
-            if axisState.lastAxisKey != axisKey {
-                axisState.lastAxisKey = axisKey
+            let modeKey = isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isRate ? (isMirror ? "nm-\(Int(maxV))" : "ns-\(Int(maxV))") : (isMirror ? "pm" : "ps")))
+            if axisState.lastAxisKey != modeKey {
+                axisState.lastAxisKey = modeKey
                 let atlas = GlyphAtlasCache.shared.atlas(size: 9.5, scale: axisSlot.scale)
                 let muted = RGBA8(r: 130, g: 140, b: 158, a: 225)
                 let topLabel: String
                 let midLabel: String
                 let botLabel: String
-                if isMirror {
+                if isSignedWatts {
+                    topLabel = "+\(SteppedRateScale.shortWattLabel(maxV))"
+                    midLabel = "0W"
+                    botLabel = "-\(SteppedRateScale.shortWattLabel(maxV))"
+                } else if isSystemWatts {
+                    if isMirror {
+                        topLabel = SteppedRateScale.shortWattLabel(maxV)
+                        midLabel = "0W"
+                        botLabel = SteppedRateScale.shortWattLabel(maxV)
+                    } else {
+                        topLabel = SteppedRateScale.shortWattLabel(maxV)
+                        midLabel = SteppedRateScale.shortWattLabel(maxV * 0.5)
+                        botLabel = "0W"
+                    }
+                } else if isMirror {
                     topLabel = isRate ? "DN \(SteppedRateScale.shortLabel(maxV))" : "100%"
                     midLabel = "0"
                     botLabel = isRate ? "UP \(SteppedRateScale.shortLabel(maxV))" : "100%"
@@ -1120,9 +1186,11 @@ final class DisplaySurfaceController {
         let accent = w.secondaryColor ?? panelAccent
 
         let projected = TableProjector.project(widget: w, availableWidthPt: Double(slot.width) / Double(s), frame: frame)
-        let colGap = max(4, Int((6 * s).rounded()))
         let leftPad = max(2, Int((4 * s).rounded()))
         let usableW = max(1, slot.width - leftPad)
+        let desiredGap = max(4, Int((6 * s).rounded()))
+        let gapSlots = max(0, projected.columns.count - 1)
+        let colGap = gapSlots > 0 ? min(desiredGap, max(0, (usableW - projected.columns.count) / gapSlots)) : 0
         let colWidths = TableProjector.resolveColumnPixelWidths(columns: projected.columns, totalPx: usableW, gapPx: colGap, scale: Double(s))
         var colXs: [Int] = []
         var cursorX = leftPad
@@ -1159,11 +1227,14 @@ final class DisplaySurfaceController {
 
             if projected.rows.isEmpty {
                 if let msg = projected.statusMessage {
-                    if projected.statusTone == .ok && msg.hasPrefix("NOMINAL") {
-                        let pillW = "NOMINAL".count * pillAtlas.cellW + pillPadX * 2
+                    let okTag: String? = (projected.statusTone == .ok)
+                        ? (msg.hasPrefix("NOMINAL") ? "NOMINAL" : (msg.hasPrefix("CLEAR") ? "CLEAR" : nil))
+                        : nil
+                    if let okTag {
+                        let pillW = okTag.count * pillAtlas.cellW + pillPadX * 2
                         let py = bodyTop + max(0, (rowH - pillH) / 2)
-                        drawPill(text: "NOMINAL", tone: .ok, normalInk: normalInk, accent: accent, colX: leftPad, colW: pillW, align: .leading, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
-                        let rest = msg.dropFirst("NOMINAL".count).trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
+                        drawPill(text: okTag, tone: .ok, normalInk: normalInk, accent: accent, colX: leftPad, colW: pillW, align: .leading, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
+                        let rest = msg.dropFirst(okTag.count).trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
                         if !rest.isEmpty {
                             let rx = leftPad + pillW + max(6, Int(8 * s))
                             let ty = bodyTop + max(0, (rowH - atlas.cellH) / 2)

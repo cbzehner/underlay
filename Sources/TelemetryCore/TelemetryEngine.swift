@@ -4,6 +4,7 @@ public final class TelemetryEngine {
     private let probe: SystemProbe
     private let processSampler: ProcessSampler?
     private var lastProcesses: ProcessSnapshot?
+    private var lastPower: PowerSnapshot?
     private let maxGap: Double
     private let idleFloor: Double
     private var previousCPU: [CoreCPUTicks]?
@@ -12,16 +13,20 @@ public final class TelemetryEngine {
     public private(set) var memoryHistory: RingBuffer<Double>
     public private(set) var netRxHistory: RingBuffer<Double>
     public private(set) var netTxHistory: RingBuffer<Double>
+    public private(set) var powerWattsHistory: RingBuffer<Double>
+    public private(set) var powerSystemWattsHistory: RingBuffer<Double>
     public private(set) var lastSnapshot: TelemetrySnapshot?
     public init(probe: SystemProbe, historyCapacity: Int = 120, maxSampleGapSeconds: Double = 60, networkIdleFloorBytesPerSec: Double = 1024, processSampler: ProcessSampler? = nil) {
         precondition(maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && networkIdleFloorBytesPerSec.isFinite && networkIdleFloorBytesPerSec >= 0)
         self.probe = probe; self.processSampler = processSampler; maxGap = maxSampleGapSeconds; idleFloor = networkIdleFloorBytesPerSec
         cpuHistory = RingBuffer(capacity: historyCapacity); memoryHistory = RingBuffer(capacity: historyCapacity); netRxHistory = RingBuffer(capacity: historyCapacity); netTxHistory = RingBuffer(capacity: historyCapacity)
+        powerWattsHistory = RingBuffer(capacity: historyCapacity); powerSystemWattsHistory = RingBuffer(capacity: historyCapacity)
     }
     public func sample(at monotonicNs: UInt64, wallUnixSeconds: Double? = nil) -> TelemetrySnapshot {
         sample(at: monotonicNs, wallUnixSeconds: wallUnixSeconds, capabilities: [.coreFast, .perCore, .network])
     }
     public func resetProcessBaselines() { processSampler?.reset(); lastProcesses = nil }
+    public func resetPowerBaselines() { lastPower = nil }
     public func sample(
         at monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         capabilities: SampleCapabilities, isOnBattery: Bool = false
@@ -38,6 +43,29 @@ public final class TelemetryEngine {
            Double(monotonicNs - updated) / 1e9 > maxGap {
             cached.status.freshness = .stale
             processes = cached
+        }
+        if capabilities.contains(.power) {
+            if let rawPower = raw.power {
+                let snap = PowerProbeLogic.buildSnapshot(raw: rawPower, monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds)
+                lastPower = snap
+                if let w = snap.batteryWatts { powerWattsHistory.append(w) }
+                if let sw = snap.systemWatts { powerSystemWattsHistory.append(sw) }
+            } else {
+                lastPower = PowerSnapshot(
+                    source: .unknown, hasBattery: false, isCharging: false, isCharged: false, isLowPowerMode: false,
+                    thermalLevel: .nominal, sleepAssertions: [],
+                    status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: monotonicNs)
+                )
+            }
+        }
+        var power = lastPower
+        if !capabilities.contains(.power), var cached = power,
+           cached.status.freshness == .live,
+           let updated = cached.status.updatedMonotonicNs,
+           monotonicNs > updated,
+           Double(monotonicNs - updated) / 1e9 > maxGap {
+            cached.status.freshness = .stale
+            power = cached
         }
         let sampleCPU = capabilities.contains(.coreFast) || capabilities.contains(.perCore)
         let cpu: CPUSnapshot
@@ -102,7 +130,8 @@ public final class TelemetryEngine {
         let quantized = QuantizedTelemetry(cpuPercent: Int((cpu.totalBusy * 100).rounded()), memoryPercent: Int((memory.usedFraction * 100).rounded()), memoryPressure: memory.pressure, networkInterface: network.interfaceName, rxKBPerSec: kb(network.rxBytesPerSec), txKBPerSec: kb(network.txBytesPerSec))
         let snapshot = TelemetrySnapshot(
             monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds,
-            cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host, processes: processes
+            cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host,
+            processes: processes, power: power
         )
         lastSnapshot = snapshot
         return snapshot

@@ -316,7 +316,12 @@ public final class ProcessSampler {
             updatedMonotonicNs: monotonicNs,
             coverage: SampleCoverage(observedCount: rows.count, deniedCount: denied)
         )
-        previous = current; lastTime = monotonicNs; lastHostTicks = hostTicks
+        if rows.isEmpty {
+            previous.removeAll(); names.removeAll(); trackers.removeAll(); pathCache.removeAll()
+            lastTime = nil; lastHostTicks = nil
+        } else {
+            previous = current; lastTime = monotonicNs; lastHostTicks = hostTicks
+        }
         return ProcessSnapshot(
             topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline,
             runaways: runaways, topWakeups: topWakeups, totalPkgWakeupsPerSec: totalWakeups,

@@ -71,6 +71,9 @@ import Testing
         #expect(DarwinSystemProbe.monotonicContinuousNanoseconds() > 0)
         let fastOnly = probe.readSample(capabilities: [.coreFast])
         #expect(fastOnly.network == nil)
+        #expect(fastOnly.power == nil)
+        let withPower = probe.readSample(capabilities: [.coreFast, .power])
+        #expect(withPower.power != nil)
         let procProbe = DarwinProcessProbe()
         let me = getpid()
         #expect(procProbe.listPIDs().contains(me))
@@ -335,13 +338,110 @@ import Testing
         #expect(deniedSnap.status.freshness == .permissionDenied)
         #expect(deniedSnap.status.coverage == SampleCoverage(observedCount: 0, deniedCount: 2))
 
-        // Failed PID scan (0 observed, 0 denied) reports .unavailable even after a baseline scan.
-        let emptyTrace = ProcessTrace([[10: usage(100, 0)], [:]])
+        // Failed PID scan (0 observed, 0 denied) reports .unavailable and resets baseline so recovery starts clean.
+        let emptyTrace = ProcessTrace([[10: usage(100, 0)], [:], [10: usage(100, 2 * sec)]])
         let emptySampler = ProcessSampler(probe: emptyTrace, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 10, selfPid: 999_999)
-        _ = emptySampler.sample(at: 1 * sec, hostTicks: [])
+        _ = emptySampler.sample(at: 1 * sec, hostTicks: [tick(0, 0, 0)])
         emptyTrace.advance()
-        let failedSnap = emptySampler.sample(at: 2 * sec, hostTicks: [])
+        let failedSnap = emptySampler.sample(at: 2 * sec, hostTicks: [tick(50, 0, 50)])
         #expect(failedSnap.status.freshness == .unavailable)
         #expect(failedSnap.status.coverage == SampleCoverage(observedCount: 0, deniedCount: 0))
+        emptyTrace.advance()
+        let recoveredSnap = emptySampler.sample(at: 3 * sec, hostTicks: [tick(100, 0, 100)])
+        #expect(recoveredSnap.isBaseline)
+        #expect(recoveredSnap.status.freshness == .baseline)
+        #expect(recoveredSnap.otherCpuPercent == nil)
+        #expect(recoveredSnap.topCpu.first?.cpuPercent == 0)
+
+        // ProcessSnapshot.init infers .unavailable when 0 observed and 0 denied.
+        let inferredUnavail = ProcessSnapshot(topCpu: [], topMem: [], deniedCount: 0, otherCpuPercent: nil, isBaseline: false, observedCount: 0)
+        #expect(inferredUnavail.status.freshness == .unavailable)
+    }
+
+    @Test func powerThermalAssertionsHistoryAndStaleness() {
+        let sec: UInt64 = 1_000_000_000
+        let wall0 = 1_700_000_000.0
+        let rawBattery = RawPowerStats(
+            source: .battery, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+            batteryFraction: 0.64, batteryHealthFraction: 0.96, cycleCount: 101,
+            timeRemainingSeconds: 13_500, batteryWatts: -22.4, systemWatts: 22.4, adapterWatts: 0,
+            thermalLevel: .fair,
+            assertions: [
+                RawSleepAssertion(pid: 389, processName: "powerd", assertionType: "PreventUserIdleSystemSleep", assertionName: "Powerd - Prevent sleep while display is on", startUnixSeconds: wall0 - 300),
+                RawSleepAssertion(pid: 403, processName: "mds", assertionType: "BackgroundTask", assertionName: "mds.power", startUnixSeconds: wall0 - 600),
+                RawSleepAssertion(pid: 68659, processName: "WindowServer", assertionType: "UserIsActive", assertionName: "keyboard", startUnixSeconds: wall0 - 5),
+                RawSleepAssertion(pid: 69196, processName: "Amphetamine\t", assertionType: "PreventUserIdleSystemSleep", assertionName: "Keep\nAwake", startUnixSeconds: wall0 - 1200),
+                RawSleepAssertion(pid: 69196, processName: "Amphetamine", assertionType: "PreventUserIdleDisplaySleep", assertionName: "Keep Display On", startUnixSeconds: wall0 - 900),
+                RawSleepAssertion(pid: 69196, processName: "Amphetamine", assertionType: "PreventUserIdleDisplaySleep", assertionName: "Keep Display On", startUnixSeconds: wall0 - 1500),
+                RawSleepAssertion(pid: 500, processName: "backupd", assertionType: "PreventSystemSleep", assertionName: "Time Machine", startUnixSeconds: wall0 - 120),
+            ]
+        )
+        let rawCharging = RawPowerStats(
+            source: .ac, hasBattery: true, isCharging: true, isCharged: false, isLowPowerMode: true,
+            batteryFraction: 0.70, batteryHealthFraction: 0.96, cycleCount: 101,
+            timeRemainingSeconds: 3_600, batteryWatts: 34.5, systemWatts: 25.5, adapterWatts: 60.0,
+            thermalLevel: .serious, assertions: []
+        )
+        let rawDesktop = RawPowerStats(
+            source: .ac, hasBattery: false, isCharging: false, isCharged: false, isLowPowerMode: false,
+            batteryFraction: nil, batteryHealthFraction: nil, cycleCount: nil,
+            timeRemainingSeconds: nil, batteryWatts: nil, systemWatts: nil, adapterWatts: nil,
+            thermalLevel: .nominal, assertions: []
+        )
+        let trace = Trace([
+            RawSystemSample(cpuTicks: [tick(0, 0, 0)], perfLevels: [], memory: memory(), network: nil, power: rawBattery),
+            RawSystemSample(cpuTicks: [tick(10, 0, 90)], perfLevels: [], memory: memory(), network: nil, power: rawCharging),
+            RawSystemSample(cpuTicks: [tick(20, 0, 180)], perfLevels: [], memory: memory(), network: nil, power: rawDesktop),
+            RawSystemSample(cpuTicks: [tick(30, 0, 270)], perfLevels: [], memory: memory(), network: nil, power: nil),
+        ])
+        let engine = TelemetryEngine(probe: trace, historyCapacity: 8, maxSampleGapSeconds: 10)
+
+        let s0 = engine.sample(at: 1 * sec, wallUnixSeconds: wall0, capabilities: [.coreFast, .power])
+        let p0 = s0.power!
+        #expect(p0.status.freshness == .live)
+        #expect(p0.batteryWatts == -22.4 && p0.systemWatts == 22.4)
+        #expect(p0.thermalLevel == .fair)
+        // Implicit powerd, BackgroundTask, UserIsActive filtered; duplicate display assertion deduped keeping longest age (1500s).
+        #expect(p0.sleepAssertions.count == 3)
+        #expect(p0.sleepAssertions[0].scope == .hardSystem && p0.sleepAssertions[0].processName == "backupd")
+        #expect(p0.sleepAssertions[1].scope == .display && p0.sleepAssertions[1].ageSeconds == 1500)
+        #expect(p0.sleepAssertions[2].scope == .system && p0.sleepAssertions[2].processName == "Amphetamine" && p0.sleepAssertions[2].assertionName == "Keep Awake")
+
+        let s1 = engine.sample(at: 3 * sec, wallUnixSeconds: wall0 + 2, capabilities: [.coreFast, .power])
+        #expect(s1.power?.batteryWatts == 34.5 && s1.power?.isCharging == true && s1.power?.isLowPowerMode == true)
+        #expect(engine.powerWattsHistory.orderedElements() == [-22.4, 34.5])
+        #expect(engine.powerSystemWattsHistory.orderedElements() == [22.4, 25.5])
+
+        // Desktop Mac with no battery keeps status .live without appending bogus zeros to watts history.
+        let s2 = engine.sample(at: 5 * sec, wallUnixSeconds: wall0 + 4, capabilities: [.coreFast, .power])
+        #expect(s2.power?.status.freshness == .live && s2.power?.hasBattery == false && s2.power?.batteryWatts == nil)
+        #expect(engine.powerWattsHistory.count == 2)
+
+        // Omitting .power past maxSampleGapSeconds marks cached power stale.
+        let s3 = engine.sample(at: 25 * sec, wallUnixSeconds: wall0 + 24, capabilities: [.coreFast])
+        #expect(s3.power?.status.freshness == .stale)
+
+        engine.resetPowerBaselines()
+        let s4 = engine.sample(at: 26 * sec, wallUnixSeconds: wall0 + 25, capabilities: [.coreFast])
+        #expect(s4.power == nil)
+
+        // Failed assertion query preserves unavailable state while keeping thermal/battery live.
+        let failedAssertRaw = RawPowerStats(
+            source: .battery, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+            batteryFraction: 0.5, thermalLevel: .nominal, assertions: nil
+        )
+        let failedSnap = PowerProbeLogic.buildSnapshot(raw: failedAssertRaw, monotonicNs: 30 * sec, wallUnixSeconds: wall0)
+        #expect(failedSnap.status.freshness == .live && !failedSnap.assertionsAvailable && failedSnap.sleepAssertions.isEmpty)
+
+        // Total assertion count is preserved before 32-row display truncation.
+        let manyAssertions = (1...35).map { i in
+            RawSleepAssertion(pid: Int32(1000 + i), processName: "worker\(i)", assertionType: "PreventUserIdleSystemSleep", assertionName: "Job \(i)", startUnixSeconds: wall0 - Double(i))
+        }
+        let manyRaw = RawPowerStats(
+            source: .ac, hasBattery: true, isCharging: false, isCharged: true, isLowPowerMode: false,
+            thermalLevel: .nominal, assertions: manyAssertions
+        )
+        let manySnap = PowerProbeLogic.buildSnapshot(raw: manyRaw, monotonicNs: 31 * sec, wallUnixSeconds: wall0)
+        #expect(manySnap.assertionsAvailable && manySnap.sleepAssertions.count == 32 && manySnap.totalSleepAssertionCount == 35)
     }
 }

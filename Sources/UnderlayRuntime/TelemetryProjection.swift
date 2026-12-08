@@ -25,17 +25,20 @@ public func formatRunawayTag(_ row: ProcessRow) -> String {
 public struct TelemetryFrame: Sendable {
     public let snapshot: TelemetrySnapshot
     public let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
+    public let powerWattsHistory, powerSystemWattsHistory: [Double]
     public let packError: String?
     public let ignoredProcessKeys: Set<ProcessKey>
 
     public init(
         snapshot: TelemetrySnapshot,
         cpuHistory: [Double], memoryHistory: [Double], netRxHistory: [Double], netTxHistory: [Double],
+        powerWattsHistory: [Double] = [], powerSystemWattsHistory: [Double] = [],
         packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
     ) {
         self.snapshot = snapshot
         self.cpuHistory = cpuHistory; self.memoryHistory = memoryHistory
         self.netRxHistory = netRxHistory; self.netTxHistory = netTxHistory
+        self.powerWattsHistory = powerWattsHistory; self.powerSystemWattsHistory = powerSystemWattsHistory
         self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
     }
 
@@ -64,6 +67,30 @@ public struct TelemetryFrame: Sendable {
             }
             return "NOMINAL"
         }
+    }
+
+    public var powerThermalStateLabel: String {
+        guard let p = snapshot.power, p.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return p.thermalLevel.label.uppercased()
+    }
+
+    public var powerChargeStateLabel: String {
+        guard let p = snapshot.power, p.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        if !p.hasBattery { return p.source == .ac ? "AC" : "UNAVAILABLE" }
+        if p.isCharging { return "CHARGING" }
+        if p.source == .battery || p.source == .ups { return "DISCHARGING" }
+        if p.isCharged { return "CHARGED" }
+        return "AC"
+    }
+
+    public var powerSourceLabel: String {
+        guard let p = snapshot.power, p.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return p.source.label.uppercased()
+    }
+
+    public var powerLowPowerModeLabel: String {
+        guard let p = snapshot.power, p.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return p.isLowPowerMode ? "ON" : "OFF"
     }
 
     public func resolveMetric(_ id: MetricID) -> MetricValue {
@@ -98,6 +125,38 @@ public struct TelemetryFrame: Sendable {
         case .procDeniedCount:
             guard let procs = s.processes else { return .unavailable }
             return .number(Double(procs.deniedCount))
+        case .powerBatteryFraction:
+            guard let p = s.power, p.status.freshness != .unavailable, let f = p.batteryFraction else { return .unavailable }
+            return .number(f)
+        case .powerBatteryHealth:
+            guard let p = s.power, p.status.freshness != .unavailable, let h = p.batteryHealthFraction else { return .unavailable }
+            return .number(h)
+        case .powerCycleCount:
+            guard let p = s.power, p.status.freshness != .unavailable, let c = p.cycleCount else { return .unavailable }
+            return .number(Double(c))
+        case .powerTimeRemainingSec:
+            guard let p = s.power, p.status.freshness != .unavailable, let eta = p.timeRemainingSeconds else { return .unavailable }
+            return .number(eta)
+        case .powerWatts:
+            guard let p = s.power, p.status.freshness != .unavailable, let w = p.batteryWatts else { return .unavailable }
+            return .number(w)
+        case .powerSystemWatts:
+            guard let p = s.power, p.status.freshness != .unavailable, let sw = p.systemWatts else { return .unavailable }
+            return .number(sw)
+        case .powerAdapterWatts:
+            guard let p = s.power, p.status.freshness != .unavailable, let aw = p.adapterWatts else { return .unavailable }
+            return .number(aw)
+        case .powerSleepLockCount:
+            guard let p = s.power, p.status.freshness != .unavailable, p.assertionsAvailable else { return .unavailable }
+            return .number(Double(p.totalSleepAssertionCount))
+        case .powerSource:
+            return .state(powerSourceLabel)
+        case .powerChargeState:
+            return .state(powerChargeStateLabel)
+        case .powerThermalState:
+            return .state(powerThermalStateLabel)
+        case .powerLowPowerMode:
+            return .state(powerLowPowerModeLabel)
         default:
             return .unavailable
         }
@@ -109,6 +168,8 @@ public struct TelemetryFrame: Sendable {
         case .memoryHistory: return memoryHistory
         case .networkRxHistory: return netRxHistory
         case .networkTxHistory: return netTxHistory
+        case .powerWattsHistory: return powerWattsHistory
+        case .powerSystemWattsHistory: return powerSystemWattsHistory
         default: return []
         }
     }
@@ -209,14 +270,36 @@ public enum TableProjector {
                     TableColumnSpec(field: .wakeups, label: "WKUP", align: .trailing, width: .pt(56)),
                 ]
             }
+        case .powerSleepAssertions:
+            if availableWidthPt >= 320 {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .assertionType, label: "LOCK", kind: .pill, align: .leading, width: .pt(80)),
+                    TableColumnSpec(field: .reason, label: "REASON", align: .leading, width: .fr(1.2)),
+                    TableColumnSpec(field: .age, label: "HELD", align: .trailing, width: .pt(48)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .assertionType, label: "LOCK", kind: .pill, align: .leading, width: .pt(76)),
+                    TableColumnSpec(field: .age, label: "HELD", align: .trailing, width: .pt(46)),
+                ]
+            }
         }
     }
 
     public static func resolveColumnPixelWidths(columns: [TableColumnSpec], totalPx: Int, gapPx: Int, scale: Double) -> [Int] {
         guard !columns.isEmpty else { return [] }
+        guard totalPx > 0 else { return Array(repeating: 0, count: columns.count) }
         let safeScale = (scale.isFinite && scale > 0) ? scale : 1.0
-        let totalGap = max(0, gapPx) * max(0, columns.count - 1)
-        let usableInt = max(columns.count, totalPx - totalGap)
+        let gapSlots = max(0, columns.count - 1)
+        let effectiveGap = gapSlots > 0 ? min(max(0, gapPx), max(0, (totalPx - columns.count) / gapSlots)) : 0
+        let totalGap = effectiveGap * gapSlots
+        let usableInt = max(0, totalPx - totalGap)
+        guard usableInt >= columns.count else {
+            // Ultra-narrow fallback: distribute at most totalPx across columns (1px each until exhausted).
+            return (0..<columns.count).map { $0 < totalPx ? 1 : 0 }
+        }
         let usable = Double(usableInt)
 
         var fixedTotal = 0.0
@@ -285,6 +368,11 @@ public enum TableProjector {
         let collection = widget.bind.first?.collectionID ?? .procTopCpu
         let columns = widget.tableColumns ?? defaultColumns(for: collection, availableWidthPt: availableWidthPt)
         let prefix = widget.prefix ?? ""
+
+        if collection == .powerSleepAssertions {
+            return projectSleepAssertions(widget: widget, columns: columns, prefix: prefix, frame: frame)
+        }
+
         let coreCount = Double(frame.logicalCoreCount)
 
         guard let procs = frame.snapshot.processes else {
@@ -327,6 +415,8 @@ public enum TableProjector {
             for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
             for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
             ordered = Array(combined.prefix(rowBudget))
+        case .powerSleepAssertions:
+            ordered = []
         }
 
         var projectedRows: [ProjectedTableRow] = []
@@ -368,6 +458,8 @@ public enum TableProjector {
                     let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
                     let text = hot >= 1 ? formatShortDuration(hot) : "--"
                     return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
+                case .assertionType, .reason, .age:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
             projectedRows.append(ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: inlineBadge, isMuted: false))
@@ -405,6 +497,66 @@ public enum TableProjector {
         }
 
         let staleNote: String? = isStale ? "\(prefix)Stale process snapshot" : nil
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
+    }
+
+    private static func projectSleepAssertions(
+        widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
+    ) -> ProjectedTable {
+        guard let power = frame.snapshot.power else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for power telemetry...", statusTone: .muted)
+        }
+        if power.status.freshness == .unavailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Power telemetry unavailable", statusTone: .warning)
+        }
+        if !power.assertionsAvailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Sleep assertions unavailable", statusTone: .warning)
+        }
+        let isStale = power.status.freshness == .stale
+        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        let rows = Array(power.sleepAssertions.prefix(rowBudget))
+
+        if rows.isEmpty {
+            if isStale {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale power snapshot", statusTone: .warning)
+            }
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No active sleep locks", statusTone: .ok)
+        }
+
+        let projectedRows: [ProjectedTableRow] = rows.map { row in
+            let scopeTone: TableTone
+            let highlightTone: TableTone?
+            switch row.scope {
+            case .hardSystem:
+                scopeTone = .critical; highlightTone = .critical
+            case .display:
+                scopeTone = .warning; highlightTone = .warning
+            case .system:
+                scopeTone = .accent; highlightTone = nil
+            case .disk:
+                scopeTone = .muted; highlightTone = nil
+            }
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .name:
+                    return ProjectedTableCell(text: "\(prefix)\(row.processName)", kind: col.kind, align: col.align, tone: .neutral)
+                case .pid:
+                    return ProjectedTableCell(text: String(row.pid), kind: col.kind, align: col.align, tone: .muted)
+                case .assertionType:
+                    return ProjectedTableCell(text: row.scope.pillLabel, kind: col.kind, align: col.align, tone: scopeTone)
+                case .reason:
+                    return ProjectedTableCell(text: row.assertionName, kind: col.kind, align: col.align, tone: .muted)
+                case .age:
+                    let text = row.ageSeconds.map(formatShortDuration) ?? "--"
+                    return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: .muted)
+                default:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                }
+            }
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: false)
+        }
+
+        let staleNote: String? = isStale ? "\(prefix)Stale power snapshot" : nil
         return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
     }
 }
