@@ -2,37 +2,50 @@ import AppKit
 import Darwin
 import Foundation
 import IOKit.ps
-import UnderlayRuntime
 import TelemetryCore
+import UnderlayRuntime
 
 struct CLIOptions {
     var configURL = UnderlayConfig.defaultConfigURL()
-    var layout: DisplayLayout?
+    var assignmentOverride: DisplayAssignment?
     var duration: Double?
     var json = false
     static let help = """
-    Usage: Underlay [--config PATH] [--layout off|horizon|canvas] [--duration-s SECONDS] [--json] [--help]
+    Usage: Underlay [--config PATH] [--pack ID] [--mode full|compact] [--layout off|horizon|canvas] [--duration-s SECONDS] [--json] [--help]
     """
     init(arguments: [String]) {
+        var packID: String?
+        var packMode: PackMode?
         var index = 1
         while index < arguments.count {
             let argument = arguments[index]
             switch argument {
             case "--json": json = true
-            case "--config", "--layout", "--duration-s":
+            case "--config", "--layout", "--pack", "--mode", "--duration-s":
                 guard index + 1 < arguments.count else { fputs("Missing value for \(argument)\n", stderr); exit(2) }
                 index += 1
                 let value = arguments[index]
                 switch argument {
                 case "--config": configURL = URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
                 case "--layout":
-                    guard let parsed = DisplayLayout(rawValue: value) else { fputs("Invalid layout\n", stderr); exit(2) }; layout = parsed
+                    guard let parsed = DisplayAssignment.parse(value) else { fputs("Invalid layout\n", stderr); exit(2) }
+                    assignmentOverride = parsed
+                case "--pack": packID = value.lowercased()
+                case "--mode":
+                    guard let parsed = PackMode(rawValue: value.lowercased()) else { fputs("Invalid mode\n", stderr); exit(2) }
+                    packMode = parsed
                 default:
-                    guard let parsed = Double(value), parsed.isFinite, parsed >= 0 else { fputs("Invalid duration\n", stderr); exit(2) }; duration = parsed
+                    guard let parsed = Double(value), parsed.isFinite, parsed >= 0 else { fputs("Invalid duration\n", stderr); exit(2) }
+                    duration = parsed
                 }
             default: fputs("Unknown option: \(argument)\n", stderr); exit(2)
             }
             index += 1
+        }
+        if let packID {
+            assignmentOverride = .pack(id: packID, mode: packMode ?? .full)
+        } else if let packMode {
+            assignmentOverride = .pack(id: "ricer", mode: packMode)
         }
     }
 }
@@ -41,10 +54,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let options: CLIOptions
     let configURL: URL
     var config: UnderlayConfig
-    var layoutOverride: DisplayLayout?
+    var assignmentOverride: DisplayAssignment?
     var state = RuntimeState()
     let tickQueue = DispatchQueue(label: "com.cbzehner.underlay.tick", qos: .utility)
     let engine: TelemetryEngine
+    let packStore: PackStore
     var watcher: ConfigDirectoryWatcher?
     var controllers: [DisplaySurfaceController] = []
     var renderedDisplayIDs: Set<CGDirectDisplayID> = []
@@ -60,14 +74,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let started = ProcessInfo.processInfo.systemUptime
     var lastCPU: (time: Double, cpu: Double)?
     var generation = 0
+    var bootFallbackTriggered = false
+    var sentinelTicksRemaining = 0
+    private let capLock = NSLock()
+    private var _activeCapabilities: SampleCapabilities = [.coreFast, .perCore, .network]
+
+    private func getActiveCapabilities() -> SampleCapabilities {
+        capLock.lock(); defer { capLock.unlock() }
+        return _activeCapabilities
+    }
+    private func setActiveCapabilities(_ caps: SampleCapabilities) -> SampleCapabilities {
+        capLock.lock(); defer { capLock.unlock() }
+        let old = _activeCapabilities
+        _activeCapabilities = caps
+        return old
+    }
 
     init(options: CLIOptions) {
-        self.options = options; configURL = options.configURL; layoutOverride = options.layout
-        let config = UnderlayConfig.load(from: options.configURL)
-        self.config = config
-        engine = TelemetryEngine(probe: DarwinSystemProbe(), maxSampleGapSeconds: max(300, Double(max(config.intervalAcMs, config.intervalBatteryMs)) / 1000 * 2.5))
+        self.options = options
+        self.configURL = options.configURL
+        self.assignmentOverride = options.assignmentOverride
+        let loaded = UnderlayConfig.load(from: options.configURL)
+        self.config = loaded
+        let packsDir = UnderlayConfig.defaultPacksDirectoryURL(configURL: options.configURL)
+        let store = PackStore(packsDirectory: packsDir, sentinelDirectory: options.configURL.deletingLastPathComponent())
+        self.packStore = store
+        if store.hadUncleanUserPackBoot() {
+            self.bootFallbackTriggered = true
+            store.clearLoadingSentinel()
+        }
+        let tb = DarwinProcessProbe.timebase()
+        let gap = max(300, Double(max(loaded.intervalAcMs, loaded.intervalBatteryMs)) / 1000 * 2.5)
+        let procSampler = ProcessSampler(probe: DarwinProcessProbe(), timebaseNumer: tb.numer, timebaseDenom: tb.denom, maxSampleGapSeconds: gap, topLimit: 16)
+        self.engine = TelemetryEngine(probe: DarwinSystemProbe(), historyCapacity: 256, maxSampleGapSeconds: gap, processSampler: procSampler)
         super.init()
     }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
@@ -76,6 +118,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         image.isTemplate = true; item.button?.image = image; menu.delegate = self; item.menu = menu; statusItem = item
+
         state.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         state.isOnBattery = readIsOnBattery()
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -84,6 +127,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue().updatePower()
         }, context)?.takeRetainedValue()
         if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .defaultMode) }
+
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
@@ -94,21 +138,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.addObserver(self, selector: #selector(powerModeChanged), name: .NSProcessInfoPowerStateDidChange, object: nil)
         center.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(occlusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        watcher = ConfigDirectoryWatcher(configURL: configURL) { [weak self] config in
+        watcher = ConfigDirectoryWatcher(configURL: configURL) { [weak self] next in
             DispatchQueue.main.async {
-                guard let self, config != self.config else { return }
-                let needsRebuild = config.builtInLayout != self.config.builtInLayout || config.externalLayout != self.config.externalLayout || config.displayLayouts != self.config.displayLayouts || config.hideInScreenCapture != self.config.hideInScreenCapture
-                self.config = config
+                guard let self, next != self.config else { return }
+                let needsRebuild = next.builtInAssignment != self.config.builtInAssignment
+                    || next.externalAssignment != self.config.externalAssignment
+                    || next.displayAssignments != self.config.displayAssignments
+                    || next.hideInScreenCapture != self.config.hideInScreenCapture
+                self.config = next
                 if needsRebuild { self.rebuildDisplays() } else { self.reschedule() }
             }
         }
         watcher?.start()
+        packStore.startWatching { [weak self] in
+            DispatchQueue.main.async { self?.rebuildDisplays() }
+        }
         rebuildDisplays()
-        if let duration = options.duration { DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in self?.quit() } }
+        if let duration = options.duration {
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in self?.quit() }
+        }
     }
+
     func applicationWillTerminate(_ notification: Notification) {
-        timer?.cancel(); timer = nil; watcher?.stop()
+        timer?.cancel(); timer = nil
+        watcher?.stop(); packStore.stopWatching()
+        packStore.clearLoadingSentinel()
         if let powerSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSource, .defaultMode)
             CFRunLoopSourceInvalidate(powerSource)
@@ -118,20 +174,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.removeObserver(self)
         controllers.forEach { $0.teardown() }
     }
+
     func readIsOnBattery() -> Bool {
-        if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(), let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() {
+        if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() {
             return (source as String) == kIOPSBatteryPowerValue
         }
         return state.isOnBattery
     }
-    func updatePower() {
-        state.isOnBattery = readIsOnBattery()
-        reschedule()
-    }
+    func updatePower() { state.isOnBattery = readIsOnBattery(); reschedule() }
     @objc func sleeping() { state.isSleeping = true; reschedule() }
-    @objc func waking() { state.isSleeping = false; reschedule() }
+    @objc func waking() { state.isSleeping = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }; reschedule() }
     @objc func locked() { state.isScreenLocked = true; reschedule() }
-    @objc func unlocked() { state.isScreenLocked = false; reschedule() }
+    @objc func unlocked() { state.isScreenLocked = false; tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }; reschedule() }
     @objc func powerModeChanged() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -147,93 +202,234 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func occlusionChanged(_ note: Notification) {
         guard let window = note.object as? NSWindow, controllers.contains(where: { $0.window === window }) else { return }
         state.allSurfacesOccluded = !controllers.isEmpty && controllers.allSatisfy(\.isOccluded)
+        updateActiveCapabilities()
         reschedule()
-        if !state.allSurfacesOccluded, let frame = lastFrame, let controller = controllers.first(where: { $0.window === window && !$0.isOccluded }) { record(controller.render(frame: frame, force: true), for: controller) }
+        if !state.allSurfacesOccluded, let frame = lastFrame,
+           let controller = controllers.first(where: { $0.window === window && !$0.isOccluded }) {
+            record(controller.render(frame: frame, force: true), for: controller)
+        }
     }
+
+    private func updateActiveCapabilities() {
+        var caps: SampleCapabilities = [.coreFast]
+        for c in controllers where !c.isOccluded {
+            let g = c.requiredGroups
+            if g.contains(.perCore) { caps.insert(.perCore) }
+            if g.contains(.network) { caps.insert(.network) }
+            if g.contains(.processes) { caps.insert(.processes) }
+        }
+        let prev = setActiveCapabilities(caps)
+        if prev.contains(.processes) && !caps.contains(.processes) {
+            tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }
+        }
+    }
+
     func rebuildDisplays() {
         controllers.forEach { $0.teardown() }; controllers.removeAll()
+        var loadedAnyUserPack = false
         if !state.isHidden {
             for screen in NSScreen.screens {
                 guard let identity = DisplayIdentity(screen: screen) else { continue }
-                let layout = layoutOverride ?? config.resolveLayout(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
-                if let controller = DisplaySurfaceController(screen: screen, layout: layout, hideInScreenCapture: config.hideInScreenCapture) { controllers.append(controller) }
+                let assignment = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
+                guard case .pack(let packID, let mode) = assignment else { continue }
+                let desc = bootFallbackTriggered ? nil : packStore.pack(id: packID)
+                let resolvedPack: CompiledPack
+                if let desc {
+                    if desc.isUserPack {
+                        packStore.markLoadingUserPack()
+                        loadedAnyUserPack = true
+                    }
+                    resolvedPack = desc.pack
+                } else {
+                    resolvedPack = packStore.fallbackPack
+                }
+                if let controller = DisplaySurfaceController(screen: screen, pack: resolvedPack, mode: mode, hideInScreenCapture: config.hideInScreenCapture) {
+                    controllers.append(controller)
+                } else if let fallback = DisplaySurfaceController(screen: screen, pack: packStore.fallbackPack, mode: mode, hideInScreenCapture: config.hideInScreenCapture) {
+                    controllers.append(fallback)
+                }
             }
         }
+        if loadedAnyUserPack { sentinelTicksRemaining = 2 } else { sentinelTicksRemaining = 0; packStore.clearLoadingSentinel() }
         state.hasActiveDisplays = !controllers.isEmpty
         state.allSurfacesOccluded = !controllers.isEmpty && controllers.allSatisfy(\.isOccluded)
-        if let frame = lastFrame { for controller in controllers { record(controller.render(frame: frame, force: true), for: controller) } }
+        updateActiveCapabilities()
+        if let frame = lastFrame {
+            for controller in controllers { record(controller.render(frame: frame, force: true), for: controller) }
+        }
         reschedule()
     }
+
     func reschedule() {
         let next = PowerPolicy.decide(state: state, config: config)
         guard next != decision else { return }
         decision = next; generation += 1
         timer?.cancel(); timer = nil
         guard case let .active(interval, leeway) = next else { return }
-        let generation = generation
+        let gen = generation
+        let onBattery = state.isOnBattery
+        var tickIndex = 0
         let timer = DispatchSource.makeTimerSource(queue: tickQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(interval), leeway: .milliseconds(leeway))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let snapshot = self.engine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds())
-            let frame = RenderFrame(snapshot: snapshot, cpuHistory: self.engine.cpuHistory.orderedElements(), memoryHistory: self.engine.memoryHistory.orderedElements(), netRxHistory: self.engine.netRxHistory.orderedElements(), netTxHistory: self.engine.netTxHistory.orderedElements())
+            var caps = self.getActiveCapabilities()
+            // Run ProcessSampler on first two ticks (baseline + first delta) then every 2nd tick on AC (4s) or every tick on battery (15s).
+            let procMod = onBattery ? 1 : 2
+            let runProcNow = caps.contains(.processes) && (tickIndex < 2 || tickIndex % procMod == 0)
+            if !runProcNow { caps.remove(.processes) }
+            tickIndex += 1
+
+            let snapshot = self.engine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds(), capabilities: caps)
+            let frame = RenderFrame(
+                snapshot: snapshot,
+                cpuHistory: self.engine.cpuHistory.orderedElements(),
+                memoryHistory: self.engine.memoryHistory.orderedElements(),
+                netRxHistory: self.engine.netRxHistory.orderedElements(),
+                netTxHistory: self.engine.netTxHistory.orderedElements(),
+                packError: self.packStore.lastErrorSummary()
+            )
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == generation else { return }
+                guard let self, self.generation == gen else { return }
                 self.lastFrame = frame; self.ticks += 1
-                for controller in self.controllers where !controller.isOccluded { self.record(controller.render(frame: frame), for: controller) }
+                if self.sentinelTicksRemaining > 0 {
+                    self.sentinelTicksRemaining -= 1
+                    if self.sentinelTicksRemaining == 0 { self.packStore.clearLoadingSentinel() }
+                }
+                for controller in self.controllers where !controller.isOccluded {
+                    self.record(controller.render(frame: frame), for: controller)
+                }
             }
         }
         self.timer = timer; timer.resume()
     }
+
     func record(_ duration: Double?, for controller: DisplaySurfaceController) {
         guard let duration else { skipped += 1; return }
         renderedDisplayIDs.insert(controller.identity.displayID)
         blits += 1; if renderTimes.count < 10_000 { renderTimes.append(duration) }
     }
+
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
         add(state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden))
         let status: String
         if case let .paused(reason) = PowerPolicy.decide(state: state, config: config) { status = reason.label }
-        else if let q = lastFrame?.snapshot.quantized { status = "CPU \(q.cpuPercent)% · MEM \(q.memoryPercent)%" }
+        else if let q = lastFrame?.snapshot.quantized { status = "CPU \(q.cpuPercent)% · MEM \(q.memoryPercent)% (\(q.memoryPressure.label))" }
         else { status = "Waiting for telemetry" }
         add(status, nil)
         let impact = selfImpact(sinceLaunch: false)
         add(String(format: "Self: %.1f MiB · %.1f%% CPU", impact.0, impact.1), nil)
+        if let err = packStore.lastErrorSummary() {
+            add("⚠ Pack Error: \(err.prefix(64))", nil)
+        }
+        if bootFallbackTriggered {
+            add("Recovered to built-in Ricer after unclean exit", nil)
+        }
         menu.addItem(.separator())
+
+        let descriptors = packStore.allDescriptors()
         for screen in NSScreen.screens {
             guard let identity = DisplayIdentity(screen: screen) else { continue }
             let item = NSMenuItem(title: identity.name, action: nil, keyEquivalent: "")
             let submenu = NSMenu(title: identity.name)
-            let selected = layoutOverride ?? config.resolveLayout(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
-            for layout in DisplayLayout.allCases {
-                let option = NSMenuItem(title: layout.label, action: #selector(selectLayout(_:)), keyEquivalent: "")
-                option.target = self; option.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", layout.rawValue]; option.state = selected == layout ? .on : .off
-                submenu.addItem(option)
+            let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
+
+            for desc in descriptors {
+                let packItem = NSMenuItem(title: desc.isUserPack ? "\(desc.name) (User)" : desc.name, action: nil, keyEquivalent: "")
+                let modeMenu = NSMenu(title: desc.name)
+                for mode in PackMode.allCases {
+                    let choice = NSMenuItem(title: mode.label, action: #selector(selectAssignment(_:)), keyEquivalent: "")
+                    choice.target = self
+                    choice.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(mode.rawValue)"]
+                    choice.state = (current == .pack(id: desc.id, mode: mode)) ? .on : .off
+                    modeMenu.addItem(choice)
+                }
+                if case .pack(let curID, _) = current, curID == desc.id { packItem.state = .mixed }
+                packItem.submenu = modeMenu
+                submenu.addItem(packItem)
             }
+            submenu.addItem(.separator())
+            let offItem = NSMenuItem(title: "Off", action: #selector(selectAssignment(_:)), keyEquivalent: "")
+            offItem.target = self
+            offItem.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "off"]
+            offItem.state = (current == .off) ? .on : .off
+            submenu.addItem(offItem)
+
             item.submenu = submenu; menu.addItem(item)
         }
+
+        menu.addItem(.separator())
+        add("Duplicate & Edit Current Pack…", #selector(duplicateCurrentPack))
+        add("Open Packs Folder…", #selector(openPacksFolder))
+        add("Restore Built-in Default (Ricer)", #selector(restoreDefaultPack))
         menu.addItem(.separator())
         add("Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
         add("Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
         add("Open Config File…", #selector(openConfig))
-        menu.addItem(.separator()); add("Quit Underlay", #selector(quit), key: "q")
+        menu.addItem(.separator())
+        add("Quit Underlay", #selector(quit), key: "q")
     }
+
     func add(_ title: String, _ action: Selector?, checked: Bool = false, key: String = "", toolTip: String? = nil) {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key); item.target = self; item.isEnabled = action != nil; item.state = checked ? .on : .off; item.toolTip = toolTip; menu.addItem(item)
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self; item.isEnabled = action != nil; item.state = checked ? .on : .off; item.toolTip = toolTip
+        menu.addItem(item)
     }
+
     func save() { do { try config.saveAtomically(to: configURL) } catch { NSLog("Cannot save Underlay config: %@", error.localizedDescription) } }
-    @objc func selectLayout(_ sender: NSMenuItem) {
-        guard let values = sender.representedObject as? [String], values.count == 3, let layout = DisplayLayout(rawValue: values[2]) else { return }
-        layoutOverride = nil
-        if !values[0].isEmpty { config.setLayout(layout, forDisplayUUID: values[0]) }
-        else if values[1] == "1" { config.builtInLayout = layout } else { config.externalLayout = layout }
+
+    @objc func selectAssignment(_ sender: NSMenuItem) {
+        guard let values = sender.representedObject as? [String], values.count == 3,
+              let parsed = DisplayAssignment.parse(values[2]) else { return }
+        assignmentOverride = nil; bootFallbackTriggered = false
+        if !values[0].isEmpty { config.setAssignment(parsed, forDisplayUUID: values[0]) }
+        else if values[1] == "1" { config.builtInAssignment = parsed }
+        else { config.externalAssignment = parsed }
         save(); rebuildDisplays()
     }
+
+    @objc func duplicateCurrentPack() {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let identity = screen.flatMap { DisplayIdentity(screen: $0) }
+        let matched = identity.flatMap { id in controllers.first { $0.identity.displayID == id.displayID } } ?? controllers.first
+        let activeID = matched?.pack.id ?? "ricer"
+        let activeMode = matched?.mode ?? .full
+        do {
+            let (newID, url) = try packStore.duplicatePack(id: activeID)
+            assignmentOverride = nil; bootFallbackTriggered = false
+            if let identity {
+                if let uuid = identity.uuid { config.setAssignment(.pack(id: newID, mode: activeMode), forDisplayUUID: uuid) }
+                else if identity.isBuiltIn { config.builtInAssignment = .pack(id: newID, mode: activeMode) }
+                else { config.externalAssignment = .pack(id: newID, mode: activeMode) }
+                save()
+            }
+            rebuildDisplays()
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            NSWorkspace.shared.open(url)
+        } catch {
+            NSLog("Cannot duplicate Underlay pack: %@", error.localizedDescription)
+        }
+    }
+
+    @objc func openPacksFolder() {
+        try? FileManager.default.createDirectory(at: packStore.packsDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(packStore.packsDirectory)
+    }
+
+    @objc func restoreDefaultPack() {
+        assignmentOverride = nil; bootFallbackTriggered = false
+        config.builtInAssignment = .pack(id: "ricer", mode: .full)
+        config.externalAssignment = .pack(id: "ricer", mode: .full)
+        config.displayAssignments.removeAll()
+        save(); rebuildDisplays()
+    }
+
     @objc func toggleHidden() { state.isHidden.toggle(); rebuildDisplays() }
     @objc func toggleLowPower() { config.pauseOnLowPower.toggle(); save(); reschedule() }
     @objc func toggleCapture() { config.hideInScreenCapture.toggle(); save(); rebuildDisplays() }
     @objc func openConfig() { if !FileManager.default.fileExists(atPath: configURL.path) { save() }; NSWorkspace.shared.open(configURL) }
+
     func selfImpact(sinceLaunch: Bool = false) -> (Double, Double) {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
@@ -250,13 +446,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !sinceLaunch { lastCPU = (now, cpu) }
         return (result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0, percent)
     }
+
     @objc func quit() {
         timer?.cancel(); timer = nil; generation += 1
         if options.json {
             let impact = selfImpact(sinceLaunch: true), sorted = renderTimes.sorted()
             let quantized: Any = lastFrame.flatMap { try? JSONEncoder().encode($0.snapshot.quantized) }.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? NSNull()
-            let summary: [String: Any] = ["physFootprintMB": impact.0, "avgCpuPct": impact.1, "configuredDisplays": controllers.count, "displaysRendered": renderedDisplayIDs.count, "ticks": ticks, "blits": blits, "skippedUnchanged": skipped, "avgRenderUs": sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count), "p95RenderUs": sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))], "lastQuantized": quantized]
-            if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text); fflush(stdout) }
+            let summary: [String: Any] = [
+                "physFootprintMB": impact.0, "avgCpuPct": impact.1,
+                "configuredDisplays": controllers.count, "displaysRendered": renderedDisplayIDs.count,
+                "activePacks": controllers.map { "\($0.pack.id):\($0.mode.rawValue)" },
+                "ticks": ticks, "blits": blits, "skippedUnchanged": skipped,
+                "avgRenderUs": sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count),
+                "p95RenderUs": sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))],
+                "lastQuantized": quantized
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
+               let text = String(data: data, encoding: .utf8) { print(text); fflush(stdout) }
         }
         NSApp.terminate(nil)
     }

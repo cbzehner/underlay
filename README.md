@@ -4,10 +4,10 @@ Underlay is a native macOS (`arm64`, macOS 14+) live desktop telemetry app. It s
 
 ## Architecture
 
-- **`TelemetryCore`** (`Sources/TelemetryCore/`): Pure synchronous state machine (`sample(at:)`) backed by Darwin/Mach/SystemConfiguration probes (`host_processor_info`, `host_statistics64` with runtime `vm_kernel_page_size`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`, and 64-bit `NET_RT_IFLIST2` on the primary interface). Zero timers, zero AppKit, zero TCC permissions.
-- **`UnderlayRuntime`** (`Sources/UnderlayRuntime/`): Plain-text config parser, atomic writer, parent-directory file watcher (`~/.config/underlay/config`), and deterministic power/occlusion cadence policy.
-- **`Underlay`** (`Sources/UnderlayApp/`): Pure AppKit menu-bar app (`NSStatusItem` + `NSMenu`, no SwiftUI) rendering live telemetry via double-buffered `IOSurface` glyph-atlas surfaces.
-- **`underlay-cli`** (`Sources/UnderlayCLI/`): Headless CLI exercising `TelemetryCore` directly (`--once`, `--watch`, `--bench`, `--json`).
+- **`TelemetryCore`** (`Sources/TelemetryCore/`): Pure synchronous state machine (`sample(at:capabilities:)`) backed by Darwin/Mach/SystemConfiguration probes (`host_processor_info`, `host_statistics64` with runtime `vm_kernel_page_size`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`, 64-bit `NET_RT_IFLIST2`, `kern.boottime`, and zero-TCC `proc_pid_rusage` process scanning). Zero timers, zero AppKit, zero TCC permissions.
+- **`UnderlayRuntime`** (`Sources/UnderlayRuntime/`): Plain-text config parser (`~/.config/underlay/config`), declarative JSON5 Pack Engine (`PackModel`, `PackCompiler`, `PackStore`, `RuleEvaluator`), 7 built-in starter packs (`ricer`, `visor`, `arena`, `reactor`, `noir`, `deck`, `flight`), and deterministic power/occlusion cadence policy.
+- **`Underlay`** (`Sources/UnderlayApp/`): Pure AppKit menu-bar app (`NSStatusItem` + `NSMenu`, no SwiftUI) rendering compiled packs through 1 layer-hosted desktop `NSWindow` per display, backing-free `CALayer` chrome + `64×64` 9-slice templates, low-res `.nearest` `IOSurface` dot/lagometer/trace plots, bounded radial `CAShapeLayer` arcs, and shared `GlyphAtlas` text/process tables.
+- **`underlay-cli`** (`Sources/UnderlayCLI/`): Headless CLI for live telemetry (`--once`, `--watch`, `--bench`, `--json`) and pack authoring (`metrics`, `list-packs`, `validate-pack`, `simulate`).
 - **Phase 1 hardware spike** (`spike/`): Benchmark suite and results in [docs/phase1-benchmark.md](docs/phase1-benchmark.md).
 
 See [docs/architecture.md](docs/architecture.md) for the full engineering contract.
@@ -20,11 +20,13 @@ Run the full check suite (Python spike and packaging tests, Swift Testing suites
 devenv test
 ```
 
-Run the headless CLI:
+Run the headless CLI or validate/simulate packs:
 
 ```sh
 env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli --once
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli --watch --json
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli list-packs
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli validate-pack builtin:ricer --all-aspects
+env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli simulate builtin:flight cpu.total=0.92 memory.pressure=critical
 ```
 
 Launch the menu-bar desktop app:
@@ -48,11 +50,13 @@ interval_ac_ms = 2000
 interval_battery_ms = 15000
 pause_on_low_power = true
 hide_in_screen_capture = false
-layout.built-in = horizon
-layout.external = horizon
+display.built-in = ricer:full
+display.external = ricer:full
 # Optional per-display override (takes precedence over built-in/external; written by menu-bar selection):
-# layout.<DISPLAY-UUID> = canvas
+# display.<DISPLAY-UUID> = visor:full
 ```
+
+Custom JSON5 packs live in `~/.config/underlay/packs/` (hot-reloaded on atomic save; use **Duplicate & Edit Current Pack…** from the menu bar to clone any built-in pack). Legacy `layout.*` keys (`horizon`, `canvas`, `off`) are automatically migrated on load.
 
 ## Packaging
 

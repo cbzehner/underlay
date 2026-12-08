@@ -8,6 +8,7 @@ Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [
        underlay-cli metrics [--json]
        underlay-cli list-packs [--json]
        underlay-cli validate-pack <path|builtin:id> [--all-aspects] [--json]
+       underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact]
   --once       Sample twice and print a summary (default; interval 500 ms)
   --watch      Print each sample (default interval 2000 ms; count 0 runs forever)
   --bench      Measure synchronous sampling (default 1000 iterations)
@@ -21,7 +22,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group == .perCore { return "perCore" }; if group == .network { return "network" }; if group == .processes { return "processes" }; return "coreFast"
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
-if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack"].contains(command) {
+if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "simulate"].contains(command) {
     let options = Array(commandArgs.dropFirst()), asJSON = options.contains("--json")
     do {
         if command == "metrics" {
@@ -32,12 +33,65 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack"].c
             guard options.allSatisfy({ $0 == "--json" }) else { throw PackValidationError("Invalid list-packs arguments") }
             let entries = BuiltInPacks.all.map { ["id": $0.id, "name": $0.name, "description": $0.description] }
             if asJSON { try printJSON(entries) } else { for pack in BuiltInPacks.all { print("\(pack.id)\t\(pack.name)\t\(pack.description)") } }
+        } else if command == "simulate" {
+            guard let target = options.first, !target.hasPrefix("--") else {
+                throw PackValidationError("Expected simulate <path|builtin:id> [metric=value ...] [--mode full|compact]")
+            }
+            let data: Data
+            if target.hasPrefix("builtin:") {
+                guard let src = BuiltInPacks.source(id: String(target.dropFirst(8))) else { throw PackValidationError("Unknown built-in pack") }
+                data = Data(src.json5.utf8)
+            } else {
+                data = try PackCompiler.loadPackFile(at: URL(fileURLWithPath: target).standardizedFileURL)
+            }
+            let pack = try PackCompiler.compile(data: data).get()
+            var simMode = PackMode.full
+            var overrides: [MetricID: MetricValue] = [
+                .cpuTotal: .number(0.24), .cpuUser: .number(0.18), .cpuSystem: .number(0.06),
+                .memoryUsedFraction: .number(0.68), .memoryAppBytes: .number(21.4 * 1_073_741_824),
+                .memoryWiredBytes: .number(8.6 * 1_073_741_824), .memoryCompressedBytes: .number(13.8 * 1_073_741_824),
+                .memorySwapUsedBytes: .number(2.1 * 1_073_741_824), .networkRxRate: .number(420 * 1024),
+                .networkTxRate: .number(115 * 1024), .networkInterface: .string("en0"),
+                .hostLoad1m: .number(2.15), .hostUptimeSec: .number(185_400), .memoryPressure: .state("NORMAL"),
+            ]
+            var i = 1
+            while i < options.count {
+                let tok = options[i]; i += 1
+                if tok == "--mode" {
+                    guard i < options.count, let m = PackMode(rawValue: options[i]) else { throw PackValidationError("Invalid --mode") }
+                    simMode = m; i += 1
+                } else if tok.contains("=") {
+                    let kv = tok.split(separator: "=", maxSplits: 1)
+                    guard kv.count == 2, let m = MetricID(rawValue: String(kv[0])) else { throw PackValidationError("Invalid override '\(tok)'") }
+                    let v = String(kv[1])
+                    if m.kind == .state { overrides[m] = .state(v.uppercased()) }
+                    else if m.kind == .string { overrides[m] = .string(v) }
+                    else if let num = Double(v), num.isFinite { overrides[m] = .number(num) }
+                    else { throw PackValidationError("Expected numeric value for \(m.rawValue)") }
+                } else {
+                    throw PackValidationError("Unknown simulate option '\(tok)'")
+                }
+            }
+            let fixture = PackCompiler.standardDisplayFixtures[0]
+            let plan = try PackCompiler.resolveLayout(pack: pack, mode: simMode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+            let eval = RuleEvaluator().evaluate(rules: pack.rules) { overrides[$0] ?? .unavailable }
+            print("Pack \(pack.id) [\(simMode.rawValue)] panels=\(plan.panels.count)")
+            for placed in plan.panels {
+                let eff = eval.effectivePanel(placed.panel)
+                let changed = eff != placed.panel ? " [RULE ACTIVE chrome=\(eff.chrome.rawValue)]" : ""
+                print("  panel \(placed.panel.id)\(changed):")
+                for pw in placed.widgets {
+                    if let tmpl = pw.widget.template {
+                        print("    text: \(tmpl.render { overrides[$0] ?? .unavailable })")
+                    }
+                }
+            }
         } else {
             let paths = options.filter { !$0.hasPrefix("--") }
             guard paths.count == 1, options.allSatisfy({ !$0.hasPrefix("--") || ["--json", "--all-aspects"].contains($0) }) else { throw PackValidationError("Expected validate-pack <path|builtin:id> [--all-aspects] [--json]") }
             let path = paths[0], data: Data
             if path.hasPrefix("builtin:") {
-                guard let source = BuiltInPacks.all.first(where: { $0.id == String(path.dropFirst(8)) }) else { throw PackValidationError("Unknown built-in pack") }
+                guard let source = BuiltInPacks.source(id: String(path.dropFirst(8))) else { throw PackValidationError("Unknown built-in pack") }
                 data = Data(source.json5.utf8)
             } else {
                 let url = URL(fileURLWithPath: path).standardizedFileURL

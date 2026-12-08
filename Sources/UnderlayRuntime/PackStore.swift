@@ -1,0 +1,214 @@
+import Darwin
+import Dispatch
+import Foundation
+
+public struct PackDescriptor: Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var description: String
+    public var isUserPack: Bool
+    public var fileURL: URL?
+    public var pack: CompiledPack
+}
+
+public final class PackStore {
+    public let packsDirectory: URL
+    private let sentinelURL: URL
+    private let queue = DispatchQueue(label: "UnderlayRuntime.PackStore")
+    private let lock = NSLock()
+    private var builtIns: [String: PackDescriptor] = [:]
+    private var userPacks: [String: PackDescriptor] = [:]
+    private var lastGoodUserPacks: [String: PackDescriptor] = [:]
+    private var lastErrors: [String: String] = [:]
+    private var source: DispatchSourceFileSystemObject?
+    private var debounce: DispatchWorkItem?
+    private var onChange: (() -> Void)?
+
+    public init(packsDirectory: URL, sentinelDirectory: URL? = nil) {
+        self.packsDirectory = packsDirectory
+        self.sentinelURL = (sentinelDirectory ?? packsDirectory.deletingLastPathComponent()).appendingPathComponent("boot.sentinel")
+        for src in BuiltInPacks.all {
+            if case .success(let compiled) = PackCompiler.compile(data: Data(src.json5.utf8)) {
+                builtIns[src.id] = PackDescriptor(id: src.id, name: src.name, description: src.description, isUserPack: false, fileURL: nil, pack: compiled)
+            }
+        }
+        reloadUserPacks()
+    }
+
+    public var fallbackPack: CompiledPack {
+        lock.lock(); defer { lock.unlock() }
+        if let ricer = builtIns["ricer"]?.pack { return ricer }
+        return builtIns.values.first!.pack
+    }
+
+    public func allDescriptors() -> [PackDescriptor] {
+        lock.lock(); defer { lock.unlock() }
+        let builtInOrder = BuiltInPacks.all.compactMap { builtIns[$0.id] }
+        let userList = userPacks.values.sorted { $0.id < $1.id }
+        return builtInOrder + userList
+    }
+
+    public func pack(id: String) -> PackDescriptor? {
+        lock.lock(); defer { lock.unlock() }
+        if let user = userPacks[id] { return user }
+        return builtIns[id]
+    }
+
+    public func lastErrorSummary() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let first = lastErrors.keys.sorted().first, let msg = lastErrors[first] else { return nil }
+        return "\(first): \(msg)"
+    }
+
+    public func reloadUserPacks() {
+        var discovered: [String: PackDescriptor] = [:]
+        var errors: [String: String] = [:]
+        var failedPaths = Set<String>()
+        let fm = FileManager.default
+        if let items = try? fm.contentsOfDirectory(at: packsDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            var candidates: [URL] = []
+            for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let ext = item.pathExtension.lowercased()
+                if ["json", "json5", "jsonc"].contains(ext) {
+                    candidates.append(item)
+                } else if (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    for name in ["pack.json5", "pack.json", "pack.jsonc"] {
+                        let candidate = item.appendingPathComponent(name)
+                        if fm.fileExists(atPath: candidate.path) {
+                            candidates.append(candidate)
+                            break
+                        }
+                    }
+                }
+            }
+            for file in candidates {
+                let label = file.lastPathComponent
+                do {
+                    let data = try PackCompiler.loadPackFile(at: file, withinRoot: packsDirectory)
+                    let compiled = try PackCompiler.compile(data: data).get()
+                    guard builtIns[compiled.id] == nil else {
+                        errors[label] = "User pack id '\(compiled.id)' cannot shadow built-in pack"
+                        failedPaths.insert(file.standardizedFileURL.path)
+                        continue
+                    }
+                    // Pre-verify at least laptop geometry so invalid layout edits don't replace last-known-good.
+                    let laptop = PackCompiler.standardDisplayFixtures[0]
+                    _ = try PackCompiler.resolveLayout(pack: compiled, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
+                    _ = try PackCompiler.resolveLayout(pack: compiled, mode: .compact, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
+                    let desc = PackDescriptor(id: compiled.id, name: compiled.name, description: compiled.description, isUserPack: true, fileURL: file, pack: compiled)
+                    discovered[compiled.id] = desc
+                } catch {
+                    errors[label] = error.localizedDescription
+                    failedPaths.insert(file.standardizedFileURL.path)
+                }
+            }
+        }
+        lock.lock()
+        // Keep last-known-good ONLY for files that failed validation in this reload (never ghost renamed IDs).
+        for (id, prev) in lastGoodUserPacks where discovered[id] == nil {
+            if let file = prev.fileURL, failedPaths.contains(file.standardizedFileURL.path) {
+                discovered[id] = prev
+            }
+        }
+        userPacks = discovered
+        lastGoodUserPacks = discovered
+        lastErrors = errors
+        lock.unlock()
+    }
+
+    public func duplicatePack(id: String) throws -> (id: String, url: URL) {
+        let baseSource: String
+        if let user = pack(id: id), user.isUserPack, let url = user.fileURL {
+            baseSource = try String(contentsOf: url, encoding: .utf8)
+        } else if let builtIn = BuiltInPacks.source(id: id) {
+            baseSource = builtIn.json5
+        } else {
+            throw PackValidationError("Unknown pack '\(id)'")
+        }
+        try FileManager.default.createDirectory(at: packsDirectory, withIntermediateDirectories: true)
+        let stem = id.hasPrefix("my-") ? String(id.dropFirst(3)) : id
+        let basePrefix = String("my-\(stem)".prefix(42))
+        var suffix = 1
+        var newID = basePrefix
+        while pack(id: newID) != nil || FileManager.default.fileExists(atPath: packsDirectory.appendingPathComponent("\(newID).json5").path) {
+            suffix += 1
+            newID = "\(basePrefix)-\(suffix)"
+        }
+        let pattern = #"((?:"|')?id(?:"|')?\s*:\s*['"])"# + NSRegularExpression.escapedPattern(for: id) + #"(['"])"#
+        let regex = try NSRegularExpression(pattern: pattern)
+        let ns = baseSource as NSString
+        guard let match = regex.firstMatch(in: baseSource, range: NSRange(location: 0, length: ns.length)) else {
+            throw PackValidationError("Could not rewrite pack id in duplicated source")
+        }
+        let updated = regex.stringByReplacingMatches(in: baseSource, range: match.range, withTemplate: "$1\(newID)$2")
+        let compiled = try PackCompiler.compile(data: Data(updated.utf8)).get()
+        guard compiled.id == newID else {
+            throw PackValidationError("Duplicated pack id mismatch")
+        }
+        let target = packsDirectory.appendingPathComponent("\(newID).json5")
+        let tmp = packsDirectory.appendingPathComponent(".\(newID)-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data(updated.utf8).write(to: tmp, options: .withoutOverwriting)
+        guard rename(tmp.path, target.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        reloadUserPacks()
+        return (newID, target)
+    }
+
+    public func markLoadingUserPack() {
+        try? FileManager.default.createDirectory(at: sentinelURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("loading\n".utf8).write(to: sentinelURL, options: .atomic)
+    }
+
+    public func clearLoadingSentinel() {
+        try? FileManager.default.removeItem(at: sentinelURL)
+    }
+
+    public func hadUncleanUserPackBoot() -> Bool {
+        FileManager.default.fileExists(atPath: sentinelURL.path)
+    }
+
+    public func startWatching(onChange: @escaping () -> Void) {
+        try? FileManager.default.createDirectory(at: packsDirectory, withIntermediateDirectories: true)
+        lock.lock()
+        defer { lock.unlock() }
+        self.onChange = onChange
+        guard source == nil else { return }
+        let fd = open(packsDirectory.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib], queue: queue)
+        src.setEventHandler { [weak self] in self?.scheduleReload() }
+        src.setCancelHandler { close(fd) }
+        source = src
+        src.resume()
+    }
+
+    private func scheduleReload() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard source != nil else { return }
+        debounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reloadUserPacks()
+            self.lock.lock()
+            let cb = self.onChange
+            self.lock.unlock()
+            cb?()
+        }
+        debounce = work
+        queue.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    public func stopWatching() {
+        lock.lock()
+        debounce?.cancel(); debounce = nil
+        let old = source; source = nil
+        onChange = nil
+        lock.unlock()
+        old?.cancel()
+    }
+
+    deinit { stopWatching() }
+}

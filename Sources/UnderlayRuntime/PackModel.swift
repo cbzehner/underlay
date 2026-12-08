@@ -347,6 +347,9 @@ public struct RuleOverride: Equatable, Sendable {
     public var border: RGBA8?
     public var scrim: RGBA8?
     public var chrome: ChromeStyle?
+    public init(accent: RGBA8? = nil, border: RGBA8? = nil, scrim: RGBA8? = nil, chrome: ChromeStyle? = nil) {
+        self.accent = accent; self.border = border; self.scrim = scrim; self.chrome = chrome
+    }
 }
 
 public struct CompiledRule: Equatable, Sendable {

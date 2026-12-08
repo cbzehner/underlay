@@ -2,14 +2,31 @@ import Darwin
 import Dispatch
 import Foundation
 
-public enum DisplayLayout: String, CaseIterable, Equatable, Codable, Sendable {
-    case off, horizon, canvas
+public enum DisplayAssignment: Equatable, Codable, Sendable {
+    case off
+    case pack(id: String, mode: PackMode)
 
-    public var label: String {
+    public var serialized: String {
         switch self {
-        case .off: return "Off"
-        case .horizon: return "Horizon"
-        case .canvas: return "Canvas"
+        case .off: return "off"
+        case .pack(let id, let mode): return "\(id):\(mode.rawValue)"
+        }
+    }
+
+    public static func parse(_ raw: String) -> DisplayAssignment? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch value {
+        case "off": return .off
+        case "horizon": return .pack(id: "ricer", mode: .compact)
+        case "canvas": return .pack(id: "ricer", mode: .full)
+        default:
+            let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let mode = PackMode(rawValue: String(parts[1])) else { return nil }
+            let id = String(parts[0])
+            guard (1...48).contains(id.count),
+                  id.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }) else { return nil }
+            return .pack(id: id, mode: mode)
         }
     }
 }
@@ -19,25 +36,28 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var intervalBatteryMs: Int
     public var pauseOnLowPower: Bool
     public var hideInScreenCapture: Bool
-    public var builtInLayout: DisplayLayout
-    public var externalLayout: DisplayLayout
-    public var displayLayouts: [String: DisplayLayout]
+    public var builtInAssignment: DisplayAssignment
+    public var externalAssignment: DisplayAssignment
+    public var displayAssignments: [String: DisplayAssignment]
 
     public init(
-        intervalAcMs: Int = 2_000, intervalBatteryMs: Int = 15_000,
-        pauseOnLowPower: Bool = true, hideInScreenCapture: Bool = false,
-        builtInLayout: DisplayLayout = .horizon, externalLayout: DisplayLayout = .horizon,
-        displayLayouts: [String: DisplayLayout] = [:]
+        intervalAcMs: Int = 2_000,
+        intervalBatteryMs: Int = 15_000,
+        pauseOnLowPower: Bool = true,
+        hideInScreenCapture: Bool = false,
+        builtInAssignment: DisplayAssignment = .pack(id: "ricer", mode: .full),
+        externalAssignment: DisplayAssignment = .pack(id: "ricer", mode: .full),
+        displayAssignments: [String: DisplayAssignment] = [:]
     ) {
         self.intervalAcMs = min(60_000, max(500, intervalAcMs))
         self.intervalBatteryMs = min(120_000, max(2_000, intervalBatteryMs))
         self.pauseOnLowPower = pauseOnLowPower
         self.hideInScreenCapture = hideInScreenCapture
-        self.builtInLayout = builtInLayout
-        self.externalLayout = externalLayout
-        self.displayLayouts = [:]
-        for key in displayLayouts.keys.sorted() {
-            self.displayLayouts[Self.normalize(key)] = displayLayouts[key]
+        self.builtInAssignment = builtInAssignment
+        self.externalAssignment = externalAssignment
+        self.displayAssignments = [:]
+        for key in displayAssignments.keys.sorted() {
+            self.displayAssignments[Self.normalize(key)] = displayAssignments[key]
         }
     }
 
@@ -60,6 +80,10 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         return base.appendingPathComponent("underlay/config")
     }
 
+    public static func defaultPacksDirectoryURL(configURL: URL) -> URL {
+        configURL.deletingLastPathComponent().appendingPathComponent("packs", isDirectory: true)
+    }
+
     public static func parse(_ text: String) -> UnderlayConfig {
         var config = UnderlayConfig()
         for line in text.components(separatedBy: .newlines) {
@@ -77,14 +101,17 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
                 if let boolean = parseBool(value) { config.pauseOnLowPower = boolean }
             case "hide_in_screen_capture":
                 if let boolean = parseBool(value) { config.hideInScreenCapture = boolean }
-            case "layout.built-in":
-                if let layout = DisplayLayout(rawValue: value) { config.builtInLayout = layout }
-            case "layout.external":
-                if let layout = DisplayLayout(rawValue: value) { config.externalLayout = layout }
+            case "display.built-in", "layout.built-in":
+                if let assignment = DisplayAssignment.parse(value) { config.builtInAssignment = assignment }
+            case "display.external", "layout.external":
+                if let assignment = DisplayAssignment.parse(value) { config.externalAssignment = assignment }
             default:
-                if key.hasPrefix("layout."), let layout = DisplayLayout(rawValue: value) {
+                if key.hasPrefix("display."), let assignment = DisplayAssignment.parse(value) {
+                    let uuid = normalize(String(key.dropFirst("display.".count)))
+                    if !uuid.isEmpty { config.displayAssignments[uuid] = assignment }
+                } else if key.hasPrefix("layout."), let assignment = DisplayAssignment.parse(value) {
                     let uuid = normalize(String(key.dropFirst("layout.".count)))
-                    if !uuid.isEmpty { config.displayLayouts[uuid] = layout }
+                    if !uuid.isEmpty { config.displayAssignments[uuid] = assignment }
                 }
             }
         }
@@ -106,11 +133,13 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             "interval_battery_ms = \(intervalBatteryMs)",
             "pause_on_low_power = \(pauseOnLowPower)",
             "hide_in_screen_capture = \(hideInScreenCapture)",
-            "layout.built-in = \(builtInLayout.rawValue)",
-            "layout.external = \(externalLayout.rawValue)",
+            "display.built-in = \(builtInAssignment.serialized)",
+            "display.external = \(externalAssignment.serialized)",
         ]
-        for key in displayLayouts.keys.sorted() {
-            if let layout = displayLayouts[key] { lines.append("layout.\(key) = \(layout.rawValue)") }
+        for key in displayAssignments.keys.sorted() {
+            if let assignment = displayAssignments[key] {
+                lines.append("display.\(key) = \(assignment.serialized)")
+            }
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -131,13 +160,13 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         }
     }
 
-    public func resolveLayout(displayUUID: String?, isBuiltIn: Bool) -> DisplayLayout {
-        if let uuid = displayUUID, let layout = displayLayouts[Self.normalize(uuid)] { return layout }
-        return isBuiltIn ? builtInLayout : externalLayout
+    public func resolveAssignment(displayUUID: String?, isBuiltIn: Bool) -> DisplayAssignment {
+        if let uuid = displayUUID, let assignment = displayAssignments[Self.normalize(uuid)] { return assignment }
+        return isBuiltIn ? builtInAssignment : externalAssignment
     }
 
-    public mutating func setLayout(_ layout: DisplayLayout, forDisplayUUID uuid: String) {
-        displayLayouts[Self.normalize(uuid)] = layout
+    public mutating func setAssignment(_ assignment: DisplayAssignment, forDisplayUUID uuid: String) {
+        displayAssignments[Self.normalize(uuid)] = assignment
     }
 }
 
