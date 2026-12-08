@@ -1,0 +1,560 @@
+import CoreFoundation
+import Foundation
+
+public enum PackCompiler {
+    public static let maxFileBytes = 256 * 1024
+    public static let maxNestingDepth = 12
+    public static let standardDisplayFixtures = [
+        DisplayFixture(name: "laptop", size: PackSize(width: 1728, height: 1025), backingScale: 2),
+        DisplayFixture(name: "4k", size: PackSize(width: 3840, height: 2160), backingScale: 2),
+        DisplayFixture(name: "ultrawide", size: PackSize(width: 3440, height: 1440), backingScale: 1),
+        DisplayFixture(name: "portrait", size: PackSize(width: 1440, height: 2560), backingScale: 2),
+    ]
+
+    public static func loadPackFile(at url: URL, withinRoot root: URL? = nil) throws -> Data {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        if let root {
+            let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+            guard path.hasPrefix(base == "/" ? "/" : base + "/") else {
+                throw PackValidationError("Pack file escapes allowed root directory")
+            }
+        }
+        let resolved = URL(fileURLWithPath: path)
+        let values = try resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize, size <= maxFileBytes else {
+            throw PackValidationError("Pack must be a regular file of at most \(maxFileBytes) bytes")
+        }
+        let data = try Data(contentsOf: resolved)
+        guard data.count <= maxFileBytes else { throw PackValidationError("Pack exceeds file size limit") }
+        return data
+    }
+
+    public static func compile(data: Data) -> Result<CompiledPack, PackValidationError> {
+        do { return .success(try parse(data)) }
+        catch let e as PackValidationError { return .failure(e) }
+        catch { return .failure(PackValidationError(error.localizedDescription)) }
+    }
+
+    private static func parse(_ data: Data) throws -> CompiledPack {
+        guard data.count <= maxFileBytes else { throw PackValidationError("Pack exceeds file size limit") }
+        let raw = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed])
+
+        func checkDepth(_ x: Any, _ n: Int) throws {
+            guard n <= maxNestingDepth else { throw PackValidationError("Maximum nesting depth (\(maxNestingDepth)) exceeded") }
+            if let d = x as? [String: Any] { for v in d.values { try checkDepth(v, n + 1) } }
+            else if let a = x as? [Any] { for v in a { try checkDepth(v, n + 1) } }
+        }
+        try checkDepth(raw, 0)
+
+        func object(_ x: Any?, _ path: String, _ keys: [String]) throws -> [String: Any] {
+            guard let d = x as? [String: Any] else { throw PackValidationError("\(path.isEmpty ? "root" : path) must be an object") }
+            for key in d.keys.sorted() where !keys.contains(key) {
+                throw PackValidationError("Unknown key \(path.isEmpty ? key : path + "." + key)" + suggestion(key, keys))
+            }
+            return d
+        }
+        func number(_ x: Any?, _ path: String, default fallback: Double? = nil) throws -> Double {
+            guard let x else {
+                if let fallback { return fallback }
+                throw PackValidationError("\(path) is required")
+            }
+            guard let n = x as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else {
+                throw PackValidationError("\(path) must be a finite number")
+            }
+            return n.doubleValue
+        }
+        func integer(_ x: Any?, _ path: String, default fallback: Int) throws -> Int {
+            let n = try number(x, path, default: Double(fallback))
+            guard n.rounded() == n, abs(n) <= 1_000_000 else { throw PackValidationError("\(path) must be an integer") }
+            return Int(n)
+        }
+        func string(_ x: Any?, _ path: String) throws -> String {
+            guard let s = x as? String else { throw PackValidationError("\(path) must be a string") }
+            return s
+        }
+        func enumValue<T: RawRepresentable>(_ x: Any?, _ path: String, _ type: T.Type, default fallback: T? = nil) throws -> T where T.RawValue == String {
+            if x == nil, let fallback { return fallback }
+            let s = try string(x, path)
+            guard let v = T(rawValue: s) else { throw PackValidationError("Invalid \(path): '\(s)'") }
+            return v
+        }
+        func parseTrack(_ x: Any?, _ path: String, default fallback: TrackSpec? = nil) throws -> TrackSpec {
+            if x == nil, let fallback { return fallback }
+            if let s = x as? String {
+                for suffix in ["fr", "pt"] where s.hasSuffix(suffix) {
+                    if let n = Double(s.dropLast(suffix.count)), n.isFinite, n > 0 {
+                        return suffix == "fr" ? .fr(n) : .pt(n)
+                    }
+                }
+                throw PackValidationError("Invalid track '\(s)' at \(path)")
+            }
+            let n = try number(x, path)
+            guard n > 0 else { throw PackValidationError("Track must be positive at \(path)") }
+            return .pt(n)
+        }
+
+        let root = try object(raw, "", ["schemaVersion", "id", "name", "description", "tokens", "panels", "layouts", "rules"])
+        guard try integer(root["schemaVersion"], "schemaVersion", default: 0) == 1 else {
+            throw PackValidationError("schemaVersion must be 1")
+        }
+        let id = try string(root["id"], "id"), name = try string(root["name"], "name")
+        guard (1...48).contains(id.count),
+              id.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PackValidationError("Invalid pack id or name")
+        }
+
+        guard root["tokens"] == nil || root["tokens"] is [String: Any] else {
+            throw PackValidationError("tokens must be an object")
+        }
+        let rawTokens = root["tokens"] as? [String: Any] ?? [:]
+        guard rawTokens.count <= 64 else { throw PackValidationError("Too many tokens (max 64)") }
+        func color(_ x: Any?, _ path: String, default fallback: String) throws -> RGBA8 {
+            var s = try string(x ?? fallback, path)
+            if s.hasPrefix("$") {
+                let tokenKey = String(s.dropFirst())
+                guard let resolved = rawTokens[tokenKey] as? String else {
+                    throw PackValidationError("Unknown token '\(s)' at \(path)" + suggestion(tokenKey, Array(rawTokens.keys)))
+                }
+                s = resolved
+            }
+            guard let c = RGBA8(hex: s) else { throw PackValidationError("Invalid hex color '\(s)' at \(path)") }
+            return c
+        }
+        for (k, v) in rawTokens { _ = try color(v, "tokens.\(k)", default: "#ffffff") }
+
+        guard let panelObjects = root["panels"] as? [String: Any], !panelObjects.isEmpty, panelObjects.count <= 24 else {
+            throw PackValidationError("panels must contain 1..24 panels")
+        }
+        var panels: [String: CompiledPanel] = [:]
+        var groups: MetricGroup = []
+        var widgetCount = 0
+
+        for key in panelObjects.keys.sorted() {
+            let p = "panels.\(key)"
+            let d = try object(panelObjects[key], p, ["title", "chrome", "scrim", "border", "accent", "cornerRadius", "inset", "gap", "stack", "widgets"])
+            guard let list = d["widgets"] as? [Any] else { throw PackValidationError("\(p).widgets must be an array") }
+            widgetCount += list.count
+            let panelAccent = try color(d["accent"], p + ".accent", default: "#7fe173")
+            var widgets: [CompiledWidget] = []
+            for (i, rawWidget) in list.enumerated() {
+                let path = "\(p).widgets[\(i)]"
+                let w = try object(rawWidget, path, ["kind", "bind", "text", "color", "secondaryColor", "fontSize", "align", "style", "columns", "rows", "size", "aspect", "prefix", "sweep", "lineWidth", "dash", "radiusScale"])
+                let kind = try enumValue(w["kind"], path + ".kind", WidgetKind.self)
+                let style = try w["style"].map { try enumValue($0, path + ".style", PlotStyle.self) }
+                var bindings: [MetricID] = []
+                let bindStrings: [String]
+                if let s = w["bind"] as? String { bindStrings = [s] }
+                else if let a = w["bind"] as? [String] { bindStrings = a }
+                else if w["bind"] == nil { bindStrings = [] }
+                else { throw PackValidationError("Invalid \(path).bind") }
+                for s in bindStrings {
+                    guard let m = MetricID(rawValue: s) else {
+                        throw PackValidationError("Unknown metric '\(s)' at \(path).bind" + suggestion(s, MetricID.allCases.map(\.rawValue)))
+                    }
+                    bindings.append(m); groups.formUnion(m.group)
+                }
+                let allowed: [MetricKind]
+                switch kind {
+                case .dotPlot, .trace: allowed = [.series]
+                case .segments: allowed = [.scalar, .vector]
+                case .matrix: allowed = [.vector]
+                case .arc: allowed = [.scalar]
+                case .table: allowed = [.table]
+                case .hazard: allowed = [.state]
+                case .text: allowed = []
+                }
+                let countOK = (kind == .text) ? bindings.isEmpty
+                    : (kind == .hazard) ? bindings.count <= 1
+                    : (bindings.count == 1 || (kind == .dotPlot && style == .mirror && bindings.count == 2))
+                guard countOK, bindings.allSatisfy({ allowed.contains($0.kind) }) else {
+                    throw PackValidationError("Metric kind mismatch at \(path).bind")
+                }
+                let template = kind == .text ? try TextTemplate(string(w["text"], path + ".text")) : nil
+                if let template {
+                    for seg in template.segments {
+                        if case .value(let m, _) = seg { groups.formUnion(m.group) }
+                    }
+                }
+                let defaultCols = (kind == .dotPlot || kind == .trace) ? 128 : (kind == .segments ? 20 : 12)
+                let defaultRows = (kind == .dotPlot || kind == .trace) ? 32 : (kind == .table ? 8 : 1)
+                let columns = try integer(w["columns"], path + ".columns", default: defaultCols)
+                let rows = try integer(w["rows"], path + ".rows", default: defaultRows)
+                guard columns > 0, rows > 0, columns <= 512, rows <= 128,
+                      (kind != .table || rows <= 40),
+                      (kind != .segments || columns * rows <= 256),
+                      (kind != .matrix || columns * rows <= 256) else {
+                    throw PackValidationError("Widget dimensions exceed limits at \(path)")
+                }
+                let aspect = try w["aspect"].map { try number($0, path + ".aspect") }
+                if let a = aspect, a <= 0 { throw PackValidationError("Invalid aspect at \(path)") }
+                var sweep: ArcSweep? = nil
+                if let sw = w["sweep"] {
+                    guard let arr = sw as? [Any], arr.count == 2 else { throw PackValidationError("\(path).sweep must be [startDeg, endDeg]") }
+                    sweep = ArcSweep(startDeg: try number(arr[0], path + ".sweep[0]"), endDeg: try number(arr[1], path + ".sweep[1]"))
+                }
+                var dash: [Double]? = nil
+                if let rawDash = w["dash"] {
+                    guard let arr = rawDash as? [Any], !arr.isEmpty, arr.count <= 8 else { throw PackValidationError("Invalid \(path).dash") }
+                    let vals = try arr.enumerated().map { try number($0.element, "\(path).dash[\($0.offset)]") }
+                    guard vals.allSatisfy({ $0 > 0 }) else { throw PackValidationError("Dash lengths must be positive at \(path)") }
+                    dash = vals
+                }
+                let wColor = w["color"] != nil ? try color(w["color"], path + ".color", default: "#ffffff") : (kind == .text ? RGBA8(r: 235, g: 238, b: 244) : panelAccent)
+                let secondary = w["secondaryColor"] != nil ? try color(w["secondaryColor"], path + ".secondaryColor", default: "#ffffff") : nil
+                let radiusScale = try number(w["radiusScale"], path + ".radiusScale", default: 0.9)
+                guard radiusScale > 0.1, radiusScale <= 1.0 else { throw PackValidationError("radiusScale must be in (0.1, 1.0] at \(path)") }
+                let lineWidth = try number(w["lineWidth"], path + ".lineWidth", default: 5)
+                guard lineWidth > 0, lineWidth <= 32 else { throw PackValidationError("lineWidth must be in (0, 32] at \(path)") }
+                let defaultSize: TrackSpec = kind == .text ? .pt(22) : .fr(1)
+                widgets.append(CompiledWidget(
+                    kind: kind, bind: bindings, template: template,
+                    color: wColor, secondaryColor: secondary,
+                    fontSize: try number(w["fontSize"], path + ".fontSize", default: 12),
+                    align: try enumValue(w["align"], path + ".align", TextAlign.self, default: .leading),
+                    style: style, columns: columns, rows: rows,
+                    size: try parseTrack(w["size"], path + ".size", default: defaultSize),
+                    aspect: aspect,
+                    prefix: try w["prefix"].map { try string($0, path + ".prefix") },
+                    sweep: sweep, lineWidth: lineWidth, dash: dash, radiusScale: radiusScale
+                ))
+            }
+            let inset = try number(d["inset"], p + ".inset", default: 10)
+            let gap = try number(d["gap"], p + ".gap", default: 6)
+            let radius = try number(d["cornerRadius"], p + ".cornerRadius", default: 5)
+            guard inset >= 0, gap >= 0, radius >= 0 else { throw PackValidationError("Negative geometry in \(p)") }
+            panels[key] = CompiledPanel(
+                id: key,
+                title: try d["title"].map { try string($0, p + ".title") },
+                chrome: try enumValue(d["chrome"], p + ".chrome", ChromeStyle.self, default: .box),
+                scrim: try color(d["scrim"], p + ".scrim", default: "#0e1014b8"),
+                border: try color(d["border"], p + ".border", default: "#ffffff33"),
+                accent: panelAccent,
+                cornerRadius: radius, inset: inset, gap: gap,
+                stack: try enumValue(d["stack"], p + ".stack", StackAxis.self, default: .v),
+                widgets: widgets
+            )
+        }
+        guard widgetCount <= 64 else { throw PackValidationError("Too many widgets (max 64)") }
+
+        func length(_ x: Any?, _ path: String) throws -> LengthSpec {
+            if let s = x as? String {
+                for (suffix, kind) in [("%", 0), ("vmin", 1), ("pt", 2)] where s.hasSuffix(suffix) {
+                    if let n = Double(s.dropLast(suffix.count)), n.isFinite, n >= 0 {
+                        return kind == 0 ? .percent(n) : kind == 1 ? .vmin(n) : .pt(n)
+                    }
+                }
+                throw PackValidationError("Invalid length '\(s)' at \(path)")
+            }
+            let n = try number(x, path)
+            guard n >= 0 else { throw PackValidationError("Negative length at \(path)") }
+            return .pt(n)
+        }
+
+        guard let layoutObjects = root["layouts"] as? [String: Any] else { throw PackValidationError("layouts must be an object") }
+        let validLayoutKeys = ["full", "compact", "full@portrait", "compact@portrait", "full@wide", "compact@wide"]
+        var layouts: [String: CompiledLayout] = [:]
+        for key in layoutObjects.keys.sorted() {
+            guard validLayoutKeys.contains(key) else {
+                throw PackValidationError("Unknown layout '\(key)'" + suggestion(key, validLayoutKeys))
+            }
+            let path = "layouts.\(key)"
+            let l = try object(layoutObjects[key], path, ["regions", "maxAspect", "portrait"])
+            guard let regionObjects = l["regions"] as? [Any], !regionObjects.isEmpty, regionObjects.count <= 8 else {
+                throw PackValidationError("Invalid \(path).regions (must be 1..8)")
+            }
+            var regions: [CompiledRegion] = []
+            for (i, rawRegion) in regionObjects.enumerated() {
+                let p = "\(path).regions[\(i)]"
+                let r = try object(rawRegion, p, ["anchor", "inset", "gap", "width", "height", "cols", "rows", "cells"])
+                guard let rawCols = r["cols"] as? [Any], !rawCols.isEmpty, rawCols.count <= 64,
+                      let rawRows = r["rows"] as? [Any], !rawRows.isEmpty, rawRows.count <= 64 else {
+                    throw PackValidationError("Invalid cols/rows tracks at \(p)")
+                }
+                let cols = try rawCols.enumerated().map { try parseTrack($0.element, "\(p).cols[\($0.offset)]") }
+                let rows = try rawRows.enumerated().map { try parseTrack($0.element, "\(p).rows[\($0.offset)]") }
+                guard let cellObjects = r["cells"] as? [Any] else { throw PackValidationError("Invalid \(p).cells") }
+                var cells: [CompiledCell] = [], occupied = Set<Int>()
+                for (j, rawCell) in cellObjects.enumerated() {
+                    let cp = "\(p).cells[\(j)]"
+                    let c = try object(rawCell, cp, ["panel", "cell"])
+                    let panelID = try string(c["panel"], cp + ".panel")
+                    guard panels[panelID] != nil else {
+                        throw PackValidationError("Unknown panel '\(panelID)' at \(cp)" + suggestion(panelID, Array(panels.keys)))
+                    }
+                    guard let coords = c["cell"] as? [Any], coords.count == 4 else { throw PackValidationError("Invalid cell rect at \(cp)") }
+                    let v = try coords.enumerated().map { try integer($0.element, "\(cp).cell[\($0.offset)]", default: -1) }
+                    guard v[0] >= 0, v[1] >= 0, v[2] > 0, v[3] > 0, v[0] + v[2] <= cols.count, v[1] + v[3] <= rows.count else {
+                        throw PackValidationError("Cell out of bounds at \(cp)")
+                    }
+                    for y in v[1]..<(v[1] + v[3]) {
+                        for x in v[0]..<(v[0] + v[2]) {
+                            guard occupied.insert(y * cols.count + x).inserted else {
+                                throw PackValidationError("Overlapping grid cell at \(cp)")
+                            }
+                        }
+                    }
+                    cells.append(CompiledCell(panel: panelID, col: v[0], row: v[1], colSpan: v[2], rowSpan: v[3]))
+                }
+                let inset = try number(r["inset"], p + ".inset", default: 12)
+                let gap = try number(r["gap"], p + ".gap", default: 10)
+                guard inset >= 0, gap >= 0 else { throw PackValidationError("Invalid inset/gap at \(p)") }
+                regions.append(CompiledRegion(
+                    anchor: try enumValue(r["anchor"], p + ".anchor", AnchorKind.self, default: .fill),
+                    inset: inset, gap: gap,
+                    width: try length(r["width"] ?? "100%", p + ".width"),
+                    height: try length(r["height"] ?? "100%", p + ".height"),
+                    cols: cols, rows: rows, cells: cells
+                ))
+            }
+            let maxAspect = try l["maxAspect"].map { try number($0, path + ".maxAspect") }
+            if let a = maxAspect, a <= 0 { throw PackValidationError("Invalid maxAspect at \(path)") }
+            let portrait = try l["portrait"].map { try string($0, path + ".portrait") }
+            if let portrait, portrait != "transpose" { throw PackValidationError("Invalid portrait mode at \(path)") }
+            layouts[key] = CompiledLayout(regions: regions, maxAspect: maxAspect, portrait: portrait)
+        }
+        guard layouts["full"] != nil, layouts["compact"] != nil else {
+            throw PackValidationError("Both 'full' and 'compact' layouts are required")
+        }
+
+        guard root["rules"] == nil || root["rules"] is [Any],
+              let ruleObjects = (root["rules"] ?? []) as? [Any], ruleObjects.count <= 32 else {
+            throw PackValidationError("rules must be an array of at most 32 rules")
+        }
+        var rules: [CompiledRule] = []
+        for (i, rawRule) in ruleObjects.enumerated() {
+            let path = "rules[\(i)]"
+            let r = try object(rawRule, path, ["scope", "metric", "op", "value", "clearValue", "holdTicks", "set"])
+            let scope = try r["scope"].map { try string($0, path + ".scope") }
+            if let scope, panels[scope] == nil {
+                throw PackValidationError("Unknown rule scope '\(scope)' at \(path)" + suggestion(scope, Array(panels.keys)))
+            }
+            let metricStr = try string(r["metric"], path + ".metric")
+            guard let metric = MetricID(rawValue: metricStr), metric.kind == .scalar || metric.kind == .state else {
+                throw PackValidationError("Invalid rule metric '\(metricStr)' at \(path)" + suggestion(metricStr, MetricID.allCases.map(\.rawValue)))
+            }
+            groups.formUnion(metric.group)
+            let op = try enumValue(r["op"], path + ".op", RuleOp.self)
+            var numericValue: Double? = nil, clearNumericValue: Double? = nil, stateValue: String? = nil
+            if metric.kind == .state {
+                guard op == .eq else { throw PackValidationError("State metric rule at \(path) must use op 'eq'") }
+                guard r["clearValue"] == nil else { throw PackValidationError("State metric rule at \(path) does not accept clearValue") }
+                let sv = try string(r["value"], path + ".value")
+                guard ["unknown", "normal", "warning", "critical"].contains(sv) else {
+                    throw PackValidationError("Invalid pressure state '\(sv)' at \(path).value")
+                }
+                stateValue = sv
+            } else {
+                numericValue = try number(r["value"], path + ".value")
+                clearNumericValue = try r["clearValue"].map { try number($0, path + ".clearValue") }
+            }
+            let hold = try integer(r["holdTicks"], path + ".holdTicks", default: clearNumericValue == nil ? 2 : 0)
+            guard hold >= 0 else { throw PackValidationError("Invalid holdTicks at \(path)") }
+            var override = RuleOverride()
+            if let rawSet = r["set"] {
+                let setObj = try object(rawSet, path + ".set", ["accent", "border", "scrim", "chrome"])
+                if setObj["accent"] != nil { override.accent = try color(setObj["accent"], path + ".set.accent", default: "#ffffff") }
+                if setObj["border"] != nil { override.border = try color(setObj["border"], path + ".set.border", default: "#ffffff") }
+                if setObj["scrim"] != nil { override.scrim = try color(setObj["scrim"], path + ".set.scrim", default: "#000000b8") }
+                if setObj["chrome"] != nil { override.chrome = try enumValue(setObj["chrome"], path + ".set.chrome", ChromeStyle.self) }
+            }
+            rules.append(CompiledRule(scope: scope, metric: metric, op: op, numericValue: numericValue, clearNumericValue: clearNumericValue, stateValue: stateValue, holdTicks: hold, set: override))
+        }
+
+        return CompiledPack(
+            id: id, name: name,
+            description: try string(root["description"] ?? "", "description"),
+            panels: panels, layouts: layouts, rules: rules, requiredGroups: groups
+        )
+    }
+
+    public static func resolveLayout(
+        pack: CompiledPack, mode: PackMode, displaySize: PackSize, visibleRect: PackRect, backingScale: Double
+    ) throws -> ResolvedDisplayPlan {
+        guard displaySize.width.isFinite, displaySize.height.isFinite,
+              visibleRect.x.isFinite, visibleRect.y.isFinite, visibleRect.width.isFinite, visibleRect.height.isFinite,
+              displaySize.width > 0, displaySize.height > 0, visibleRect.width > 0, visibleRect.height > 0,
+              backingScale.isFinite, backingScale > 0, backingScale <= 8 else {
+            throw PackValidationError("Invalid display geometry")
+        }
+        let portrait = visibleRect.height > visibleRect.width
+        let suffix = portrait ? "@portrait" : (visibleRect.width / max(1, visibleRect.height) >= 2.2 ? "@wide" : "")
+        let special = mode.rawValue + suffix
+        let hasSpecial = !suffix.isEmpty && pack.layouts[special] != nil
+        guard let layout = pack.layouts[hasSpecial ? special : mode.rawValue] else {
+            throw PackValidationError("Missing layout for mode '\(mode.rawValue)'")
+        }
+
+        var stage = visibleRect
+        if let maxAspect = layout.maxAspect, stage.width / stage.height > maxAspect {
+            let w = stage.height * maxAspect
+            stage.x += (stage.width - w) / 2
+            stage.width = w
+        }
+
+        func dimension(_ spec: LengthSpec, _ total: Double) -> Double {
+            switch spec {
+            case .pt(let n): return n
+            case .percent(let n): return total * n / 100
+            case .vmin(let n): return min(stage.width, stage.height) * n / 100
+            }
+        }
+        func trackSizes(_ tracks: [TrackSpec], available: Double, gap: Double) -> [Double] {
+            let totalGap = gap * Double(max(0, tracks.count - 1))
+            let usable = max(0, available - totalGap)
+            var fixed = 0.0, fr = 0.0
+            for t in tracks {
+                switch t { case .pt(let n): fixed += n; case .fr(let n): fr += n }
+            }
+            if fixed > usable && fixed > 0 {
+                let scaleDown = usable / fixed
+                return tracks.map { if case .pt(let n) = $0 { return n * scaleDown } else { return 0 } }
+            }
+            let remaining = max(0, usable - fixed)
+            return tracks.map {
+                switch $0 {
+                case .pt(let n): return n
+                case .fr(let n): return fr > 0 ? remaining * n / fr : 0
+                }
+            }
+        }
+
+        var placed: [PlacedPanel] = []
+        var resources = ResourceEstimate()
+        var activeGroups: MetricGroup = []
+        var placedPanelIDs = Set<String>()
+        var warnings: [String] = []
+
+        for region in layout.regions {
+            let width = min(stage.width, dimension(region.width, stage.width))
+            let height = min(stage.height, dimension(region.height, stage.height))
+            let inset = region.inset
+            guard width >= inset * 2, height >= inset * 2 else { throw PackValidationError("Region inset exceeds region bounds") }
+            let rx: Double, ry: Double
+            switch region.anchor {
+            case .topLeft, .left, .bottomLeft: rx = stage.x
+            case .topRight, .right, .bottomRight: rx = stage.x + stage.width - width
+            default: rx = stage.x + (stage.width - width) / 2
+            }
+            switch region.anchor {
+            case .topLeft, .top, .topRight: ry = stage.y
+            case .bottomLeft, .bottom, .bottomRight: ry = stage.y + stage.height - height
+            default: ry = stage.y + (stage.height - height) / 2
+            }
+            let rect = PackRect(x: rx + inset, y: ry + inset, width: width - 2 * inset, height: height - 2 * inset)
+            let transpose = portrait && !hasSpecial && layout.portrait == "transpose"
+            let cols = trackSizes(transpose ? region.rows : region.cols, available: rect.width, gap: region.gap)
+            let rows = trackSizes(transpose ? region.cols : region.rows, available: rect.height, gap: region.gap)
+
+            for cell in region.cells {
+                let col = transpose ? cell.row : cell.col
+                let row = transpose ? cell.col : cell.row
+                let cs = transpose ? cell.rowSpan : cell.colSpan
+                let rs = transpose ? cell.colSpan : cell.rowSpan
+                let cx = rect.x + cols.prefix(col).reduce(0, +) + region.gap * Double(col)
+                let cy = rect.y + rows.prefix(row).reduce(0, +) + region.gap * Double(row)
+                let cw = cols[col..<(col + cs)].reduce(0, +) + region.gap * Double(max(0, cs - 1))
+                let ch = rows[row..<(row + rs)].reduce(0, +) + region.gap * Double(max(0, rs - 1))
+                let frame = PackRect(x: cx, y: cy, width: cw, height: ch).snapped(scale: backingScale).clamped(to: visibleRect)
+
+                guard let panel = pack.panels[cell.panel] else { throw PackValidationError("Missing panel '\(cell.panel)'") }
+                placedPanelIDs.insert(panel.id)
+                resources.expandedLayers += 2 // panel scrim + optional chrome/title layer
+                guard resources.expandedLayers <= 1500 else {
+                    throw PackValidationError("Resource budget exceeded in panel '\(panel.id)'")
+                }
+                let inner = PackRect(
+                    x: frame.x + panel.inset,
+                    y: frame.y + panel.inset,
+                    width: max(0, frame.width - panel.inset * 2),
+                    height: max(0, frame.height - panel.inset * 2)
+                )
+                let widgetTracks = panel.widgets.map(\.size)
+                let vSizes = panel.stack == .v ? trackSizes(widgetTracks, available: inner.height, gap: panel.gap) : []
+                let hSizes = panel.stack == .h ? trackSizes(widgetTracks, available: inner.width, gap: panel.gap) : []
+                var cursorY = inner.y, cursorX = inner.x
+                var widgets: [PlacedWidget] = []
+
+                for (index, widget) in panel.widgets.enumerated() {
+                    var w = inner
+                    if panel.stack == .v {
+                        w.y = cursorY; w.height = vSizes[index]
+                        cursorY += vSizes[index] + panel.gap
+                    } else if panel.stack == .h {
+                        w.x = cursorX; w.width = hSizes[index]
+                        cursorX += hSizes[index] + panel.gap
+                    }
+                    if let aspect = widget.aspect, w.width > 0, w.height > 0 {
+                        if w.width / w.height > aspect {
+                            let nw = w.height * aspect; w.x += (w.width - nw) / 2; w.width = nw
+                        } else {
+                            let nh = w.width / aspect; w.y += (w.height - nh) / 2; w.height = nh
+                        }
+                    }
+                    w = w.snapped(scale: backingScale).clamped(to: visibleRect)
+                    widgets.append(PlacedWidget(widget: widget, rect: w))
+                    for m in widget.bind { activeGroups.formUnion(m.group) }
+                    if let tmpl = widget.template {
+                        for seg in tmpl.segments { if case .value(let m, _) = seg { activeGroups.formUnion(m.group) } }
+                    }
+
+                    switch widget.kind {
+                    case .text:
+                        resources.expandedLayers += 1
+                        guard widget.color.a >= 153, widget.fontSize >= 9 else {
+                            throw PackValidationError("Illegible text in panel '\(panel.id)' (alpha >= 0.6 and fontSize >= 9 required)")
+                        }
+                        let black = RGBA8(r: 0, g: 0, b: 0), white = RGBA8(r: 255, g: 255, b: 255)
+                        if [black, white].contains(where: {
+                            let bg = panel.scrim.composited(over: $0)
+                            return widget.color.composited(over: bg).contrastRatio(against: bg) < 3.0
+                        }) {
+                            warnings.append("Low text contrast in '\(panel.id)'")
+                        }
+                        let tw = min(w.width * backingScale, 768)
+                        let th = min(max(widget.fontSize * 1.6, 18) * backingScale, max(1, w.height * backingScale))
+                        let stride = ((Int(ceil(max(1, tw))) * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * Int(ceil(max(1, th))) * 2
+                    case .dotPlot, .trace:
+                        resources.expandedLayers += 1
+                        resources.plotTexels += widget.columns * widget.rows
+                        let stride = ((widget.columns * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * widget.rows * 2
+                    case .table:
+                        resources.expandedLayers += 1
+                        let tw = min(w.width * backingScale, 768)
+                        let th = min(Double(widget.rows + 1) * max(widget.fontSize * 1.45, 16) * backingScale, max(1, w.height * backingScale))
+                        let stride = ((Int(ceil(max(1, tw))) * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * Int(ceil(max(1, th))) * 2
+                    case .arc:
+                        resources.expandedLayers += 2
+                        let area = w.width * w.height * backingScale * backingScale
+                        guard area < 1e9 else { throw PackValidationError("Shape bounding area overflow in '\(panel.id)'") }
+                        resources.shapeAreaPx += Int(area)
+                    case .segments:
+                        resources.expandedLayers += widget.columns
+                    case .matrix:
+                        resources.expandedLayers += widget.columns * widget.rows
+                    case .hazard:
+                        resources.expandedLayers += 2
+                    }
+
+                    guard resources.expandedLayers <= 1500,
+                          resources.plotTexels <= 512_000,
+                          resources.shapeAreaPx <= 4_000_000,
+                          resources.ownedRasterBytes <= 8 * 1024 * 1024 else {
+                        throw PackValidationError("Resource budget exceeded in panel '\(panel.id)'")
+                    }
+                }
+                placed.append(PlacedPanel(panel: panel, rect: frame, widgets: widgets))
+            }
+        }
+
+        for rule in pack.rules where rule.scope == nil || placedPanelIDs.contains(rule.scope!) {
+            activeGroups.formUnion(rule.metric.group)
+        }
+        let bounds = placed.map(\.rect).reduce(nil as PackRect?) { acc, r in acc.map { $0.union(r) } ?? r }
+            ?? PackRect(x: visibleRect.x, y: visibleRect.y, width: 0, height: 0)
+        return ResolvedDisplayPlan(panels: placed, windowBounds: bounds.clamped(to: visibleRect), resources: resources, requiredGroups: activeGroups, warnings: warnings)
+    }
+}

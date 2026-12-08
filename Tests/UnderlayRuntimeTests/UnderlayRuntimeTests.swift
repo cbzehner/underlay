@@ -99,3 +99,78 @@ import Testing
         #expect(PowerPolicy.decide(state: RuntimeState(), config: UnderlayConfig(intervalAcMs: 500)) == .active(intervalMs: 500, leewayMs: 125))
     }
 }
+
+@Suite struct PackEngineTests {
+    @Test func starterPacksResolve() throws {
+        #expect(BuiltInPacks.all.count == 7)
+        for source in BuiltInPacks.all {
+            let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
+            for fixture in PackCompiler.standardDisplayFixtures {
+                for mode in PackMode.allCases {
+                    let plan = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                    #expect(!plan.panels.isEmpty)
+                    for panel in plan.panels {
+                        for placed in panel.widgets {
+                            #expect(placed.rect.width >= 20, "Widget too narrow in \(source.id) [\(fixture.name)/\(mode.rawValue)]")
+                            #expect(placed.rect.height >= 12, "Widget too short in \(source.id) [\(fixture.name)/\(mode.rawValue)]")
+                        }
+                    }
+                    if mode == .compact {
+                        #expect(!plan.requiredGroups.contains(.processes), "Compact \(source.id) should not require process scanning")
+                    }
+                    #expect(plan.resources.expandedLayers <= 1500)
+                    #expect(plan.resources.plotTexels <= 512_000)
+                    #expect(plan.resources.shapeAreaPx <= 4_000_000)
+                    #expect(plan.resources.ownedRasterBytes <= 8 * 1024 * 1024)
+                }
+            }
+        }
+    }
+    @Test func rejectsStringMetricInNumericAndMalformedTokens() throws {
+        let source = try #require(BuiltInPacks.all.first)
+        let badTokens = source.json5.replacingOccurrences(of: "tokens: {", with: "tokens: [1,2,3], _drop: {")
+        if case .success = PackCompiler.compile(data: Data(badTokens.utf8)) { Issue.record("Expected tokens type error") }
+        #expect(throws: PackValidationError.self) { try TextTemplate("{network.interface:pct0}") }
+        let good = try TextTemplate("{network.interface:str}")
+        #expect(good.render { _ in .string("en1") } == "en1")
+    }
+    @Test func rejectsUnknownKeyAndBadBinding() throws {
+        let source = try #require(BuiltInPacks.all.first)
+        let badKey = source.json5.replacingOccurrences(of: "color: '$ink'", with: "colr: '$ink'")
+        if case .failure(let error) = PackCompiler.compile(data: Data(badKey.utf8)) {
+            #expect(error.message.contains("did you mean 'color'"))
+        } else { Issue.record("Expected unknown key error") }
+        let badMetric = source.json5.replacingOccurrences(of: "bind: 'cpu.history'", with: "bind: 'memory.pressure'")
+        if case .success = PackCompiler.compile(data: Data(badMetric.utf8)) { Issue.record("Expected metric kind error") }
+    }
+    @Test func safeTemplates() throws {
+        let template = try TextTemplate("%s %@ %n {cpu.total:pct0}")
+        #expect(template.render { _ in .number(0.5) } == "%s %@ %n 50%")
+        #expect(throws: PackValidationError.self) { try TextTemplate("{cpu.totl}") }
+    }
+    @Test func limits() throws {
+        if case .success = PackCompiler.compile(data: Data(repeating: 32, count: 256 * 1024 + 1)) { Issue.record("Expected file size error") }
+        let source = try #require(BuiltInPacks.all.first)
+        for text in [source.json5.replacingOccurrences(of: "columns: 240", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
+            if case .success = PackCompiler.compile(data: Data(text.utf8)) { Issue.record("Expected validation error") }
+        }
+        let lowAlpha = source.json5.replacingOccurrences(of: "#eef1f6ff", with: "#eef1f640")
+        let pack = try PackCompiler.compile(data: Data(lowAlpha.utf8)).get(), fixture = PackCompiler.standardDisplayFixtures[0]
+        #expect(throws: PackValidationError.self) { try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale) }
+    }
+    @Test func rejectsSymlinkEscape() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = root.appendingPathComponent("escape")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
+        #expect(throws: PackValidationError.self) { try PackCompiler.loadPackFile(at: link, withinRoot: root) }
+    }
+    @Test func contrastWarning() throws {
+        let source = try #require(BuiltInPacks.all.first)
+        let text = source.json5.replacingOccurrences(of: "#eef1f6ff", with: "#181a1eff")
+        let pack = try PackCompiler.compile(data: Data(text.utf8)).get(), fixture = PackCompiler.standardDisplayFixtures[0]
+        let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+        #expect(!plan.warnings.isEmpty)
+    }
+}

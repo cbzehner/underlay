@@ -1,0 +1,403 @@
+import Foundation
+
+public struct MetricGroup: OptionSet, Sendable, Equatable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let coreFast = Self(rawValue: 1 << 0)
+    public static let perCore = Self(rawValue: 1 << 1)
+    public static let network = Self(rawValue: 1 << 2)
+    public static let processes = Self(rawValue: 1 << 3)
+}
+
+public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
+
+public enum MetricID: String, CaseIterable, Codable, Sendable {
+    case cpuTotal = "cpu.total", cpuUser = "cpu.user", cpuSystem = "cpu.system"
+    case memoryUsedFraction = "memory.usedFraction", memoryUsedBytes = "memory.usedBytes", memoryTotalBytes = "memory.totalBytes"
+    case memoryAppBytes = "memory.appBytes", memoryWiredBytes = "memory.wiredBytes", memoryCompressedBytes = "memory.compressedBytes", memorySwapUsedBytes = "memory.swapUsedBytes"
+    case networkRxRate = "network.rxRate", networkTxRate = "network.txRate", networkInterface = "network.interface"
+    case hostLoad1m = "host.load1m", hostUptimeSec = "host.uptimeSec"
+    case cpuHistory = "cpu.history", memoryHistory = "memory.history", networkRxHistory = "network.rxHistory", networkTxHistory = "network.txHistory"
+    case cpuCores = "cpu.cores", memorySegments = "memory.segments"
+    case memoryPressure = "memory.pressure"
+    case procTopCpu = "proc.topCpu", procTopMem = "proc.topMem"
+
+    public var kind: MetricKind {
+        switch self {
+        case .networkInterface: return .string
+        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory: return .series
+        case .cpuCores, .memorySegments: return .vector
+        case .memoryPressure: return .state
+        case .procTopCpu, .procTopMem: return .table
+        default: return .scalar
+        }
+    }
+
+    public var group: MetricGroup {
+        switch self {
+        case .cpuCores: return .perCore
+        case .networkRxRate, .networkTxRate, .networkInterface, .networkRxHistory, .networkTxHistory: return .network
+        case .procTopCpu, .procTopMem: return .processes
+        default: return .coreFast
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .cpuTotal: return "Aggregate CPU busy fraction (0..1)"
+        case .cpuUser: return "User-space CPU fraction (0..1)"
+        case .cpuSystem: return "Kernel/system CPU fraction (0..1)"
+        case .memoryUsedFraction: return "Used memory fraction (0..1)"
+        case .memoryUsedBytes: return "Used memory bytes"
+        case .memoryTotalBytes: return "Total physical RAM bytes"
+        case .memoryAppBytes: return "App memory bytes"
+        case .memoryWiredBytes: return "Wired kernel memory bytes"
+        case .memoryCompressedBytes: return "Compressed memory bytes"
+        case .memorySwapUsedBytes: return "Swap used bytes"
+        case .networkRxRate: return "Primary interface receive bytes/sec"
+        case .networkTxRate: return "Primary interface transmit bytes/sec"
+        case .networkInterface: return "Primary interface name (e.g. en0)"
+        case .hostLoad1m: return "1-minute load average"
+        case .hostUptimeSec: return "System uptime seconds"
+        case .cpuHistory: return "Recent CPU busy fraction series"
+        case .memoryHistory: return "Recent memory used fraction series"
+        case .networkRxHistory: return "Recent network Rx rate series"
+        case .networkTxHistory: return "Recent network Tx rate series"
+        case .cpuCores: return "Per-core CPU busy fractions (0..1)"
+        case .memorySegments: return "Memory breakdown fractions [app, wired, compressed, swap]"
+        case .memoryPressure: return "macOS memory pressure state (normal|warning|critical|unknown)"
+        case .procTopCpu: return "Top processes sorted by CPU%"
+        case .procTopMem: return "Top processes sorted by physical footprint"
+        }
+    }
+}
+
+public enum ValueFormat: String, CaseIterable, Codable, Sendable {
+    case pct0, pct1, gib1, bytes, rate, int, float1, float2, str, state, uptime
+}
+
+public enum MetricValue: Equatable, Sendable {
+    case number(Double), string(String), state(String), unavailable
+}
+
+public enum TemplateSegment: Equatable, Sendable {
+    case literal(String), value(MetricID, ValueFormat)
+}
+
+public struct PackValidationError: Error, Equatable, LocalizedError, Sendable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
+func suggestion(_ input: String, _ candidates: [String]) -> String {
+    guard input.count <= 64 else { return "" }
+    let shortCandidates = candidates.filter { $0.count <= 64 }
+    func distance(_ a: String, _ b: String) -> Int {
+        let aa = Array(a), bb = Array(b)
+        var row = Array(0...bb.count)
+        for (i, x) in aa.enumerated() {
+            var next = [i + 1]
+            for (j, y) in bb.enumerated() {
+                next.append(min(next[j] + 1, row[j + 1] + 1, row[j] + (x == y ? 0 : 1)))
+            }
+            row = next
+        }
+        return row[bb.count]
+    }
+    guard let best = shortCandidates.min(by: { distance(input, $0) < distance(input, $1) }),
+          distance(input, best) <= max(2, input.count / 3) else { return "" }
+    return "; did you mean '\(best)'?"
+}
+
+public struct TextTemplate: Equatable, Sendable {
+    public let segments: [TemplateSegment]
+
+    public init(_ text: String) throws {
+        var parts: [TemplateSegment] = []
+        var rest = text[...]
+        while let start = rest.firstIndex(of: "{") {
+            if start > rest.startIndex { parts.append(.literal(String(rest[..<start]))) }
+            guard let end = rest[start...].firstIndex(of: "}") else {
+                throw PackValidationError("Unclosed template placeholder")
+            }
+            let inner = rest[rest.index(after: start)..<end]
+            let fields = inner.split(separator: ":", omittingEmptySubsequences: false)
+            guard fields.count <= 2, let name = fields.first, !name.isEmpty else {
+                throw PackValidationError("Invalid template placeholder")
+            }
+            let metricName = String(name)
+            guard let metric = MetricID(rawValue: metricName) else {
+                throw PackValidationError("Unknown metric '\(metricName)'" + suggestion(metricName, MetricID.allCases.map(\.rawValue)))
+            }
+            guard metric.kind == .scalar || metric.kind == .state || metric.kind == .string else {
+                throw PackValidationError("Metric '\(metricName)' cannot be used in text template")
+            }
+            let format: ValueFormat
+            if fields.count == 2 {
+                let fmtStr = String(fields[1])
+                guard let parsed = ValueFormat(rawValue: fmtStr) else {
+                    throw PackValidationError("Unknown format '\(fmtStr)'" + suggestion(fmtStr, ValueFormat.allCases.map(\.rawValue)))
+                }
+                if metric.kind == .string && parsed != .str {
+                    throw PackValidationError("String metric '\(metricName)' requires format 'str'")
+                }
+                format = parsed
+            } else {
+                format = metric.kind == .state ? .state : (metric.kind == .string ? .str : .float1)
+            }
+            parts.append(.value(metric, format))
+            rest = rest[rest.index(after: end)...]
+        }
+        if !rest.isEmpty { parts.append(.literal(String(rest))) }
+        self.segments = parts
+    }
+
+    public func render(resolve: (MetricID) -> MetricValue) -> String {
+        segments.map { segment in
+            switch segment {
+            case .literal(let text): return text
+            case .value(let id, let format):
+                switch resolve(id) {
+                case .string(let value), .state(let value): return value
+                case .unavailable: return "--"
+                case .number(let value):
+                    switch format {
+                    case .pct0: return formatFixed(value * 100, digits: 0) + "%"
+                    case .pct1: return formatFixed(value * 100, digits: 1) + "%"
+                    case .gib1: return formatFixed(value / 1_073_741_824, digits: 1) + "G"
+                    case .bytes: return formatBytes(value)
+                    case .rate: return formatRate(value)
+                    case .int: return formatFixed(value, digits: 0)
+                    case .float2: return formatFixed(value, digits: 2)
+                    case .uptime: return formatUptime(value)
+                    default: return formatFixed(value, digits: 1)
+                    }
+                }
+            }
+        }.joined()
+    }
+}
+
+public func formatFixed(_ value: Double, digits: Int) -> String {
+    guard value.isFinite, (0...6).contains(digits), abs(value) < 1e12 else { return "--" }
+    let factor = pow(10.0, Double(digits))
+    let rounded = (abs(value) * factor).rounded()
+    let whole = UInt64(rounded / factor)
+    let fraction = UInt64(rounded.truncatingRemainder(dividingBy: factor))
+    let sign = value < 0 && rounded != 0 ? "-" : ""
+    guard digits > 0 else { return sign + String(whole) }
+    let tail = String(fraction)
+    return sign + String(whole) + "." + String(repeating: "0", count: max(0, digits - tail.count)) + tail
+}
+
+public func formatBytes(_ value: Double) -> String {
+    guard value.isFinite, value >= 0 else { return "--" }
+    var n = value
+    let units = ["B", "K", "M", "G", "T"]
+    var i = 0
+    while n >= 1024 && i < units.count - 1 { n /= 1024; i += 1 }
+    return formatFixed(n, digits: i <= 1 ? 0 : 1) + units[i]
+}
+
+public func formatRate(_ value: Double) -> String {
+    guard value.isFinite, value >= 0 else { return "--" }
+    if value < 1024 { return formatFixed(value, digits: 0) + " B/s" }
+    if value < 1_048_576 { return formatFixed(value / 1024, digits: 0) + " K/s" }
+    return formatFixed(value / 1_048_576, digits: 1) + " M/s"
+}
+
+public func formatUptime(_ value: Double) -> String {
+    guard value.isFinite, value >= 0, value < 1e12 else { return "--" }
+    let s = Int(value)
+    return "\(s / 86400)d \((s % 86400) / 3600)h \((s % 3600) / 60)m"
+}
+
+public struct RGBA8: Equatable, Hashable, Codable, Sendable {
+    public var r, g, b, a: UInt8
+    public init(r: UInt8, g: UInt8, b: UInt8, a: UInt8 = 255) { self.r = r; self.g = g; self.b = b; self.a = a }
+    public init?(hex: String) {
+        guard hex.first == "#" else { return nil }
+        var s = String(hex.dropFirst())
+        if s.count == 3 { s = s.map { "\($0)\($0)" }.joined() }
+        guard (s.count == 6 || s.count == 8), let v = UInt64(s, radix: 16) else { return nil }
+        if s.count == 6 {
+            self.init(r: UInt8((v >> 16) & 255), g: UInt8((v >> 8) & 255), b: UInt8(v & 255))
+        } else {
+            self.init(r: UInt8((v >> 24) & 255), g: UInt8((v >> 16) & 255), b: UInt8((v >> 8) & 255), a: UInt8(v & 255))
+        }
+    }
+    public func relativeLuminance() -> Double {
+        func ch(_ c: UInt8) -> Double { let v = Double(c) / 255; return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    }
+    public func composited(over bg: RGBA8) -> RGBA8 {
+        let f = Double(a) / 255, ba = Double(bg.a) / 255, out = f + ba * (1 - f)
+        func mix(_ x: UInt8, _ y: UInt8) -> UInt8 { out == 0 ? 0 : UInt8((Double(x) * f / out + Double(y) * ba * (1 - f) / out).rounded()) }
+        return RGBA8(r: mix(r, bg.r), g: mix(g, bg.g), b: mix(b, bg.b), a: UInt8((out * 255).rounded()))
+    }
+    public func contrastRatio(against other: RGBA8) -> Double {
+        let x = relativeLuminance(), y = other.relativeLuminance()
+        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+    }
+}
+
+public enum PackMode: String, CaseIterable, Equatable, Codable, Sendable {
+    case full, compact
+    public var label: String { self == .full ? "Full Desktop" : "Compact" }
+}
+public enum ChromeStyle: String, CaseIterable, Equatable, Codable, Sendable { case box, chamfer, brackets, elbow, block, hazard, none }
+public enum WidgetKind: String, CaseIterable, Equatable, Codable, Sendable { case dotPlot, trace, arc, segments, matrix, text, table, hazard }
+public enum PlotStyle: String, CaseIterable, Equatable, Codable, Sendable { case braille, lagometer, mirror, line, area }
+public enum AnchorKind: String, CaseIterable, Equatable, Codable, Sendable { case fill, topLeft, top, topRight, left, center, right, bottomLeft, bottom, bottomRight }
+public enum StackAxis: String, CaseIterable, Equatable, Codable, Sendable { case v, h, z }
+public enum TextAlign: String, CaseIterable, Equatable, Codable, Sendable { case leading, center, trailing }
+public enum RuleOp: String, CaseIterable, Equatable, Codable, Sendable { case gt, gte, lt, lte, eq }
+public enum LengthSpec: Equatable, Sendable { case pt(Double), percent(Double), vmin(Double) }
+public enum TrackSpec: Equatable, Sendable { case fr(Double), pt(Double) }
+
+public struct PackSize: Equatable, Sendable {
+    public var width, height: Double
+    public init(width: Double, height: Double) { self.width = width; self.height = height }
+}
+
+public struct PackRect: Equatable, Sendable {
+    public var x, y, width, height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) { self.x = x; self.y = y; self.width = width; self.height = height }
+    public func union(_ b: Self) -> Self {
+        let l = min(x, b.x), t = min(y, b.y)
+        return Self(x: l, y: t, width: max(x + width, b.x + b.width) - l, height: max(y + height, b.y + b.height) - t)
+    }
+    public func clamped(to b: Self) -> Self {
+        let l = max(x, b.x), t = max(y, b.y)
+        let r = max(l, min(x + width, b.x + b.width)), d = max(t, min(y + height, b.y + b.height))
+        return Self(x: min(l, b.x + b.width), y: min(t, b.y + b.height), width: r - l, height: d - t)
+    }
+    public func snapped(scale: Double) -> Self {
+        guard scale.isFinite, scale > 0 else { return self }
+        let l = (x * scale).rounded() / scale, t = (y * scale).rounded() / scale
+        let r = ((x + width) * scale).rounded() / scale, b = ((y + height) * scale).rounded() / scale
+        return Self(x: l, y: t, width: max(0, r - l), height: max(0, b - t))
+    }
+}
+
+public struct ArcSweep: Equatable, Sendable {
+    public var startDeg, endDeg: Double
+    public init(startDeg: Double, endDeg: Double) { self.startDeg = startDeg; self.endDeg = endDeg }
+}
+
+public struct CompiledWidget: Equatable, Sendable {
+    public var kind: WidgetKind
+    public var bind: [MetricID]
+    public var template: TextTemplate?
+    public var color: RGBA8
+    public var secondaryColor: RGBA8?
+    public var fontSize: Double
+    public var align: TextAlign
+    public var style: PlotStyle?
+    public var columns: Int
+    public var rows: Int
+    public var size: TrackSpec
+    public var aspect: Double?
+    public var prefix: String?
+    public var sweep: ArcSweep?
+    public var lineWidth: Double
+    public var dash: [Double]?
+    public var radiusScale: Double
+}
+
+public struct CompiledPanel: Equatable, Sendable {
+    public var id: String
+    public var title: String?
+    public var chrome: ChromeStyle
+    public var scrim: RGBA8
+    public var border: RGBA8
+    public var accent: RGBA8
+    public var cornerRadius: Double
+    public var inset: Double
+    public var gap: Double
+    public var stack: StackAxis
+    public var widgets: [CompiledWidget]
+}
+
+public struct CompiledCell: Equatable, Sendable {
+    public var panel: String
+    public var col, row, colSpan, rowSpan: Int
+}
+
+public struct CompiledRegion: Equatable, Sendable {
+    public var anchor: AnchorKind
+    public var inset: Double
+    public var gap: Double
+    public var width: LengthSpec
+    public var height: LengthSpec
+    public var cols: [TrackSpec]
+    public var rows: [TrackSpec]
+    public var cells: [CompiledCell]
+}
+
+public struct CompiledLayout: Equatable, Sendable {
+    public var regions: [CompiledRegion]
+    public var maxAspect: Double?
+    public var portrait: String?
+}
+
+public struct RuleOverride: Equatable, Sendable {
+    public var accent: RGBA8?
+    public var border: RGBA8?
+    public var scrim: RGBA8?
+    public var chrome: ChromeStyle?
+}
+
+public struct CompiledRule: Equatable, Sendable {
+    public var scope: String?
+    public var metric: MetricID
+    public var op: RuleOp
+    public var numericValue: Double?
+    public var clearNumericValue: Double?
+    public var stateValue: String?
+    public var holdTicks: Int
+    public var set: RuleOverride
+}
+
+public struct CompiledPack: Equatable, Sendable {
+    public var id, name, description: String
+    public var panels: [String: CompiledPanel]
+    public var layouts: [String: CompiledLayout]
+    public var rules: [CompiledRule]
+    public var requiredGroups: MetricGroup
+}
+
+public struct PlacedWidget: Equatable, Sendable {
+    public var widget: CompiledWidget
+    public var rect: PackRect
+}
+
+public struct PlacedPanel: Equatable, Sendable {
+    public var panel: CompiledPanel
+    public var rect: PackRect
+    public var widgets: [PlacedWidget]
+}
+
+public struct ResourceEstimate: Equatable, Sendable {
+    public var expandedLayers = 0
+    public var plotTexels = 0
+    public var shapeAreaPx = 0
+    public var ownedRasterBytes = 0
+    public init() {}
+}
+
+public struct ResolvedDisplayPlan: Equatable, Sendable {
+    public var panels: [PlacedPanel]
+    public var windowBounds: PackRect
+    public var resources: ResourceEstimate
+    public var requiredGroups: MetricGroup
+    public var warnings: [String]
+}
+
+public struct DisplayFixture: Equatable, Sendable {
+    public var name: String
+    public var size: PackSize
+    public var backingScale: Double
+    public var visibleRect: PackRect { PackRect(x: 0, y: 0, width: size.width, height: size.height) }
+}
