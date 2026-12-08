@@ -77,7 +77,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         image.isTemplate = true; item.button?.image = image; menu.delegate = self; item.menu = menu; statusItem = item
         state.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        updatePower()
+        state.isOnBattery = readIsOnBattery()
         let context = Unmanaged.passUnretained(self).toOpaque()
         powerSource = IOPSNotificationCreateRunLoopSource({ context in
             guard let context else { return }
@@ -118,17 +118,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.removeObserver(self)
         controllers.forEach { $0.teardown() }
     }
-    func updatePower() {
+    func readIsOnBattery() -> Bool {
         if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(), let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() {
-            state.isOnBattery = (source as String) == kIOPSBatteryPowerValue
+            return (source as String) == kIOPSBatteryPowerValue
         }
+        return state.isOnBattery
+    }
+    func updatePower() {
+        state.isOnBattery = readIsOnBattery()
         reschedule()
     }
     @objc func sleeping() { state.isSleeping = true; reschedule() }
     @objc func waking() { state.isSleeping = false; reschedule() }
     @objc func locked() { state.isScreenLocked = true; reschedule() }
     @objc func unlocked() { state.isScreenLocked = false; reschedule() }
-    @objc func powerModeChanged() { state.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled; reschedule() }
+    @objc func powerModeChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.state.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+            self.reschedule()
+        }
+    }
     @objc func screensChanged() {
         screenWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.rebuildDisplays() }
@@ -142,7 +152,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func rebuildDisplays() {
         controllers.forEach { $0.teardown() }; controllers.removeAll()
-        renderedDisplayIDs.removeAll()
         if !state.isHidden {
             for screen in NSScreen.screens {
                 guard let identity = DisplayIdentity(screen: screen) else { continue }
@@ -189,7 +198,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else if let q = lastFrame?.snapshot.quantized { status = "CPU \(q.cpuPercent)% · MEM \(q.memoryPercent)%" }
         else { status = "Waiting for telemetry" }
         add(status, nil)
-        let impact = selfImpact()
+        let impact = selfImpact(sinceLaunch: false)
         add(String(format: "Self: %.1f MiB · %.1f%% CPU", impact.0, impact.1), nil)
         menu.addItem(.separator())
         for screen in NSScreen.screens {
@@ -225,7 +234,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleLowPower() { config.pauseOnLowPower.toggle(); save(); reschedule() }
     @objc func toggleCapture() { config.hideInScreenCapture.toggle(); save(); rebuildDisplays() }
     @objc func openConfig() { if !FileManager.default.fileExists(atPath: configURL.path) { save() }; NSWorkspace.shared.open(configURL) }
-    func selfImpact() -> (Double, Double) {
+    func selfImpact(sinceLaunch: Bool = false) -> (Double, Double) {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
         let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
@@ -236,15 +245,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mach_timebase_info(&tb)
         let ns = Double(usage.ri_user_time &+ usage.ri_system_time) * Double(tb.numer) / Double(tb.denom)
         let cpu = status == 0 ? ns / 1e9 : 0
-        let previous = lastCPU ?? (started, 0)
+        let previous = sinceLaunch ? (time: started, cpu: 0.0) : (lastCPU ?? (started, 0))
         let percent = max(0, cpu - previous.cpu) / max(0.001, now - previous.time) * 100
-        lastCPU = (now, cpu)
+        if !sinceLaunch { lastCPU = (now, cpu) }
         return (result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0, percent)
     }
     @objc func quit() {
         timer?.cancel(); timer = nil; generation += 1
         if options.json {
-            let impact = selfImpact(), sorted = renderTimes.sorted()
+            let impact = selfImpact(sinceLaunch: true), sorted = renderTimes.sorted()
             let quantized: Any = lastFrame.flatMap { try? JSONEncoder().encode($0.snapshot.quantized) }.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? NSNull()
             let summary: [String: Any] = ["physFootprintMB": impact.0, "avgCpuPct": impact.1, "configuredDisplays": controllers.count, "displaysRendered": renderedDisplayIDs.count, "ticks": ticks, "blits": blits, "skippedUnchanged": skipped, "avgRenderUs": sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count), "p95RenderUs": sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))], "lastQuantized": quantized]
             if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text); fflush(stdout) }

@@ -12,6 +12,7 @@
     set -euo pipefail
 
     python3 -m unittest discover -s spike -p 'test_*.py' -v
+    python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
     if [ "$(uname -s)" = "Darwin" ] && command -v /usr/bin/swiftc >/dev/null 2>&1; then
       testing_plugins="$(env -u SDKROOT -u DEVELOPER_DIR /usr/bin/xcode-select -p)/usr/lib/swift/host/plugins/testing"

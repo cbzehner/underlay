@@ -41,7 +41,7 @@ python3 spike/bench.py
 
 ## Configuration
 
-Stratum reads `~/.config/stratum/config` (falling back to `$XDG_CONFIG_HOME/stratum/config`, or override with `STRATUM_CONFIG` or `--config <path>`) and reloads automatically on atomic editor saves. Menu-bar changes write back to the same file using the canonical serializer (comments and unknown keys are not preserved).
+Stratum selects its config path in this order: `--config <path>`, `STRATUM_CONFIG`, `$XDG_CONFIG_HOME/stratum/config`, then `~/.config/stratum/config`. It reloads automatically on atomic editor saves. Menu-bar changes write back to the same file using the canonical serializer (comments and unknown keys are not preserved).
 
 ```ini
 interval_ac_ms = 2000
@@ -53,3 +53,7 @@ layout.external = horizon
 # Optional per-display override (takes precedence over built-in/external; written by menu-bar selection):
 # layout.<DISPLAY-UUID> = canvas
 ```
+
+## Packaging
+
+Run `./scripts/package-release.sh --local` to build an ad-hoc signed `dist/Stratum.app`, a DMG, and a cask. Run `./scripts/package-release.sh --release` for Developer ID signing and notarization using the release variables in `secretspec.toml`. Sparkle 2 appcast signing requires `sign_update` and `SPARKLE_EDDSA_PRIVATE_KEY`.

@@ -1,0 +1,16 @@
+cask "stratum" do
+  version "@VERSION@"
+  sha256 "@DMG_SHA256@"
+
+  url "@DMG_URL@"
+  name "Stratum"
+  desc "Native macOS live desktop telemetry underlay"
+  homepage "https://github.com/cbzehner/stratum"
+
+  depends_on macos: ">= :sonoma"
+  depends_on arch: :arm64
+
+  app "Stratum.app"
+
+  zap trash: ["~/.config/stratum"]
+end
