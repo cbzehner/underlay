@@ -225,6 +225,7 @@ public enum PackCompiler {
             }
             let panelAccent = try color(d["accent"], p + ".accent", default: defaultAccentHex)
 
+            let modCompact = panelModule != nil ? (try bool(d["compact"], p + ".compact", default: false)) : false
             var widgets: [CompiledWidget] = []
             if let panelModule {
                 let modRows: Int?
@@ -235,7 +236,6 @@ public enum PackCompiler {
                 } else {
                     modRows = nil
                 }
-                let compact = try bool(d["compact"], p + ".compact", default: false)
                 func tokenOrHex(_ keys: [String], _ hex: String) -> RGBA8 {
                     for k in keys { if let c = resolvedTokens[k] { return c } }
                     return RGBA8(hex: hex)!
@@ -260,7 +260,7 @@ public enum PackCompiler {
                     sky: tokenOrHex(["sky", "cyan"], "#38bdf8ff"),
                     violet: tokenOrHex(["violet"], "#a78bfaff")
                 )
-                widgets = try PanelModuleLibrary.expand(module: panelModule, rows: modRows, compact: compact, palette: palette)
+                widgets = try PanelModuleLibrary.expand(module: panelModule, rows: modRows, compact: modCompact, palette: palette)
                 widgetCount += widgets.count
                 for w in widgets {
                     for m in w.bind { groups.formUnion(m.group) }
@@ -420,12 +420,11 @@ public enum PackCompiler {
             }
             }
             let inset = try number(d["inset"], p + ".inset", default: panelModule != nil ? 12 : 10)
-            let gap = try number(d["gap"], p + ".gap", default: panelModule != nil ? 6 : 6)
+            let gap = try number(d["gap"], p + ".gap", default: 6)
             let radius = try number(d["cornerRadius"], p + ".cornerRadius", default: panelModule != nil ? 6 : 5)
             guard inset >= 0, gap >= 0, radius >= 0 else { throw PackValidationError("Negative geometry in \(p)") }
             let defaultScrim = (panelModule != nil && resolvedTokens["bg"] != nil) ? "$bg" : "#0e1014b8"
             let defaultBorder = (panelModule != nil && resolvedTokens["hairline"] != nil) ? "$hairline" : "#ffffff33"
-            let modCompact = panelModule != nil ? (try bool(d["compact"], p + ".compact", default: false)) : false
             let defaultStack: StackAxis = panelModule.map { PanelModuleLibrary.defaultStack(for: $0, compact: modCompact) } ?? .v
             let resolvedTitle: String?
             if let rawTitle = d["title"] {
@@ -742,17 +741,33 @@ public enum PackCompiler {
                     for cell in compCells where cell.col <= c && (cell.col + cell.colSpan) > c && cell.colSpan > 1 {
                         for r in cell.row..<(cell.row + cell.rowSpan) { blockedRows.insert(r) }
                     }
+                    // Preserve intentional empty cells in the same column by treating rows covered by neither
+                    // a visible cell nor a hidden cell as vertical redistribution barriers.
+                    for r in 0..<rows.count {
+                        let origR = activeRows[r]
+                        let coveredByVisible = compCells.contains { cell in
+                            cell.col <= c && (cell.col + cell.colSpan) > c
+                                && cell.row <= r && (cell.row + cell.rowSpan) > r
+                        }
+                        let coveredByHidden = hiddenTransposedCells.contains { hc in
+                            hc.col <= origC && origC < (hc.col + hc.colSpan)
+                                && hc.row <= origR && origR < (hc.row + hc.rowSpan)
+                        }
+                        if !coveredByVisible && !coveredByHidden {
+                            blockedRows.insert(r)
+                        }
+                    }
                     var segStart = 0
                     while segStart < rows.count {
                         while segStart < rows.count && blockedRows.contains(segStart) { segStart += 1 }
                         var segEnd = segStart
                         while segEnd < rows.count && !blockedRows.contains(segEnd) { segEnd += 1 }
                         if segEnd > segStart {
-                            let origSegStart = segStart == 0 ? 0 : activeRows[segStart - 1] + 1
-                            let origSegEnd = segEnd == activeRows.count ? rawRowTracks.count : activeRows[segEnd]
                             let freedByHidden = hiddenTransposedCells.contains { hc in
                                 hc.col <= origC && origC < (hc.col + hc.colSpan)
-                                    && hc.row < origSegEnd && (hc.row + hc.rowSpan) > origSegStart
+                                    && activeRows[segStart..<segEnd].contains { origR in
+                                        hc.row <= origR && origR < (hc.row + hc.rowSpan)
+                                    }
                             }
                             let segIndices = compCells.indices.filter { idx in
                                 let cell = compCells[idx]

@@ -40,7 +40,7 @@ public enum BuiltInPacks {
               },
               panels: {
                 agents: { module: 'agents', rows: 7, accent: '$ok' },
-                aiQuotas: { module: 'aiQuotas', rows: 5, accent: '$violet', collapseWhenUnavailable: 'ai.quotaState' },
+                aiQuotas: { module: 'aiQuotas', rows: 9, accent: '$violet', collapseWhenUnavailable: 'ai.quotaState' },
                 devPorts: { module: 'devPorts', rows: 6, accent: '$sky' },
                 egressAtlas: { module: 'egressAtlas', rows: 6, accent: '$sky' },
                 route: { module: 'route', accent: '$sky', secondaryAccent: '$violet' },
@@ -64,7 +64,7 @@ public enum BuiltInPacks {
                 full: {
                   regions: [{
                     anchor: 'fill', inset: 14, gap: 10,
-                    cols: ['1.05fr', '1.12fr', '0.95fr'], rows: ['1.15fr', '0.88fr', '1.0fr', '42pt'],
+                    cols: ['1.05fr', '1.12fr', '0.95fr'], rows: ['1.05fr', '1.05fr', '0.95fr', '42pt'],
                     cells: [
                       { panel: 'agents', cell: [0, 0, 1, 1] },
                       { panel: 'aiQuotas', cell: [0, 1, 1, 1] },
@@ -81,7 +81,7 @@ public enum BuiltInPacks {
                 'full@portrait': {
                   regions: [{
                     anchor: 'fill', inset: 14, gap: 10,
-                    cols: ['1fr', '1fr'], rows: ['1.05fr', '0.9fr', '1.0fr', '0.95fr', '42pt'],
+                    cols: ['1fr', '1fr'], rows: ['1.05fr', '1.05fr', '0.95fr', '0.90fr', '42pt'],
                     cells: [
                       { panel: 'egressAtlas', cell: [0, 0, 2, 1] },
                       { panel: 'agents', cell: [0, 1, 1, 1] },

@@ -1447,6 +1447,38 @@ import Testing
         // Column 1 hid top-right -> bottom-right panel reclaims the vacated top-right space
         #expect(brCol.rect.height > brVis.rect.height + 100)
 
+        // Same-column intentional gap: 3-row grid with empty [0,0], hidden [0,1], visible [0,2], full right [1,0..2].
+        // Hiding [0,1] expands [0,2] into [0,1] ONLY while leaving the intentional [0,0] gap intact.
+        let sameColGapPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'same-col-gap', name: 'Same Column Gap',
+          panels: {
+            mid: { module: 'aiQuotas', collapseWhenUnavailable: 'ai.quotaState' },
+            bot: { module: 'cpu' },
+            right: { module: 'sentinel' }
+          },
+          layouts: {
+            full: { regions: [{ cols: ['1fr', '1fr'], rows: ['1fr', '1fr', '1fr'], cells: [
+              { panel: 'mid', cell: [0,1,1,1] },
+              { panel: 'bot', cell: [0,2,1,1] },
+              { panel: 'right', cell: [1,0,1,3] }
+            ] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'bot', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let sameGapVis = try PackCompiler.resolveLayout(pack: sameColGapPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: [])
+        let sameGapCol = try PackCompiler.resolveLayout(pack: sameColGapPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: ["mid"])
+        let midVis = try #require(sameGapVis.panels.first { $0.panel.id == "mid" })
+        let botVis = try #require(sameGapVis.panels.first { $0.panel.id == "bot" })
+        let botCol = try #require(sameGapCol.panels.first { $0.panel.id == "bot" })
+        let rightVis = try #require(sameGapVis.panels.first { $0.panel.id == "right" })
+        // botCol starts at midVis.rect.y (not rightVis.rect.y at row 0!) and spans rows 1..2
+        #expect(abs(botCol.rect.y - midVis.rect.y) <= 1.0)
+        #expect(botCol.rect.y > rightVis.rect.y + 100)
+        #expect(botCol.rect.height > botVis.rect.height + 100)
+        #expect(abs((botCol.rect.y + botCol.rect.height) - (botVis.rect.y + botVis.rect.height)) <= 1.0)
+
         // Wide tables span 100% flush width with quantized 0.125x scale steps; hero text stays crisp Retina
         let wide = PackCompiler.tableSurfaceMetrics(widthPt: 1200, heightPt: 260, rows: 10, fontSize: 11.5, backingScale: 2.0)
         #expect(wide.ptWidth == 1200.0)
@@ -1456,5 +1488,34 @@ import Testing
         #expect(narrow.ptWidth == 420.0 && narrow.scale == 2.0)
         let heroText = PackCompiler.textSurfaceMetrics(widthPt: 640, heightPt: 44, fontSize: 28, backingScale: 2.0)
         #expect(heroText.scale == 2.0)
+
+        // Workstation aiQuotas table allocates 9 rows so 8 accounts + the TODAY/TOK/CACHE footer all render without dropping the 8th account.
+        let wsPack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
+        let wsPlan = try PackCompiler.resolveLayout(pack: wsPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
+        let quotaPanel = try #require(wsPlan.panels.first { $0.panel.id == "aiQuotas" })
+        let quotaTable = try #require(quotaPanel.widgets.first { $0.widget.kind == .table })
+        #expect(quotaTable.widget.rows == 9)
+        let eightProviders = (1...8).map { i in
+            AIQuotaProviderRow(
+                id: "p\(i)", name: "Provider \(i)", window: "7d",
+                usedFraction: Double(i) * 0.1, paceLevel: .onPace, status: .ok
+            )
+        }
+        let eightQuota = AIQuotaSnapshot(
+            providers: eightProviders,
+            burnState: .nominal,
+            maxUsedFraction: 0.8,
+            todayCostUsd: 1.25,
+            todayTokens: 50_000,
+            cacheHitFraction: 0.4,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000_000_000)
+        )
+        let eightFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000_000_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: eightQuota),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        let projectedQuotas = TableProjector.project(widget: quotaTable.widget, availableWidthPt: quotaTable.rect.width, frame: eightFrame)
+        #expect(projectedQuotas.rows.count == 8)
+        #expect(projectedQuotas.statusMessage?.contains("TODAY $1.25") == true)
     }
 }

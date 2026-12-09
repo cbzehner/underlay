@@ -361,8 +361,9 @@ public enum CodingAgentProbeLogic {
         return keyed.map(\.row)
     }
 
+    /// Convenience overload when full `cwd` paths are unavailable; keeps each PID separate (no cross-PID merging).
     public static func groupAgentRows(_ agents: [CodingAgentRow]) -> [CodingAgentRow] {
-        groupAgentRows(agents.map { ($0, $0.worktree == "--" ? nil : $0.worktree) })
+        groupAgentRows(agents.map { ($0, nil) })
     }
 
     public static func summarizeFleet(
@@ -422,6 +423,7 @@ public enum CodingAgentProbeLogic {
         )
     }
 
+    /// Convenience overload when full `cwd` paths are unavailable; keeps each PID separate (no cross-PID merging).
     public static func summarizeFleet(
         agents: [CodingAgentRow],
         displayLimit: Int = 16,
@@ -429,7 +431,7 @@ public enum CodingAgentProbeLogic {
         isBaseline: Bool
     ) -> CodingAgentSnapshot {
         summarizeFleet(
-            entries: agents.map { ($0, $0.worktree == "--" ? nil : $0.worktree) },
+            entries: agents.map { ($0, nil) },
             displayLimit: displayLimit,
             processStatus: processStatus,
             isBaseline: isBaseline

@@ -1061,6 +1061,19 @@ import Testing
         #expect(gSnap.agents[1].displayAgent == "agy" && gSnap.agents[1].worktree == "api" && gSnap.agents[1].instanceCount == 1 && gSnap.agents[1].key.pid == 12)
         #expect(gSnap.agents[2].worktree == "--" && gSnap.agents[2].instanceCount == 1)
         #expect(gSnap.agents[3].worktree == "--" && gSnap.agents[3].instanceCount == 1)
+
+        // Convenience overloads without full rawCwd keep distinct PIDs separate even when leaf worktree names match
+        let noCwdRows = [
+            CodingAgentRow(key: ProcessKey(pid: 20, startAbstime: 1), agent: .claude, worktree: "api", state: .active, cpuPercent: 12.0, footprintBytes: 100_000_000),
+            CodingAgentRow(key: ProcessKey(pid: 21, startAbstime: 1), agent: .claude, worktree: "api", state: .idle, cpuPercent: 0.5, footprintBytes: 90_000_000),
+        ]
+        let noCwdSnap = CodingAgentProbeLogic.summarizeFleet(
+            agents: noCwdRows, displayLimit: 16,
+            processStatus: DomainStatus(freshness: .live, updatedMonotonicNs: 100),
+            isBaseline: false
+        )
+        #expect(noCwdSnap.totalAgentCount == 2 && noCwdSnap.agents.count == 2)
+        #expect(CodingAgentProbeLogic.groupAgentRows(noCwdRows).count == 2)
     }
 
     @Test func devPulseGroupingAndOptionalFeedParsing() throws {

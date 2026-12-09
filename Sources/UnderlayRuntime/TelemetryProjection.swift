@@ -612,19 +612,19 @@ public enum TableProjector {
         case .aiQuotas:
             if availableWidthPt >= 380 {
                 return [
-                    TableColumnSpec(field: .name, label: "PROVIDER", align: .leading, width: .fr(1)),
-                    TableColumnSpec(field: .window, label: "WIN", align: .leading, width: .pt(34)),
-                    TableColumnSpec(field: .quotaBar, label: "USAGE", kind: .meter, align: .leading, width: .fr(1.1)),
-                    TableColumnSpec(field: .usedPct, label: "USED", align: .trailing, width: .pt(42)),
-                    TableColumnSpec(field: .pace, label: "PACE", kind: .pill, align: .leading, width: .pt(82)),
-                    TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(56)),
+                    TableColumnSpec(field: .name, label: "PROVIDER", align: .leading, width: .fr(1.4)),
+                    TableColumnSpec(field: .window, label: "WIN", align: .leading, width: .pt(32)),
+                    TableColumnSpec(field: .quotaBar, label: "USAGE", kind: .meter, align: .leading, width: .fr(0.85)),
+                    TableColumnSpec(field: .usedPct, label: "USED", align: .trailing, width: .pt(40)),
+                    TableColumnSpec(field: .pace, label: "PACE", kind: .pill, align: .leading, width: .pt(78)),
+                    TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(54)),
                 ]
             } else {
                 return [
-                    TableColumnSpec(field: .name, label: "PROVIDER", align: .leading, width: .fr(1)),
-                    TableColumnSpec(field: .quotaBar, label: "USAGE", kind: .meter, align: .leading, width: .fr(1)),
-                    TableColumnSpec(field: .pace, label: "PACE", kind: .pill, align: .leading, width: .pt(78)),
-                    TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(52)),
+                    TableColumnSpec(field: .name, label: "PROVIDER", align: .leading, width: .fr(1.3)),
+                    TableColumnSpec(field: .quotaBar, label: "USAGE", kind: .meter, align: .leading, width: .fr(0.8)),
+                    TableColumnSpec(field: .pace, label: "PACE", kind: .pill, align: .leading, width: .pt(74)),
+                    TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(50)),
                 ]
             }
         case .procAgents:
