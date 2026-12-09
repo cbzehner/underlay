@@ -64,13 +64,19 @@ public struct CodingAgentRow: Equatable, Codable, Sendable {
     public var cpuPercent: Double
     public var footprintBytes: UInt64
     public var awakeAgeSeconds: Double
+    public var instanceCount: Int
+
+    public var displayAgent: String {
+        instanceCount > 1 ? "\(agent.displayName) x\(instanceCount)" : agent.displayName
+    }
 
     public init(
         key: ProcessKey, agent: CodingAgentKind, worktree: String, state: CodingAgentActivityState,
-        cpuPercent: Double, footprintBytes: UInt64, awakeAgeSeconds: Double = 0
+        cpuPercent: Double, footprintBytes: UInt64, awakeAgeSeconds: Double = 0, instanceCount: Int = 1
     ) {
         self.key = key; self.agent = agent; self.worktree = worktree; self.state = state
-        self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes; self.awakeAgeSeconds = awakeAgeSeconds
+        self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes
+        self.awakeAgeSeconds = awakeAgeSeconds; self.instanceCount = max(1, instanceCount)
     }
 }
 
@@ -259,8 +265,108 @@ public enum CodingAgentProbeLogic {
         return args
     }
 
+    /// Collapses duplicate `(agent, fullCwd)` processes into a single scannable row
+    /// while preserving highest severity state and summed CPU, footprint, and instance counts.
+    /// Processes whose `rawCwd` is unknown (`nil`/empty) stay separate per PID so unrelated sessions never merge.
+    public static func groupAgentRows(_ entries: [(row: CodingAgentRow, rawCwd: String?)]) -> [CodingAgentRow] {
+        struct GroupKey: Hashable {
+            let agent: CodingAgentKind
+            let cwdKey: String
+        }
+        struct Accum {
+            var repKey: ProcessKey
+            var repSeverity: Int
+            var repCpu: Double
+            var repMem: UInt64
+            var worktree: String
+            var state: CodingAgentActivityState
+            var cpuSum: Double
+            var memSum: UInt64
+            var maxAwake: Double
+            var instances: Int
+        }
+        var groups: [GroupKey: Accum] = [:]
+        groups.reserveCapacity(entries.count)
+        for entry in entries {
+            let row = entry.row
+            let cwdKey: String
+            if let raw = entry.rawCwd, !raw.isEmpty {
+                cwdKey = raw
+            } else {
+                cwdKey = "\0pid:\(row.key.pid):\(row.key.startAbstime)"
+            }
+            let gk = GroupKey(agent: row.agent, cwdKey: cwdKey)
+            let count = max(1, row.instanceCount)
+            if var acc = groups[gk] {
+                let isBetterRep =
+                    row.state.severity > acc.repSeverity
+                    || (row.state.severity == acc.repSeverity && row.cpuPercent > acc.repCpu)
+                    || (row.state.severity == acc.repSeverity && row.cpuPercent == acc.repCpu && row.footprintBytes > acc.repMem)
+                    || (row.state.severity == acc.repSeverity && row.cpuPercent == acc.repCpu && row.footprintBytes == acc.repMem && row.key.pid < acc.repKey.pid)
+                if isBetterRep {
+                    acc.repKey = row.key
+                    acc.repSeverity = row.state.severity
+                    acc.repCpu = row.cpuPercent
+                    acc.repMem = row.footprintBytes
+                    acc.worktree = row.worktree
+                }
+                if row.state.severity > acc.state.severity {
+                    acc.state = row.state
+                }
+                acc.cpuSum += row.cpuPercent
+                acc.memSum &+= row.footprintBytes
+                acc.maxAwake = max(acc.maxAwake, row.awakeAgeSeconds)
+                acc.instances += count
+                groups[gk] = acc
+            } else {
+                groups[gk] = Accum(
+                    repKey: row.key,
+                    repSeverity: row.state.severity,
+                    repCpu: row.cpuPercent,
+                    repMem: row.footprintBytes,
+                    worktree: row.worktree,
+                    state: row.state,
+                    cpuSum: row.cpuPercent,
+                    memSum: row.footprintBytes,
+                    maxAwake: row.awakeAgeSeconds,
+                    instances: count
+                )
+            }
+        }
+        var keyed: [(cwdKey: String, row: CodingAgentRow)] = groups.map { key, acc in
+            (
+                cwdKey: key.cwdKey,
+                row: CodingAgentRow(
+                    key: acc.repKey,
+                    agent: key.agent,
+                    worktree: acc.worktree,
+                    state: acc.state,
+                    cpuPercent: acc.cpuSum,
+                    footprintBytes: acc.memSum,
+                    awakeAgeSeconds: acc.maxAwake,
+                    instanceCount: acc.instances
+                )
+            )
+        }
+        keyed.sort { a, b in
+            if a.row.state.severity != b.row.state.severity { return a.row.state.severity > b.row.state.severity }
+            if a.row.cpuPercent != b.row.cpuPercent { return a.row.cpuPercent > b.row.cpuPercent }
+            if a.row.footprintBytes != b.row.footprintBytes { return a.row.footprintBytes > b.row.footprintBytes }
+            if a.row.instanceCount != b.row.instanceCount { return a.row.instanceCount > b.row.instanceCount }
+            if a.row.agent.rawValue != b.row.agent.rawValue { return a.row.agent.rawValue < b.row.agent.rawValue }
+            if a.row.worktree != b.row.worktree { return a.row.worktree < b.row.worktree }
+            if a.cwdKey != b.cwdKey { return a.cwdKey < b.cwdKey }
+            return a.row.key.pid < b.row.key.pid
+        }
+        return keyed.map(\.row)
+    }
+
+    public static func groupAgentRows(_ agents: [CodingAgentRow]) -> [CodingAgentRow] {
+        groupAgentRows(agents.map { ($0, $0.worktree == "--" ? nil : $0.worktree) })
+    }
+
     public static func summarizeFleet(
-        agents: [CodingAgentRow],
+        entries: [(row: CodingAgentRow, rawCwd: String?)],
         displayLimit: Int = 16,
         processStatus: DomainStatus,
         isBaseline: Bool
@@ -271,16 +377,20 @@ public enum CodingAgentProbeLogic {
         if isBaseline || processStatus.freshness == .baseline {
             return CodingAgentSnapshot(agents: [], fleetState: .sampling, status: processStatus)
         }
+        var totalCount = 0
         var active = 0
         var waiting = 0
         var stalled = 0
         var cpuSum = 0.0
         var memSum: UInt64 = 0
-        for row in agents {
+        for entry in entries {
+            let row = entry.row
+            let count = max(1, row.instanceCount)
+            totalCount += count
             switch row.state {
-            case .stalled: stalled += 1
-            case .active, .running: active += 1
-            case .waiting: waiting += 1
+            case .stalled: stalled += count
+            case .active, .running: active += count
+            case .waiting: waiting += count
             case .idle: break
             }
             cpuSum += row.cpuPercent
@@ -293,14 +403,15 @@ public enum CodingAgentProbeLogic {
             fleetState = .active
         } else if waiting > 0 {
             fleetState = .waiting
-        } else if !agents.isEmpty {
+        } else if totalCount > 0 {
             fleetState = .idle
         } else {
             fleetState = .clear
         }
+        let grouped = groupAgentRows(entries)
         return CodingAgentSnapshot(
-            agents: Array(agents.prefix(max(0, displayLimit))),
-            totalAgentCount: agents.count,
+            agents: Array(grouped.prefix(max(0, displayLimit))),
+            totalAgentCount: totalCount,
             fleetState: fleetState,
             activeCount: active,
             waitingCount: waiting,
@@ -308,6 +419,20 @@ public enum CodingAgentProbeLogic {
             totalBusyCores: cpuSum / 100.0,
             totalFootprintBytes: memSum,
             status: processStatus
+        )
+    }
+
+    public static func summarizeFleet(
+        agents: [CodingAgentRow],
+        displayLimit: Int = 16,
+        processStatus: DomainStatus,
+        isBaseline: Bool
+    ) -> CodingAgentSnapshot {
+        summarizeFleet(
+            entries: agents.map { ($0, $0.worktree == "--" ? nil : $0.worktree) },
+            displayLimit: displayLimit,
+            processStatus: processStatus,
+            isBaseline: isBaseline
         )
     }
 }

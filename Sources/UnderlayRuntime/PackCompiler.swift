@@ -9,6 +9,43 @@ public enum PackCompiler {
     public static let maxAggregateShapeAreaPx = 8_000_000
     public static let maxAggregateRasterBytes = 48 * 1024 * 1024
 
+    public static let maxTextPixels = 64_000.0
+    public static let maxHeroTextPixels = 128_000.0
+    public static let maxTablePixels = 220_000.0
+
+    private static func quantizedScale(rawPx: Double, maxPixels: Double, backingScale: Double) -> Double {
+        guard rawPx > maxPixels else { return backingScale }
+        let ideal = backingScale * sqrt(maxPixels / rawPx)
+        // Quantize to 0.125x steps so GlyphAtlasCache reuses atlases across columns instead of churning on 4K displays.
+        return min(backingScale, max(0.5, floor(ideal * 8.0) / 8.0))
+    }
+
+    public static func textSurfaceMetrics(
+        widthPt: Double, heightPt: Double, fontSize: Double, backingScale: Double
+    ) -> (ptWidth: Double, ptHeight: Double, pixelWidth: Int, pixelHeight: Int, scale: Double) {
+        let ptW = max(1.0, fontSize >= 22 ? min(widthPt, 640.0) : widthPt)
+        let ptH = min(max(fontSize * 1.4, 18.0), max(1.0, heightPt))
+        let cap = fontSize >= 22 ? maxHeroTextPixels : maxTextPixels
+        let rawPx = max(1.0, ptW * ptH * backingScale * backingScale)
+        let tScale = quantizedScale(rawPx: rawPx, maxPixels: cap, backingScale: backingScale)
+        let pw = max(1, Int(ceil(ptW * tScale)))
+        let ph = max(1, Int(ceil(ptH * tScale)))
+        return (ptW, ptH, pw, ph, tScale)
+    }
+
+    public static func tableSurfaceMetrics(
+        widthPt: Double, heightPt: Double, rows: Int, fontSize: Double, backingScale: Double
+    ) -> (ptWidth: Double, ptHeight: Double, pixelWidth: Int, pixelHeight: Int, scale: Double) {
+        let ptW = max(1.0, widthPt)
+        let ptH = min(max(1.0, heightPt), Double(rows + 1) * max(fontSize * 1.55, 16.0) + 22.0)
+        // Span full panel width flush to the right edge while bounding raster memory on wide/4K displays.
+        let rawPx = max(1.0, ptW * ptH * backingScale * backingScale)
+        let tScale = quantizedScale(rawPx: rawPx, maxPixels: maxTablePixels, backingScale: backingScale)
+        let pw = max(1, Int(ceil(ptW * tScale)))
+        let ph = max(1, Int(ceil(ptH * tScale)))
+        return (ptW, ptH, pw, ph, tScale)
+    }
+
     public static func aggregateResources(_ plans: [ResolvedDisplayPlan]) -> ResourceEstimate {
         plans.reduce(ResourceEstimate()) { $0.adding($1.resources) }
     }
@@ -83,6 +120,13 @@ public enum PackCompiler {
             guard n.rounded() == n, abs(n) <= 1_000_000 else { throw PackValidationError("\(path) must be an integer") }
             return Int(n)
         }
+        func bool(_ x: Any?, _ path: String, default fallback: Bool) throws -> Bool {
+            guard let x else { return fallback }
+            guard let n = x as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else {
+                throw PackValidationError("\(path) must be a boolean")
+            }
+            return n.boolValue
+        }
         func string(_ x: Any?, _ path: String) throws -> String {
             guard let s = x as? String else { throw PackValidationError("\(path) must be a string") }
             return s
@@ -136,7 +180,8 @@ public enum PackCompiler {
             guard let c = RGBA8(hex: s) else { throw PackValidationError("Invalid hex color '\(s)' at \(path)") }
             return c
         }
-        for (k, v) in rawTokens { _ = try color(v, "tokens.\(k)", default: "#ffffff") }
+        var resolvedTokens: [String: RGBA8] = [:]
+        for (k, v) in rawTokens { resolvedTokens[k] = try color(v, "tokens.\(k)", default: "#ffffff") }
 
         guard let panelObjects = root["panels"] as? [String: Any], !panelObjects.isEmpty, panelObjects.count <= 24 else {
             throw PackValidationError("panels must contain 1..24 panels")
@@ -147,12 +192,86 @@ public enum PackCompiler {
 
         for key in panelObjects.keys.sorted() {
             let p = "panels.\(key)"
-            let d = try object(panelObjects[key], p, ["title", "chrome", "scrim", "border", "accent", "cornerRadius", "inset", "gap", "stack", "widgets"])
-            guard let list = d["widgets"] as? [Any] else { throw PackValidationError("\(p).widgets must be an array") }
-            widgetCount += list.count
-            let panelAccent = try color(d["accent"], p + ".accent", default: "#7fe173")
+            let d = try object(panelObjects[key], p, [
+                "title", "module", "rows", "compact", "ink", "muted", "secondaryAccent", "collapseWhenUnavailable",
+                "chrome", "scrim", "border", "accent", "cornerRadius", "inset", "gap", "stack", "widgets",
+            ])
+
+            let panelModule = try d["module"].map { try enumValue($0, p + ".module", PanelModule.self) }
+            if panelModule == nil {
+                for moduleOnlyKey in ["rows", "compact", "ink", "muted", "secondaryAccent"] where d[moduleOnlyKey] != nil {
+                    throw PackValidationError("\(p).\(moduleOnlyKey) is only valid when 'module' is specified")
+                }
+            } else if d["widgets"] != nil {
+                throw PackValidationError("\(p) cannot specify both 'module' and 'widgets'")
+            }
+
+            var collapseMetric: MetricID? = nil
+            if let rawCollapse = d["collapseWhenUnavailable"] {
+                let mStr = try string(rawCollapse, p + ".collapseWhenUnavailable")
+                guard let m = MetricID(rawValue: mStr), m.kind == .state, m.validStates?.contains("unavailable") == true else {
+                    throw PackValidationError("Invalid \(p).collapseWhenUnavailable: '\(mStr)' must be a state metric supporting 'unavailable'")
+                }
+                collapseMetric = m
+                groups.formUnion(m.group)
+            }
+
+            let defaultAccentHex: String
+            if let panelModule {
+                let c = PanelModuleLibrary.defaultAccentFallback(for: panelModule, paletteTokens: resolvedTokens)
+                defaultAccentHex = String(format: "#%02x%02x%02x%02x", c.r, c.g, c.b, c.a)
+            } else {
+                defaultAccentHex = "#7fe173"
+            }
+            let panelAccent = try color(d["accent"], p + ".accent", default: defaultAccentHex)
+
             var widgets: [CompiledWidget] = []
-            for (i, rawWidget) in list.enumerated() {
+            if let panelModule {
+                let modRows: Int?
+                if let rawRows = d["rows"] {
+                    let r = try integer(rawRows, p + ".rows", default: 6)
+                    guard r > 0, r <= 40 else { throw PackValidationError("\(p).rows must be in 1..40") }
+                    modRows = r
+                } else {
+                    modRows = nil
+                }
+                let compact = try bool(d["compact"], p + ".compact", default: false)
+                func tokenOrHex(_ keys: [String], _ hex: String) -> RGBA8 {
+                    for k in keys { if let c = resolvedTokens[k] { return c } }
+                    return RGBA8(hex: hex)!
+                }
+                let modInk = d["ink"] != nil
+                    ? try color(d["ink"], p + ".ink", default: "#f2f4f8ff")
+                    : tokenOrHex(["ink"], "#f2f4f8ff")
+                let modMuted = d["muted"] != nil
+                    ? try color(d["muted"], p + ".muted", default: "#9aa4b5ff")
+                    : tokenOrHex(["muted"], "#9aa4b5ff")
+                let modSecondary = d["secondaryAccent"] != nil
+                    ? try color(d["secondaryAccent"], p + ".secondaryAccent", default: "#f59e0bff")
+                    : nil
+                let palette = PanelModulePalette(
+                    accent: panelAccent,
+                    secondaryAccent: modSecondary,
+                    ink: modInk,
+                    muted: modMuted,
+                    ok: tokenOrHex(["ok", "green"], "#4ade80ff"),
+                    warn: tokenOrHex(["warn", "amber"], "#f59e0bff"),
+                    crit: tokenOrHex(["crit", "coral"], "#fb7185ff"),
+                    sky: tokenOrHex(["sky", "cyan"], "#38bdf8ff"),
+                    violet: tokenOrHex(["violet"], "#a78bfaff")
+                )
+                widgets = try PanelModuleLibrary.expand(module: panelModule, rows: modRows, compact: compact, palette: palette)
+                widgetCount += widgets.count
+                for w in widgets {
+                    for m in w.bind { groups.formUnion(m.group) }
+                    if let tmpl = w.template {
+                        for seg in tmpl.segments { if case .value(let m, _) = seg { groups.formUnion(m.group) } }
+                    }
+                }
+            } else {
+                guard let list = d["widgets"] as? [Any] else { throw PackValidationError("\(p).widgets must be an array") }
+                widgetCount += list.count
+                for (i, rawWidget) in list.enumerated() {
                 let path = "\(p).widgets[\(i)]"
                 let w = try object(rawWidget, path, ["kind", "bind", "text", "color", "secondaryColor", "fontSize", "align", "style", "columns", "rows", "size", "aspect", "prefix", "sweep", "lineWidth", "dash", "radiusScale"])
                 let kind = try enumValue(w["kind"], path + ".kind", WidgetKind.self)
@@ -299,20 +418,32 @@ public enum PackCompiler {
                     sweep: sweep, lineWidth: lineWidth, dash: dash, radiusScale: radiusScale
                 ))
             }
-            let inset = try number(d["inset"], p + ".inset", default: 10)
-            let gap = try number(d["gap"], p + ".gap", default: 6)
-            let radius = try number(d["cornerRadius"], p + ".cornerRadius", default: 5)
+            }
+            let inset = try number(d["inset"], p + ".inset", default: panelModule != nil ? 12 : 10)
+            let gap = try number(d["gap"], p + ".gap", default: panelModule != nil ? 6 : 6)
+            let radius = try number(d["cornerRadius"], p + ".cornerRadius", default: panelModule != nil ? 6 : 5)
             guard inset >= 0, gap >= 0, radius >= 0 else { throw PackValidationError("Negative geometry in \(p)") }
+            let defaultScrim = (panelModule != nil && resolvedTokens["bg"] != nil) ? "$bg" : "#0e1014b8"
+            let defaultBorder = (panelModule != nil && resolvedTokens["hairline"] != nil) ? "$hairline" : "#ffffff33"
+            let modCompact = panelModule != nil ? (try bool(d["compact"], p + ".compact", default: false)) : false
+            let defaultStack: StackAxis = panelModule.map { PanelModuleLibrary.defaultStack(for: $0, compact: modCompact) } ?? .v
+            let resolvedTitle: String?
+            if let rawTitle = d["title"] {
+                resolvedTitle = try string(rawTitle, p + ".title")
+            } else {
+                resolvedTitle = panelModule.map { PanelModuleLibrary.defaultTitle(for: $0) }
+            }
             panels[key] = CompiledPanel(
                 id: key,
-                title: try d["title"].map { try string($0, p + ".title") },
+                title: resolvedTitle,
                 chrome: try enumValue(d["chrome"], p + ".chrome", ChromeStyle.self, default: .box),
-                scrim: try color(d["scrim"], p + ".scrim", default: "#0e1014b8"),
-                border: try color(d["border"], p + ".border", default: "#ffffff33"),
+                scrim: try color(d["scrim"], p + ".scrim", default: defaultScrim),
+                border: try color(d["border"], p + ".border", default: defaultBorder),
                 accent: panelAccent,
                 cornerRadius: radius, inset: inset, gap: gap,
-                stack: try enumValue(d["stack"], p + ".stack", StackAxis.self, default: .v),
-                widgets: widgets
+                stack: try enumValue(d["stack"], p + ".stack", StackAxis.self, default: defaultStack),
+                widgets: widgets,
+                collapseWhenUnavailable: collapseMetric
             )
         }
         guard widgetCount <= 64 else { throw PackValidationError("Too many widgets (max 64)") }
@@ -450,7 +581,8 @@ public enum PackCompiler {
     }
 
     public static func resolveLayout(
-        pack: CompiledPack, mode: PackMode, displaySize: PackSize, visibleRect: PackRect, backingScale: Double
+        pack: CompiledPack, mode: PackMode, displaySize: PackSize, visibleRect: PackRect, backingScale: Double,
+        hiddenPanels: Set<String> = []
     ) throws -> ResolvedDisplayPlan {
         guard displaySize.width.isFinite, displaySize.height.isFinite,
               visibleRect.x.isFinite, visibleRect.y.isFinite, visibleRect.width.isFinite, visibleRect.height.isFinite,
@@ -504,6 +636,8 @@ public enum PackCompiler {
         var resources = ResourceEstimate()
         var activeGroups: MetricGroup = []
         var placedPanelIDs = Set<String>()
+        var collapsiblePanelIDs = Set<String>()
+        var hasCollapsedPanels = false
         var warnings: [String] = []
 
         for region in layout.regions {
@@ -524,19 +658,127 @@ public enum PackCompiler {
             }
             let rect = PackRect(x: rx + inset, y: ry + inset, width: width - 2 * inset, height: height - 2 * inset)
             let transpose = portrait && !hasSpecial && layout.portrait == "transpose"
-            let cols = trackSizes(transpose ? region.rows : region.cols, available: rect.width, gap: region.gap)
-            let rows = trackSizes(transpose ? region.cols : region.rows, available: rect.height, gap: region.gap)
+            let rawColTracks = transpose ? region.rows : region.cols
+            let rawRowTracks = transpose ? region.cols : region.rows
 
+            struct TransposedCell {
+                let panel: String
+                let col, row, colSpan, rowSpan: Int
+            }
+            var visibleCells: [TransposedCell] = []
+            var hiddenTransposedCells: [TransposedCell] = []
             for cell in region.cells {
-                let col = transpose ? cell.row : cell.col
-                let row = transpose ? cell.col : cell.row
-                let cs = transpose ? cell.rowSpan : cell.colSpan
-                let rs = transpose ? cell.colSpan : cell.rowSpan
-                let cx = rect.x + cols.prefix(col).reduce(0, +) + region.gap * Double(col)
-                let cy = rect.y + rows.prefix(row).reduce(0, +) + region.gap * Double(row)
-                let cw = cols[col..<(col + cs)].reduce(0, +) + region.gap * Double(max(0, cs - 1))
-                let ch = rows[row..<(row + rs)].reduce(0, +) + region.gap * Double(max(0, rs - 1))
-                let frame = PackRect(x: cx, y: cy, width: cw, height: ch).snapped(scale: backingScale).clamped(to: visibleRect)
+                // Always include the collapse condition's capability group for every cell in the active layout,
+                // whether currently visible or hidden, so Underlay polls the condition and transitions cleanly.
+                if let panel = pack.panels[cell.panel], let m = panel.collapseWhenUnavailable {
+                    activeGroups.formUnion(m.group)
+                    collapsiblePanelIDs.insert(panel.id)
+                }
+                let transposed = TransposedCell(
+                    panel: cell.panel,
+                    col: transpose ? cell.row : cell.col,
+                    row: transpose ? cell.col : cell.row,
+                    colSpan: transpose ? cell.rowSpan : cell.colSpan,
+                    rowSpan: transpose ? cell.colSpan : cell.rowSpan
+                )
+                if hiddenPanels.contains(cell.panel) {
+                    hasCollapsedPanels = true
+                    hiddenTransposedCells.append(transposed)
+                    continue
+                }
+                visibleCells.append(transposed)
+            }
+            guard !visibleCells.isEmpty else { continue }
+
+            // Compact out a row/column ONLY when hidden cells covered the entire row/column across the grid,
+            // so intentional empty cells in other columns/rows are never collapsed.
+            let hasHiddenInRegion = !hiddenTransposedCells.isEmpty
+            let activeCols: [Int]
+            let activeRows: [Int]
+            if hasHiddenInRegion {
+                var hiddenColCoverage = Array(repeating: Set<Int>(), count: rawColTracks.count)
+                var hiddenRowCoverage = Array(repeating: Set<Int>(), count: rawRowTracks.count)
+                for hc in hiddenTransposedCells {
+                    for c in hc.col..<(hc.col + hc.colSpan) where c < rawColTracks.count {
+                        for r in hc.row..<(hc.row + hc.rowSpan) where r < rawRowTracks.count {
+                            hiddenColCoverage[c].insert(r)
+                            hiddenRowCoverage[r].insert(c)
+                        }
+                    }
+                }
+                activeCols = (0..<rawColTracks.count).filter { hiddenColCoverage[$0].count < rawRowTracks.count }
+                activeRows = (0..<rawRowTracks.count).filter { hiddenRowCoverage[$0].count < rawColTracks.count }
+            } else {
+                activeCols = Array(0..<rawColTracks.count)
+                activeRows = Array(0..<rawRowTracks.count)
+            }
+            let colMap = Dictionary(uniqueKeysWithValues: activeCols.enumerated().map { ($1, $0) })
+            let rowMap = Dictionary(uniqueKeysWithValues: activeRows.enumerated().map { ($1, $0) })
+            let compCells = visibleCells.map { vc -> TransposedCell in
+                let mappedCols = (vc.col..<(vc.col + vc.colSpan)).compactMap { colMap[$0] }
+                let mappedRows = (vc.row..<(vc.row + vc.rowSpan)).compactMap { rowMap[$0] }
+                let c0 = mappedCols.min() ?? 0
+                let c1 = (mappedCols.max() ?? c0) + 1
+                let r0 = mappedRows.min() ?? 0
+                let r1 = (mappedRows.max() ?? r0) + 1
+                return TransposedCell(panel: vc.panel, col: c0, row: r0, colSpan: c1 - c0, rowSpan: r1 - r0)
+            }
+            let cols = trackSizes(activeCols.map { rawColTracks[$0] }, available: rect.width, gap: region.gap)
+            let rows = trackSizes(activeRows.map { rawRowTracks[$0] }, available: rect.height, gap: region.gap)
+
+            // When a single-column panel is hidden while sibling columns keep that row alive,
+            // smoothly redistribute vertical space ONLY in column segments where a hidden cell actually freed space.
+            var cellFrames: [PackRect] = compCells.map { cell in
+                let cx = rect.x + cols.prefix(cell.col).reduce(0, +) + region.gap * Double(cell.col)
+                let cy = rect.y + rows.prefix(cell.row).reduce(0, +) + region.gap * Double(cell.row)
+                let cw = cols[cell.col..<(cell.col + cell.colSpan)].reduce(0, +) + region.gap * Double(max(0, cell.colSpan - 1))
+                let ch = rows[cell.row..<(cell.row + cell.rowSpan)].reduce(0, +) + region.gap * Double(max(0, cell.rowSpan - 1))
+                return PackRect(x: cx, y: cy, width: cw, height: ch)
+            }
+            if hasHiddenInRegion {
+                for c in 0..<cols.count {
+                    let origC = activeCols[c]
+                    var blockedRows = Set<Int>()
+                    for cell in compCells where cell.col <= c && (cell.col + cell.colSpan) > c && cell.colSpan > 1 {
+                        for r in cell.row..<(cell.row + cell.rowSpan) { blockedRows.insert(r) }
+                    }
+                    var segStart = 0
+                    while segStart < rows.count {
+                        while segStart < rows.count && blockedRows.contains(segStart) { segStart += 1 }
+                        var segEnd = segStart
+                        while segEnd < rows.count && !blockedRows.contains(segEnd) { segEnd += 1 }
+                        if segEnd > segStart {
+                            let origSegStart = segStart == 0 ? 0 : activeRows[segStart - 1] + 1
+                            let origSegEnd = segEnd == activeRows.count ? rawRowTracks.count : activeRows[segEnd]
+                            let freedByHidden = hiddenTransposedCells.contains { hc in
+                                hc.col <= origC && origC < (hc.col + hc.colSpan)
+                                    && hc.row < origSegEnd && (hc.row + hc.rowSpan) > origSegStart
+                            }
+                            let segIndices = compCells.indices.filter { idx in
+                                let cell = compCells[idx]
+                                return cell.col == c && cell.colSpan == 1 && cell.row >= segStart && (cell.row + cell.rowSpan) <= segEnd
+                            }.sorted { compCells[$0].row < compCells[$1].row }
+                            let coveredRows = segIndices.reduce(0) { $0 + compCells[$1].rowSpan }
+                            if freedByHidden && !segIndices.isEmpty && coveredRows < (segEnd - segStart) {
+                                let segTop = rect.y + rows.prefix(segStart).reduce(0, +) + region.gap * Double(segStart)
+                                let segHeight = rows[segStart..<segEnd].reduce(0, +) + region.gap * Double(max(0, segEnd - segStart - 1))
+                                let weights = segIndices.map { TrackSpec.fr(max(1.0, cellFrames[$0].height)) }
+                                let redist = trackSizes(weights, available: segHeight, gap: region.gap)
+                                var y = segTop
+                                for (k, idx) in segIndices.enumerated() {
+                                    cellFrames[idx].y = y
+                                    cellFrames[idx].height = redist[k]
+                                    y += redist[k] + region.gap
+                                }
+                            }
+                        }
+                        segStart = segEnd
+                    }
+                }
+            }
+
+            for (cellIdx, cell) in compCells.enumerated() {
+                let frame = cellFrames[cellIdx].snapped(scale: backingScale).clamped(to: visibleRect)
 
                 guard let panel = pack.panels[cell.panel] else { throw PackValidationError("Missing panel '\(cell.panel)'") }
                 placedPanelIDs.insert(panel.id)
@@ -592,14 +834,12 @@ public enum PackCompiler {
                         }) {
                             warnings.append("Low text contrast in '\(panel.id)'")
                         }
-                        let maxPtW = widget.fontSize >= 22 ? min(w.width, 640.0) : w.width
-                        let maxPtH = min(max(widget.fontSize * 1.4, 18), max(1, w.height))
-                        let rawPx = max(1.0, maxPtW * maxPtH * backingScale * backingScale)
-                        let tScale = rawPx > 260_000 ? max(0.5, backingScale * sqrt(260_000 / rawPx)) : backingScale
-                        let tw = max(1, Int(ceil(maxPtW * tScale)))
-                        let th = max(1, Int(ceil(maxPtH * tScale)))
-                        let stride = ((tw * 4 + 63) / 64) * 64
-                        resources.ownedRasterBytes += stride * th * 2
+                        let tm = Self.textSurfaceMetrics(
+                            widthPt: w.width, heightPt: w.height,
+                            fontSize: widget.fontSize, backingScale: backingScale
+                        )
+                        let stride = ((tm.pixelWidth * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * tm.pixelHeight * 2
                     case .dotPlot, .trace:
                         let hasAxis = w.width >= 150 && w.height >= 42
                         resources.expandedLayers += hasAxis ? 2 : 1
@@ -619,10 +859,12 @@ public enum PackCompiler {
                         resources.ownedRasterBytes += bytes
                     case .table:
                         resources.expandedLayers += 1
-                        let tw = min(w.width, 780) * backingScale
-                        let th = min(Double(widget.rows + 1) * max(widget.fontSize * 1.55, 16) + 22, max(1, w.height)) * backingScale
-                        let stride = ((Int(ceil(max(1, tw))) * 4 + 63) / 64) * 64
-                        resources.ownedRasterBytes += stride * Int(ceil(max(1, th))) * 2
+                        let tm = Self.tableSurfaceMetrics(
+                            widthPt: w.width, heightPt: w.height,
+                            rows: widget.rows, fontSize: widget.fontSize, backingScale: backingScale
+                        )
+                        let stride = ((tm.pixelWidth * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += stride * tm.pixelHeight * 2
                     case .arc:
                         resources.expandedLayers += 2
                         let area = w.width * w.height * backingScale * backingScale
@@ -665,6 +907,10 @@ public enum PackCompiler {
         }
         let bounds = placed.map(\.rect).reduce(nil as PackRect?) { acc, r in acc.map { $0.union(r) } ?? r }
             ?? PackRect(x: visibleRect.x, y: visibleRect.y, width: 0, height: 0)
-        return ResolvedDisplayPlan(panels: placed, windowBounds: bounds.clamped(to: visibleRect), resources: resources, requiredGroups: activeGroups, warnings: warnings)
+        return ResolvedDisplayPlan(
+            panels: placed, windowBounds: bounds.clamped(to: visibleRect), resources: resources,
+            requiredGroups: activeGroups, warnings: warnings,
+            collapsiblePanelIDs: collapsiblePanelIDs, hasCollapsedPanels: hasCollapsedPanels
+        )
     }
 }

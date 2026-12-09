@@ -521,8 +521,8 @@ public final class ProcessSampler {
                 }
             }
 
-            var agentRows: [CodingAgentRow] = []
-            agentRows.reserveCapacity(effectiveMatched.count)
+            var agentEntries: [(row: CodingAgentRow, rawCwd: String?)] = []
+            agentEntries.reserveCapacity(effectiveMatched.count)
             for item in effectiveMatched {
                 let row = item.row
                 let cwd = probe.workingDirectoryPath(pid: row.key.pid)
@@ -545,24 +545,21 @@ public final class ProcessSampler {
                 } else {
                     state = .idle
                 }
-                agentRows.append(CodingAgentRow(
-                    key: row.key,
-                    agent: item.kind,
-                    worktree: worktree,
-                    state: state,
-                    cpuPercent: row.cpuPercent,
-                    footprintBytes: row.footprintBytes,
-                    awakeAgeSeconds: row.awakeAgeSeconds
+                agentEntries.append((
+                    row: CodingAgentRow(
+                        key: row.key,
+                        agent: item.kind,
+                        worktree: worktree,
+                        state: state,
+                        cpuPercent: row.cpuPercent,
+                        footprintBytes: row.footprintBytes,
+                        awakeAgeSeconds: row.awakeAgeSeconds
+                    ),
+                    rawCwd: cwd
                 ))
             }
-            agentRows.sort { a, b in
-                if a.state.severity != b.state.severity { return a.state.severity > b.state.severity }
-                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
-                if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
-                return a.key.pid < b.key.pid
-            }
             agentSnapshot = CodingAgentProbeLogic.summarizeFleet(
-                agents: agentRows,
+                entries: agentEntries,
                 displayLimit: limit,
                 processStatus: status,
                 isBaseline: baseline

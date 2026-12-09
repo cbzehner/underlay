@@ -117,7 +117,7 @@ final class GlyphAtlasCache {
         let clamped = min(48, max(9, (size * 2).rounded() / 2))
         let key = "\(Int((clamped * 10).rounded()))-\(Int((scale * 100).rounded()))"
         if let existing = atlases[key] { return existing }
-        if atlases.count >= 28 { atlases.removeAll() }
+        if atlases.count >= 64 { atlases.removeAll() }
         let created = GlyphAtlas(fontSizePt: clamped, scale: scale)
         atlases[key] = created
         return created
@@ -436,6 +436,7 @@ final class DisplaySurfaceController {
     let pack: CompiledPack
     let mode: PackMode
     let plan: ResolvedDisplayPlan
+    let hiddenPanels: Set<String>
     private let scale: CGFloat
     private let evaluator = RuleEvaluator()
     private var panelNodes: [PanelNode] = []
@@ -443,21 +444,23 @@ final class DisplaySurfaceController {
     private var lastSignature: String?
     private var lastEvaluated: EvaluatedRules?
 
-    var isOccluded: Bool { !window.occlusionState.contains(.visible) }
+    var isOccluded: Bool { plan.panels.isEmpty ? false : !window.occlusionState.contains(.visible) }
     var requiredGroups: MetricGroup { plan.requiredGroups }
 
     enum InitFailure: Error { case invalidLayout, budgetExceeded }
 
     static func resolvePlan(
-        screen: NSScreen, pack: CompiledPack, mode: PackMode, aggregateBudgetUsed: ResourceEstimate
+        screen: NSScreen, pack: CompiledPack, mode: PackMode, aggregateBudgetUsed: ResourceEstimate,
+        hiddenPanels: Set<String> = []
     ) -> Result<ResolvedDisplayPlan, InitFailure> {
         let visible = screen.visibleFrame
         let visRect = PackRect(x: 0, y: 0, width: Double(visible.width), height: Double(visible.height))
         guard let plan = try? PackCompiler.resolveLayout(
             pack: pack, mode: mode,
             displaySize: PackSize(width: Double(screen.frame.width), height: Double(screen.frame.height)),
-            visibleRect: visRect, backingScale: Double(screen.backingScaleFactor)
-        ), plan.windowBounds.width > 0, plan.windowBounds.height > 0 else {
+            visibleRect: visRect, backingScale: Double(screen.backingScaleFactor),
+            hiddenPanels: hiddenPanels
+        ), (plan.windowBounds.width > 0 && plan.windowBounds.height > 0) || plan.hasCollapsedPanels else {
             return .failure(.invalidLayout)
         }
         guard !PackCompiler.exceedsAggregateBudget(aggregateBudgetUsed.adding(plan.resources)) else {
@@ -469,17 +472,19 @@ final class DisplaySurfaceController {
     init?(
         screen: NSScreen, pack: CompiledPack, mode: PackMode, hideInScreenCapture: Bool,
         plan resolvedPlan: ResolvedDisplayPlan? = nil,
-        aggregateBudgetUsed: ResourceEstimate = ResourceEstimate()
+        aggregateBudgetUsed: ResourceEstimate = ResourceEstimate(),
+        hiddenPanels: Set<String> = []
     ) {
         guard let identity = DisplayIdentity(screen: screen) else { return nil }
         let visible = screen.visibleFrame
         let plan: ResolvedDisplayPlan
         if let resolvedPlan {
-            guard resolvedPlan.windowBounds.width > 0, resolvedPlan.windowBounds.height > 0 else { return nil }
+            guard (resolvedPlan.windowBounds.width > 0 && resolvedPlan.windowBounds.height > 0) || resolvedPlan.hasCollapsedPanels else { return nil }
             plan = resolvedPlan
         } else {
             guard case .success(let computed) = Self.resolvePlan(
-                screen: screen, pack: pack, mode: mode, aggregateBudgetUsed: aggregateBudgetUsed
+                screen: screen, pack: pack, mode: mode, aggregateBudgetUsed: aggregateBudgetUsed,
+                hiddenPanels: hiddenPanels
             ) else { return nil }
             plan = computed
         }
@@ -488,15 +493,18 @@ final class DisplaySurfaceController {
         self.pack = pack
         self.mode = mode
         self.plan = plan
+        self.hiddenPanels = hiddenPanels.intersection(plan.collapsiblePanelIDs)
         self.scale = screen.backingScaleFactor
 
         let wb = plan.windowBounds
-        let winFrame = NSRect(
-            x: visible.minX + wb.x,
-            y: visible.maxY - wb.y - wb.height,
-            width: wb.width,
-            height: wb.height
-        )
+        let winFrame = plan.panels.isEmpty
+            ? NSRect(x: visible.minX, y: visible.minY, width: 1, height: 1)
+            : NSRect(
+                x: visible.minX + wb.x,
+                y: visible.maxY - wb.y - wb.height,
+                width: wb.width,
+                height: wb.height
+            )
         window = DesktopWindow(contentRect: winFrame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
         window.ignoresMouseEvents = true
@@ -576,8 +584,12 @@ final class DisplaySurfaceController {
                     let wFrame = toLocal(pw.rect, in: placed.rect)
                     switch w.kind {
                     case .text:
-                        let maxPtW = w.fontSize >= 22 ? min(wFrame.width, 640) : wFrame.width
-                        let maxPtH = min(wFrame.height, max(CGFloat(w.fontSize) * 1.4, 18))
+                        let tm = PackCompiler.textSurfaceMetrics(
+                            widthPt: Double(wFrame.width), heightPt: Double(wFrame.height),
+                            fontSize: w.fontSize, backingScale: Double(scale)
+                        )
+                        let maxPtW = CGFloat(tm.ptWidth)
+                        let maxPtH = CGFloat(tm.ptHeight)
                         let slotX: CGFloat
                         switch w.align {
                         case .leading: slotX = wFrame.minX
@@ -585,11 +597,7 @@ final class DisplaySurfaceController {
                         case .trailing: slotX = wFrame.maxX - maxPtW
                         }
                         let slotFrame = CGRect(x: slotX, y: wFrame.midY - maxPtH / 2, width: maxPtW, height: maxPtH)
-                        let rawPx = max(1.0, Double(maxPtW * maxPtH) * Double(scale * scale))
-                        let tScale = rawPx > 260_000 ? max(0.5, CGFloat(Double(scale) * sqrt(260_000 / rawPx))) : scale
-                        let pwPx = max(1, Int((maxPtW * tScale).rounded()))
-                        let phPx = max(1, Int((maxPtH * tScale).rounded()))
-                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: tScale) {
+                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: tm.pixelWidth, pixelHeight: tm.pixelHeight, scale: CGFloat(tm.scale)) {
                             scrim.addSublayer(slot.layer); nodes.append(.text(w, slot))
                         }
                     case .dotPlot, .trace:
@@ -623,12 +631,17 @@ final class DisplaySurfaceController {
                             nodes.append(.plot(w, plotSlot, axisSlot, PlotAxisState(kind: scaleKind)))
                         }
                     case .table:
-                        let maxPtW = min(wFrame.width, 780)
-                        let maxPtH = min(wFrame.height, CGFloat(w.rows + 1) * max(CGFloat(w.fontSize) * 1.55, 16) + 22)
-                        let slotFrame = CGRect(x: wFrame.minX, y: wFrame.maxY - maxPtH, width: maxPtW, height: maxPtH)
-                        let pwPx = max(1, Int((maxPtW * scale).rounded()))
-                        let phPx = max(1, Int((maxPtH * scale).rounded()))
-                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: pwPx, pixelHeight: phPx, scale: scale) {
+                        let tm = PackCompiler.tableSurfaceMetrics(
+                            widthPt: Double(wFrame.width), heightPt: Double(wFrame.height),
+                            rows: w.rows, fontSize: w.fontSize, backingScale: Double(scale)
+                        )
+                        let slotFrame = CGRect(
+                            x: wFrame.minX,
+                            y: wFrame.maxY - CGFloat(tm.ptHeight),
+                            width: CGFloat(tm.ptWidth),
+                            height: CGFloat(tm.ptHeight)
+                        )
+                        if let slot = SurfaceSlot(frame: slotFrame, pixelWidth: tm.pixelWidth, pixelHeight: tm.pixelHeight, scale: CGFloat(tm.scale)) {
                             scrim.addSublayer(slot.layer); nodes.append(.table(w, slot))
                         }
                     case .arc:
@@ -696,7 +709,11 @@ final class DisplaySurfaceController {
                 panelNodes.append(PanelNode(base: p, scrimLayer: scrim, chromeLayer: chromeLayer, hazardBar: hazardBar, widgets: nodes))
             }
         }
-        window.orderFrontRegardless()
+        if plan.panels.isEmpty {
+            window.orderOut(nil)
+        } else {
+            window.orderFrontRegardless()
+        }
     }
 
     func teardown() {
@@ -705,6 +722,7 @@ final class DisplaySurfaceController {
     }
 
     func render(frame: RenderFrame, force: Bool = false) -> Double? {
+        guard !plan.panels.isEmpty else { return nil }
         let evaluated = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) { frame.resolveMetric($0) }
         let q = frame.snapshot.quantized
         let coreSig = requiredGroups.contains(.perCore) ? frame.snapshot.cpu.perCoreBusy.map { Int(($0 * 16).rounded()) }.description : ""
@@ -777,7 +795,7 @@ final class DisplaySurfaceController {
         } ?? "none") : ""
         let agentSig = requiredGroups.contains(.codingAgents) ? (frame.snapshot.codingAgents.map {
             let rows = $0.agents.map { a in
-                "\(a.key.pid):\(a.agent.rawValue):\(a.worktree):\(a.state.rawValue):\(Int(a.cpuPercent.rounded())):\(a.footprintBytes / 1_048_576)"
+                "\(a.key.pid):\(a.agent.rawValue):\(a.instanceCount):\(a.worktree):\(a.state.rawValue):\(Int(a.cpuPercent.rounded())):\(a.footprintBytes / 1_048_576)"
             }.joined(separator: ",")
             return "\($0.status.freshness.rawValue)-\($0.fleetState.rawValue)-\($0.totalAgentCount)-\($0.activeCount)-\($0.waitingCount)-\($0.stalledCount)-\(Int(($0.totalBusyCores * 10).rounded()))-\($0.totalFootprintBytes / 1_048_576)-\(rows)"
         } ?? "none") : ""
@@ -1500,13 +1518,23 @@ final class DisplaySurfaceController {
                         let cellX = (ci == 0 && row.highlightTone != nil) ? max(colX, barW + max(3, Int(4 * s))) : colX
                         return max(1, colX + cw - cellX)
                     }
-                    let chosen = TableProjector.inlineBadgeColumnIndex(
-                        columns: projected.columns, colWidths: effectiveWidths,
-                        badgeWidthPx: badgeW, gapPx: badgeGap, minTextPx: atlas.cellW * 3
-                    )
-                    badgeColIdx = chosen
-                    if chosen == nil && unplacedHeaderBadge == nil {
-                        unplacedHeaderBadge = badge
+                    if w.rows <= 1 {
+                        // Single-row table-wide status badge (e.g. PARTIAL) may migrate to the widest .text column or header bar.
+                        let chosen = TableProjector.inlineBadgeColumnIndex(
+                            columns: projected.columns, colWidths: effectiveWidths,
+                            badgeWidthPx: badgeW, gapPx: badgeGap, minTextPx: atlas.cellW * 3
+                        )
+                        badgeColIdx = chosen
+                        if chosen == nil && unplacedHeaderBadge == nil {
+                            unplacedHeaderBadge = badge
+                        }
+                    } else if !projected.columns.isEmpty, !effectiveWidths.isEmpty,
+                              projected.columns[0].kind == .text,
+                              effectiveWidths[0] >= badgeW + badgeGap + atlas.cellW * 3 {
+                        // Multi-row per-row badges stay bound to their owning row's primary column.
+                        badgeColIdx = 0
+                    } else {
+                        badgeColIdx = nil
                     }
                 } else {
                     badgeColIdx = nil
@@ -1554,11 +1582,19 @@ final class DisplaySurfaceController {
                     let col = tonePalette(projected.statusTone, normalInk: normalInk, accent: accent).text
                     atlas.drawText(footer.truncated(to: max(1, usableW / atlas.cellW)), x: leftPad, y: ty, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
                 }
-            } else if let hdrBadge = unplacedHeaderBadge {
-                // Ultra-narrow 1-row table fallback: render badge cleanly on the trailing edge of the header bar.
+            } else if w.rows <= 1, let hdrBadge = unplacedHeaderBadge {
+                // Ultra-narrow 1-row table fallback: clear trailing header strip so header text never bleeds through.
                 let bw = hdrBadge.text.unicodeScalars.count * pillAtlas.cellW + pillPadX * 2
                 let bx = max(leftPad, slot.width - bw - max(2, Int(2 * s)))
                 let hdrPillH = min(divY, pillAtlas.cellH + max(1, Int(s)))
+                let clearX0 = max(0, bx - max(2, Int(2 * s)))
+                let clearH = min(slot.height, divY)
+                if clearX0 < slot.width && clearH > 0 {
+                    let byteSpan = (slot.width - clearX0) * 4
+                    for rowY in 0..<clearH {
+                        memset(ptr.advanced(by: rowY * bpr + clearX0 * 4), 0, byteSpan)
+                    }
+                }
                 drawPill(text: hdrBadge.text, tone: hdrBadge.tone, normalInk: normalInk, accent: accent, colX: bx, colW: min(bw, slot.width - bx), align: .trailing, y: 0, height: hdrPillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
             }
         }
@@ -1621,10 +1657,18 @@ final class DisplaySurfaceController {
         let atlasSnap = frame.snapshot.egressAtlas
         let isStale = atlasSnap?.status.freshness == .stale
 
-        // Zero-TCC approximate home anchor from local timezone meridian
+        // Zero-TCC approximate home anchor from local timezone meridian & hemisphere
         let tzHours = Double(TimeZone.current.secondsFromGMT()) / 3600.0
         let homeLon = max(-165.0, min(165.0, tzHours * 15.0))
-        let homeLat: Double = TimeZone.current.identifier.hasPrefix("Australia/") ? -33.8 : 38.0
+        let tzID = TimeZone.current.identifier
+        let southernPrefixes = [
+            "Australia/", "Pacific/Auckland", "Pacific/Chatham",
+            "America/Sao_Paulo", "America/Argentina/", "America/Santiago",
+            "America/Montevideo", "America/Lima", "America/La_Paz", "America/Asuncion",
+            "Africa/Johannesburg", "Africa/Windhoek", "Africa/Gaborone", "Africa/Harare", "Africa/Maputo",
+            "Antarctica/",
+        ]
+        let homeLat: Double = southernPrefixes.contains(where: { tzID.hasPrefix($0) }) ? -30.0 : 38.0
 
         slot.drawCGAndPresent { ctx, width, height in
             let wF = CGFloat(width), hF = CGFloat(height)

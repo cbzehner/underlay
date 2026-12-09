@@ -559,6 +559,9 @@ public enum PackMode: String, CaseIterable, Equatable, Codable, Sendable {
     public var label: String { self == .full ? "Full Desktop" : "Compact" }
 }
 public enum ChromeStyle: String, CaseIterable, Equatable, Codable, Sendable { case box, chamfer, brackets, elbow, block, hazard, none }
+public enum PanelModule: String, CaseIterable, Equatable, Codable, Sendable {
+    case agents, aiQuotas, devPorts, devPulse, egressAtlas, route, cpu, memoryDisk, power, storageIo, sentinel, sleepLocks
+}
 public enum WidgetKind: String, CaseIterable, Equatable, Codable, Sendable { case dotPlot, trace, arc, segments, matrix, text, table, hazard, atlas }
 public enum PlotStyle: String, CaseIterable, Equatable, Codable, Sendable { case braille, lagometer, mirror, line, area }
 public enum AnchorKind: String, CaseIterable, Equatable, Codable, Sendable { case fill, topLeft, top, topRight, left, center, right, bottomLeft, bottom, bottomRight }
@@ -798,6 +801,7 @@ public struct CompiledPanel: Equatable, Sendable {
     public var gap: Double
     public var stack: StackAxis
     public var widgets: [CompiledWidget]
+    public var collapseWhenUnavailable: MetricID?
 }
 
 public struct CompiledCell: Equatable, Sendable {
@@ -889,6 +893,8 @@ public struct ResolvedDisplayPlan: Equatable, Sendable {
     public var resources: ResourceEstimate
     public var requiredGroups: MetricGroup
     public var warnings: [String]
+    public var collapsiblePanelIDs: Set<String> = []
+    public var hasCollapsedPanels: Bool = false
 }
 
 public struct DisplayFixture: Equatable, Sendable {

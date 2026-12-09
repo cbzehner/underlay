@@ -47,7 +47,7 @@ public enum EgressRegion: String, CaseIterable, Equatable, Codable, Sendable {
         case .saEast: return (-23.5, -46.6)
         case .oceania: return (-33.9, 151.2)
         case .africa: return (-26.2, 28.0)
-        case .anycast: return (37.8, -122.4)
+        case .anycast: return (30.0, -40.0)
         case .other: return (25.0, 45.0)
         }
     }

@@ -506,6 +506,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func rebuildDisplays() {
+        struct ControllerKey: Hashable { let displayID: CGDirectDisplayID; let packID: String; let mode: PackMode }
+        var priorHiddenByController: [ControllerKey: Set<String>] = [:]
+        for ctrl in controllers {
+            priorHiddenByController[ControllerKey(displayID: ctrl.identity.displayID, packID: ctrl.pack.id, mode: ctrl.mode)] = ctrl.hiddenPanels
+        }
         controllers.forEach { $0.teardown() }; controllers.removeAll()
         var loadedAnyUserPack = false
         var aggregate = ResourceEstimate()
@@ -528,11 +533,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     resolvedPack = packStore.fallbackPack
                 }
                 func buildIfFits(_ pack: CompiledPack, _ requestedMode: PackMode) -> Result<DisplaySurfaceController, DisplaySurfaceController.InitFailure> {
-                    switch DisplaySurfaceController.resolvePlan(screen: screen, pack: pack, mode: requestedMode, aggregateBudgetUsed: aggregate) {
+                    let prevHidden = priorHiddenByController[ControllerKey(displayID: identity.displayID, packID: pack.id, mode: requestedMode)] ?? []
+                    let hidden = lastFrame?.hiddenPanels(for: pack, preserving: prevHidden) ?? prevHidden
+                    switch DisplaySurfaceController.resolvePlan(screen: screen, pack: pack, mode: requestedMode, aggregateBudgetUsed: aggregate, hiddenPanels: hidden) {
                     case .failure(let reason):
                         return .failure(reason)
                     case .success(let plan):
-                        if let ctrl = DisplaySurfaceController(screen: screen, pack: pack, mode: requestedMode, hideInScreenCapture: config.hideInScreenCapture, plan: plan) {
+                        if let ctrl = DisplaySurfaceController(screen: screen, pack: pack, mode: requestedMode, hideInScreenCapture: config.hideInScreenCapture, plan: plan, hiddenPanels: hidden) {
                             return .success(ctrl)
                         }
                         return .failure(.invalidLayout)
@@ -709,6 +716,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.sentinelTicksRemaining -= 1
                 if self.sentinelTicksRemaining == 0 { self.packStore.clearLoadingSentinel() }
             }
+            let collapseChanged = self.controllers.contains { ctrl in
+                guard !ctrl.isOccluded else { return false }
+                let nextHidden = frame.hiddenPanels(
+                    for: ctrl.pack,
+                    among: ctrl.plan.collapsiblePanelIDs,
+                    preserving: ctrl.hiddenPanels
+                )
+                return nextHidden != ctrl.hiddenPanels
+            }
+            if collapseChanged {
+                self.rebuildDisplays()
+                return
+            }
             for controller in self.controllers where !controller.isOccluded {
                 self.record(controller.render(frame: frame), for: controller)
             }
@@ -860,8 +880,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             let modeForPack = activeMode ?? .full
             let builtIns = descriptors.filter { !$0.isUserPack }
+            let cockpits = builtIns.filter { BuiltInPacks.curatedCockpitIDs.contains($0.id) }
+            let themes = builtIns.filter { !BuiltInPacks.curatedCockpitIDs.contains($0.id) }
             let userPacks = descriptors.filter { $0.isUserPack }
-            for desc in builtIns {
+            for desc in cockpits {
+                let item = NSMenuItem(title: desc.name, action: #selector(selectAssignment(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
+                item.state = (activeMode != nil && activePackID == desc.id) ? .on : .off
+                targetMenu.addItem(item)
+            }
+            if !cockpits.isEmpty && !themes.isEmpty {
+                targetMenu.addItem(.separator())
+            }
+            for desc in themes {
                 let item = NSMenuItem(title: desc.name, action: #selector(selectAssignment(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]

@@ -205,6 +205,10 @@ public enum SocketProbeLogic {
         }
         rows.sort { a, b in
             if a.isLanExposed != b.isLanExposed { return a.isLanExposed }
+            // Keep well-known/registered dev ports (<49152) ahead of macOS ephemeral IPC ports.
+            let aEphemeral = a.port >= 49_152
+            let bEphemeral = b.port >= 49_152
+            if aEphemeral != bEphemeral { return !aEphemeral }
             if a.port != b.port { return a.port < b.port }
             return a.pid < b.pid
         }
@@ -273,7 +277,10 @@ public final class DarwinSocketProbe {
         // Scan descending PID order so recently started dev servers and active apps are inspected first under cap.
         let pids = Set(processProbe.listPIDs()).sorted(by: >)
         var listeners: [RawListeningSocket] = []
-        var egressFlows: [RawEgressFlow] = []
+        // Track only non-loopback (LAN/wildcard) listening ports across PIDs so loopback-only ephemeral IPC listeners
+        // never suppress unrelated outbound public TCP connections that happen to share an ephemeral local port.
+        var allPublicListeningPorts = Set<UInt16>()
+        var pendingEgress: [(localPort: UInt16, flow: RawEgressFlow)] = []
         var inspectedProcesses = 0
         var totalSocketsChecked = 0
         var truncated = false
@@ -328,16 +335,19 @@ public final class DarwinSocketProbe {
                     if tcp.tcpsi_state == TSI_S_LISTEN {
                         let lport = UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))
                         guard lport > 0 else { continue }
-                        procListeningPorts.insert(lport)
+                        let vflag = tcp.tcpsi_ini.insi_vflag
+                        let isIPv4 = (family == AF_INET) || ((vflag & UInt8(INI_IPV4)) != 0 && (vflag & UInt8(INI_IPV6)) == 0)
+                        let info: (address: String, isLanExposed: Bool)
+                        if isIPv4 {
+                            info = SocketProbeLogic.classifyIPv4Bind(tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4)
+                        } else {
+                            info = SocketProbeLogic.classifyIPv6Bind(tcp.tcpsi_ini.insi_laddr.ina_6)
+                        }
+                        if info.isLanExposed {
+                            procListeningPorts.insert(lport)
+                            allPublicListeningPorts.insert(lport)
+                        }
                         if includeListeners {
-                            let vflag = tcp.tcpsi_ini.insi_vflag
-                            let isIPv4 = (family == AF_INET) || ((vflag & UInt8(INI_IPV4)) != 0 && (vflag & UInt8(INI_IPV6)) == 0)
-                            let info: (address: String, isLanExposed: Bool)
-                            if isIPv4 {
-                                info = SocketProbeLogic.classifyIPv4Bind(tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4)
-                            } else {
-                                info = SocketProbeLogic.classifyIPv6Bind(tcp.tcpsi_ini.insi_laddr.ina_6)
-                            }
                             procListeners.append((lport, info.address, !isIPv4, info.isLanExposed))
                         }
                     } else if tcp.tcpsi_state == TSI_S_ESTABLISHED {
@@ -379,8 +389,8 @@ public final class DarwinSocketProbe {
                 }
             }
 
-            let hasOutboundEgress = procEgress.contains { $0.transport != .tcp || !procListeningPorts.contains($0.localPort) }
-            if !procListeners.isEmpty || hasOutboundEgress {
+            let hasCandidateEgress = procEgress.contains { $0.transport != .tcp || !procListeningPorts.contains($0.localPort) }
+            if !procListeners.isEmpty || hasCandidateEgress {
                 let name = processProbe.name(pid: pid) ?? String(pid)
                 if !procListeners.isEmpty {
                     let footprint: UInt64
@@ -402,9 +412,9 @@ public final class DarwinSocketProbe {
                         ))
                     }
                 }
-                if hasOutboundEgress {
-                    let candidates = procEgress.map { item in
-                        (
+                if hasCandidateEgress {
+                    for item in procEgress where item.transport != .tcp || !procListeningPorts.contains(item.localPort) {
+                        pendingEgress.append((
                             localPort: item.localPort,
                             flow: RawEgressFlow(
                                 pid: pid,
@@ -415,14 +425,18 @@ public final class DarwinSocketProbe {
                                 transport: item.transport,
                                 region: item.region
                             )
-                        )
+                        ))
                     }
-                    egressFlows.append(contentsOf: SocketProbeLogic.filterAcceptedInboundTCP(
-                        candidates: candidates, listeningPorts: procListeningPorts
-                    ))
                 }
             }
         }
+
+        // Filter accepted inbound TCP sockets against ALL scanned non-loopback user-UID listening ports
+        // so parent-listener / child-worker socket handoffs are excluded cleanly without colliding with loopback IPC ports.
+        let egressFlows = SocketProbeLogic.filterAcceptedInboundTCP(
+            candidates: pendingEgress,
+            listeningPorts: allPublicListeningPorts
+        )
 
         return RawSocketScan(
             listeners: listeners,

@@ -141,6 +141,51 @@ public struct TelemetryFrame: Sendable {
         return e.state.label.uppercased()
     }
 
+    public func domainHasSampled(_ metric: MetricID) -> Bool {
+        let g = metric.group
+        if g.contains(.aiQuotas) { return snapshot.aiQuotas != nil }
+        if g.contains(.processes) { return snapshot.processes != nil }
+        if g.contains(.power) { return snapshot.power != nil }
+        if g.contains(.storage) || g.contains(.storagePurgeable) { return snapshot.storage != nil }
+        if g.contains(.networkRoute) { return snapshot.networkRoute != nil }
+        if g.contains(.codingAgents) { return snapshot.codingAgents != nil }
+        if g.contains(.devPulse) { return snapshot.devPulse != nil }
+        if g.contains(.devPorts) { return snapshot.devPorts != nil }
+        if g.contains(.egressAtlas) { return snapshot.egressAtlas != nil }
+        return true
+    }
+
+    public func shouldCollapsePanel(_ panel: CompiledPanel) -> Bool {
+        guard let metric = panel.collapseWhenUnavailable else { return false }
+        guard domainHasSampled(metric) else { return false }
+        if metric == .aiQuotaState, let ai = snapshot.aiQuotas {
+            // Collapse only when ai-quotas.json is genuinely absent; keep permission/parse diagnostics visible.
+            return ai.status.freshness == .unavailable && ai.errorReason == nil
+        }
+        if case .state(let s) = resolveMetric(metric) {
+            return s.caseInsensitiveCompare("UNAVAILABLE") == .orderedSame
+        }
+        return false
+    }
+
+    public func hiddenPanels(
+        for pack: CompiledPack,
+        among activePanelIDs: Set<String>? = nil,
+        preserving previous: Set<String> = []
+    ) -> Set<String> {
+        var hidden = Set<String>()
+        for (id, panel) in pack.panels {
+            if let activePanelIDs, !activePanelIDs.contains(id) { continue }
+            guard let metric = panel.collapseWhenUnavailable else { continue }
+            if !domainHasSampled(metric) {
+                if previous.contains(id) { hidden.insert(id) }
+            } else if shouldCollapsePanel(panel) {
+                hidden.insert(id)
+            }
+        }
+        return hidden
+    }
+
     public func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
         let cores = logicalCoreCount
@@ -1158,7 +1203,7 @@ public enum TableProjector {
             let cells = columns.map { col -> ProjectedTableCell in
                 switch col.field {
                 case .agent:
-                    return ProjectedTableCell(text: "\(prefix)\(row.agent.displayName)", kind: col.kind, align: col.align, tone: .neutral)
+                    return ProjectedTableCell(text: "\(prefix)\(row.displayAgent)", kind: col.kind, align: col.align, tone: .neutral)
                 case .worktree:
                     return ProjectedTableCell(text: row.worktree, kind: col.kind, align: col.align, tone: .muted)
                 case .agentState:

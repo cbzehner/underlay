@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 16)
+        #expect(BuiltInPacks.all.count == 10)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -133,7 +133,7 @@ import Testing
     }
 
     @Test func rejectsUnknownKeyAndBadBinding() throws {
-        let source = try #require(BuiltInPacks.all.first)
+        let source = try #require(BuiltInPacks.source(id: "ricer"))
         let badKey = source.json5.replacingOccurrences(of: "color: '$ink'", with: "colr: '$ink'")
         if case .failure(let error) = PackCompiler.compile(data: Data(badKey.utf8)) {
             #expect(error.message.contains("did you mean 'color'"))
@@ -186,7 +186,7 @@ import Testing
 
     @Test func limits() throws {
         if case .success = PackCompiler.compile(data: Data(repeating: 32, count: 256 * 1024 + 1)) { Issue.record("Expected file size error") }
-        let source = try #require(BuiltInPacks.all.first)
+        let source = try #require(BuiltInPacks.source(id: "ricer"))
         for text in [source.json5.replacingOccurrences(of: "columns: 120", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
             if case .success = PackCompiler.compile(data: Data(text.utf8)) { Issue.record("Expected validation error") }
         }
@@ -205,7 +205,7 @@ import Testing
     }
 
     @Test func contrastWarning() throws {
-        let source = try #require(BuiltInPacks.all.first)
+        let source = try #require(BuiltInPacks.source(id: "ricer"))
         let text = source.json5.replacingOccurrences(of: "#f2f4f8ff", with: "#181a1eff")
         let pack = try PackCompiler.compile(data: Data(text.utf8)).get(), fixture = PackCompiler.standardDisplayFixtures[0]
         let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
@@ -318,7 +318,33 @@ import Testing
     }
 
     @Test func typedTableColumnsAndStateRulesValidation() throws {
-        let sentinel = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "sentinel")!.json5.utf8)).get()
+        let customSentinel = """
+        {
+          schemaVersion: 1, id: 'custom-sentinel', name: 'Custom Sentinel',
+          panels: {
+            sentinel: {
+              widgets: [{
+                kind: 'table', bind: 'proc.sentinel', rows: 8, color: '#f2f4f8ff',
+                columns: [
+                  { field: 'name', label: 'PROCESS', width: '1fr' },
+                  { field: 'pid', label: 'PID', align: 'trailing', width: '48pt' },
+                  { field: 'flag', label: 'STATE', kind: 'pill', align: 'leading', width: '104pt' },
+                  { field: 'wakeups', label: 'WKUP', align: 'trailing', width: '58pt' },
+                  { field: 'cpuPct', label: 'CPU', align: 'trailing', width: '52pt' },
+                ],
+              }],
+            },
+          },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'sentinel', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'sentinel', cell: [0,0,1,1] }] }] },
+          },
+          rules: [
+            { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'wakeups', holdTicks: 0, set: { border: '#f59e0bff' } },
+          ],
+        }
+        """
+        let sentinel = try PackCompiler.compile(data: Data(customSentinel.utf8)).get()
         let sentinelTable = try #require(sentinel.panels["sentinel"]?.widgets.first { $0.kind == .table })
         #expect(sentinelTable.tableColumns?.map(\.field) == [.name, .pid, .flag, .wakeups, .cpuPct])
         #expect(sentinelTable.tableColumns?[2].kind == .pill)
@@ -327,12 +353,12 @@ import Testing
         #expect(formatPerSec(1_250) == "1.3k/s")
         #expect(formatPerSec(12_400) == "12k/s")
 
-        let badField = BuiltInPacks.source(id: "sentinel")!.json5.replacingOccurrences(of: "field: 'wakeups'", with: "field: 'wakeupz'")
+        let badField = customSentinel.replacingOccurrences(of: "field: 'wakeups'", with: "field: 'wakeupz'")
         if case .failure(let err) = PackCompiler.compile(data: Data(badField.utf8)) {
             #expect(err.message.contains("did you mean 'wakeups'"))
         } else { Issue.record("Expected unknown table field error") }
 
-        let badState = BuiltInPacks.source(id: "sentinel")!.json5.replacingOccurrences(of: "value: 'wakeups'", with: "value: 'bogus'")
+        let badState = customSentinel.replacingOccurrences(of: "value: 'wakeups'", with: "value: 'bogus'")
         if case .failure(let err) = PackCompiler.compile(data: Data(badState.utf8)) {
             #expect(err.message.contains("Invalid state 'bogus' for 'proc.sentinelState'"))
         } else { Issue.record("Expected invalid sentinel state error") }
@@ -357,16 +383,17 @@ import Testing
         }
 
         // Reject out-of-range track weights (> 1_000_000) at compile time.
-        let hugeWeight = BuiltInPacks.source(id: "sentinel")!.json5.replacingOccurrences(of: "width: '1fr'", with: "width: '1e308fr'")
+        let hugeWeight = customSentinel.replacingOccurrences(of: "width: '1fr'", with: "width: '1e308fr'")
         if case .success = PackCompiler.compile(data: Data(hugeWeight.utf8)) {
             Issue.record("Expected huge track weight to fail validation")
         }
     }
 
     @Test func tableProjectorSentinelWakeupsPillsAndCoverage() throws {
-        let sentinel = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "sentinel")!.json5.utf8)).get()
-        let sentinelWidget = try #require(sentinel.panels["sentinel"]?.widgets.first { $0.kind == .table })
-        let topCpuWidget = try #require(sentinel.panels["topCpu"]?.widgets.first { $0.kind == .table })
+        let vitals = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "vitals")!.json5.utf8)).get()
+        let ricer = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "ricer")!.json5.utf8)).get()
+        let sentinelWidget = try #require(vitals.panels["sentinel"]?.widgets.first { $0.kind == .table })
+        let topCpuWidget = try #require(ricer.panels["proc"]?.widgets.first { $0.kind == .table })
 
         let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 10), perfLevels: [])
         let mem = MemorySnapshot(pressure: .normal, totalBytes: 16_000_000_000, usedBytes: 8_000_000_000, appBytes: 4_000_000_000, wiredBytes: 2_000_000_000, compressedBytes: 2_000_000_000, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
@@ -457,12 +484,12 @@ import Testing
     }
 
     @Test func stewardPackPowerMetricsFormatsAndAssertionsTable() throws {
-        let stewardSrc = try #require(BuiltInPacks.source(id: "steward"))
-        let steward = try PackCompiler.compile(data: Data(stewardSrc.json5.utf8)).get()
+        let vitalsSrc = try #require(BuiltInPacks.source(id: "vitals"))
+        let steward = try PackCompiler.compile(data: Data(vitalsSrc.json5.utf8)).get()
         #expect(steward.requiredGroups.contains(.power))
         #expect(steward.requiredGroups.contains(.processes))
 
-        // Validate steward across every standard display fixture and mode with zero warnings.
+        // Validate vitals across every standard display fixture and mode with zero warnings.
         for fixture in PackCompiler.standardDisplayFixtures {
             for mode in PackMode.allCases {
                 let plan = try PackCompiler.resolveLayout(pack: steward, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
@@ -482,13 +509,19 @@ import Testing
         #expect(formatDuration(20) == "<1m")
 
         // Validation catches invalid thermal state and invalid assertion table field.
-        let badTherm = stewardSrc.json5.replacingOccurrences(of: "value: 'serious'", with: "value: 'molten'")
+        let badTherm = vitalsSrc.json5.replacingOccurrences(of: "value: 'serious'", with: "value: 'molten'")
         if case .failure(let err) = PackCompiler.compile(data: Data(badTherm.utf8)) {
             #expect(err.message.contains("Invalid state 'molten' for 'power.thermalState'"))
         } else { Issue.record("Expected invalid power.thermalState error") }
 
-        let badField = stewardSrc.json5.replacingOccurrences(of: "field: 'reason'", with: "field: 'wakeups'")
-        if case .failure(let err) = PackCompiler.compile(data: Data(badField.utf8)) {
+        let badAssertionField = """
+        {
+          schemaVersion: 1, id: 'bad-assert', name: 'Bad Assert',
+          panels: { p: { widgets: [{ kind: 'table', bind: 'power.sleepAssertions', columns: [{ field: 'wakeups' }] }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        if case .failure(let err) = PackCompiler.compile(data: Data(badAssertionField.utf8)) {
             #expect(err.message.contains("not valid for 'power.sleepAssertions'"))
         } else { Issue.record("Expected invalid field on power.sleepAssertions error") }
 
@@ -546,17 +579,17 @@ import Testing
         #expect(frame.resolveSeries(.powerWattsHistory) == [-18.0, -22.4])
 
         // Sleep assertions table projects typed pills and tones.
-        let lockWidget = try #require(steward.panels["assertions"]?.widgets.first { $0.kind == .table })
+        let lockWidget = try #require(steward.panels["sleepLocks"]?.widgets.first { $0.kind == .table })
         let lockProj = TableProjector.project(widget: lockWidget, availableWidthPt: 480, frame: frame)
         #expect(lockProj.rows.count == 2)
         #expect(lockProj.rows[0].highlightTone == .critical && lockProj.rows[0].cells[1].text == "NO SLEEP" && lockProj.rows[0].cells[1].kind == .pill)
         #expect(lockProj.rows[1].highlightTone == .warning && lockProj.rows[1].cells[1].text == "DISPLAY" && lockProj.rows[1].cells[3].text == "1h")
 
-        // RuleEvaluator activates amber on thermal SERIOUS and assertions > 0, hazard on thermal CRITICAL.
+        // RuleEvaluator activates amber on thermal SERIOUS and sleepLocks > 0, hazard on thermal CRITICAL.
         let eval = RuleEvaluator()
         let rSerious = eval.evaluate(rules: steward.rules, sampleMonotonicNs: 1_000) { frame.resolveMetric($0) }
         #expect(rSerious.perPanel["power"]?.chrome == nil && rSerious.perPanel["power"]?.accent != nil)
-        #expect(rSerious.perPanel["assertions"]?.accent != nil)
+        #expect(rSerious.perPanel["sleepLocks"]?.accent != nil)
         let rCrit = eval.evaluate(rules: steward.rules, sampleMonotonicNs: 2_000) { $0 == .powerThermalState ? .state("CRITICAL") : frame.resolveMetric($0) }
         #expect(rCrit.perPanel["power"]?.chrome == .hazard)
 
@@ -629,19 +662,19 @@ import Testing
     }
 
     @Test func forgePackStorageMetricsTopDiskAndHeadroomRules() throws {
-        let forgeSrc = try #require(BuiltInPacks.source(id: "forge"))
+        let forgeSrc = try #require(BuiltInPacks.source(id: "vitals"))
         let forge = try PackCompiler.compile(data: Data(forgeSrc.json5.utf8)).get()
         #expect(forge.requiredGroups.contains(.storage))
         #expect(forge.requiredGroups.contains(.storagePurgeable))
         #expect(forge.requiredGroups.contains(.processes))
 
-        // Validate forge across every standard display fixture and mode with zero warnings.
+        // Validate vitals across every standard display fixture and mode with zero warnings.
         for fixture in PackCompiler.standardDisplayFixtures {
             for mode in PackMode.allCases {
                 let plan = try PackCompiler.resolveLayout(pack: forge, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
                 #expect(plan.warnings.isEmpty)
                 if mode == .compact {
-                    #expect(!plan.requiredGroups.contains(.storagePurgeable), "Compact forge should not require CacheDelete purgeable XPC")
+                    #expect(!plan.requiredGroups.contains(.storagePurgeable), "Compact vitals should not require CacheDelete purgeable XPC")
                     #expect(!plan.requiredGroups.contains(.processes))
                 }
             }
@@ -718,7 +751,17 @@ import Testing
         #expect(liveFrame.resolveSeries(.diskReadHistory) == [250_000_000])
         #expect(liveFrame.resolveSeries(.diskWriteHistory) == [150_000_000])
 
-        let topDiskWidget = try #require(forge.panels["topDisk"]?.widgets.first { $0.kind == .table })
+        let topDiskPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'top-disk-test', name: 'Top Disk',
+          panels: { topDisk: { widgets: [{ kind: 'table', bind: 'proc.topDisk', rows: 6, color: '#f2f4f8ff' }] } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'topDisk', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'topDisk', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let topDiskWidget = try #require(topDiskPack.panels["topDisk"]?.widgets.first { $0.kind == .table })
         let diskProj = TableProjector.project(widget: topDiskWidget, availableWidthPt: 480, frame: liveFrame)
         #expect(diskProj.rows.count == 1)
         #expect(diskProj.rows[0].cells[0].text == "swift-frontend")
@@ -731,16 +774,16 @@ import Testing
         let emptyProj = TableProjector.project(widget: topDiskWidget, availableWidthPt: 480, frame: emptyFrame)
         #expect(emptyProj.rows.isEmpty && emptyProj.statusMessage == "0 user-process disk I/O observed")
 
-        // Forge rules escalate apfs panel to amber on LOW and hazard on CRITICAL.
+        // Vitals rules escalate memDisk panel to amber on LOW and hazard on CRITICAL.
         let eval = RuleEvaluator()
         let rLow = eval.evaluate(rules: forge.rules, sampleMonotonicNs: 1_000) { baseFrame.resolveMetric($0) }
-        #expect(rLow.perPanel["apfs"]?.chrome == nil && rLow.perPanel["apfs"]?.accent != nil)
+        #expect(rLow.perPanel["memDisk"]?.chrome == nil && rLow.perPanel["memDisk"]?.accent != nil)
         let rCrit = eval.evaluate(rules: forge.rules, sampleMonotonicNs: 2_000) { liveFrame.resolveMetric($0) }
-        #expect(rCrit.perPanel["apfs"]?.chrome == .hazard)
+        #expect(rCrit.perPanel["memDisk"]?.chrome == .hazard)
     }
 
     @Test func multiDisplayAggregateResourceBudget() throws {
-        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "sentinel")!.json5.utf8)).get()
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
         let fourK = PackCompiler.standardDisplayFixtures[1]
         let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fourK.size, visibleRect: fourK.visibleRect, backingScale: fourK.backingScale)
         let single = PackCompiler.aggregateResources([plan])
@@ -761,7 +804,7 @@ import Testing
         #expect(formatSignedPct0(-0.12) == "-12%")
         #expect(formatSignedPct0(0.0) == "0%")
 
-        let quotaSrc = try #require(BuiltInPacks.source(id: "quota"))
+        let quotaSrc = try #require(BuiltInPacks.source(id: "workstation"))
         let quota = try PackCompiler.compile(data: Data(quotaSrc.json5.utf8)).get()
         #expect(quota.requiredGroups.contains(.aiQuotas))
         #expect(quota.requiredGroups.contains(.processes))
@@ -775,10 +818,13 @@ import Testing
         }
 
         // Reject kind: 'meter' on non-meter fields
-        let badMeter = quotaSrc.json5.replacingOccurrences(
-            of: "{ field: 'name', label: 'PROVIDER', width: '1fr' }",
-            with: "{ field: 'name', label: 'PROVIDER', kind: 'meter', width: '1fr' }"
-        )
+        let badMeter = """
+        {
+          schemaVersion: 1, id: 'bad-meter', name: 'Bad Meter',
+          panels: { p: { widgets: [{ kind: 'table', bind: 'ai.quotas', columns: [{ field: 'name', label: 'PROVIDER', kind: 'meter', width: '1fr' }] }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
         if case .failure(let err) = PackCompiler.compile(data: Data(badMeter.utf8)) {
             #expect(err.message.contains("kind 'meter' is not supported for field 'name'"))
         } else { Issue.record("Expected meter validation failure on name field") }
@@ -865,7 +911,7 @@ import Testing
         #expect(formatMbps(10_000) == "10G")
         #expect(formatMbps(300) == "300M")
 
-        let linkSrc = try #require(BuiltInPacks.source(id: "link"))
+        let linkSrc = try #require(BuiltInPacks.source(id: "netwatch"))
         let link = try PackCompiler.compile(data: Data(linkSrc.json5.utf8)).get()
         #expect(link.requiredGroups.contains(.networkRoute))
         #expect(link.requiredGroups.contains(.network))
@@ -874,7 +920,9 @@ import Testing
             for mode in PackMode.allCases {
                 let plan = try PackCompiler.resolveLayout(pack: link, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
                 #expect(plan.warnings.isEmpty)
-                #expect(plan.requiredGroups.contains(.networkRoute))
+                if mode == .full {
+                    #expect(plan.requiredGroups.contains(.networkRoute))
+                }
             }
         }
 
@@ -928,7 +976,7 @@ import Testing
     }
 
     @Test func agentsPackProjectionAndStalledHazardRules() throws {
-        let src = try #require(BuiltInPacks.source(id: "agents"))
+        let src = try #require(BuiltInPacks.source(id: "workstation"))
         let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
         #expect(pack.requiredGroups.contains(.codingAgents))
         #expect(pack.requiredGroups.contains(.aiQuotas))
@@ -958,11 +1006,11 @@ import Testing
 
         let agentsTable = try #require(pack.panels["agents"]?.widgets.first { $0.kind == .table })
 
-        let stalled = CodingAgentRow(key: ProcessKey(pid: 412, startAbstime: 10), agent: .claude, worktree: "underlay", state: .stalled, cpuPercent: 190, footprintBytes: 512 * 1_048_576)
+        let stalled = CodingAgentRow(key: ProcessKey(pid: 412, startAbstime: 10), agent: .claude, worktree: "underlay", state: .stalled, cpuPercent: 190, footprintBytes: 512 * 1_048_576, instanceCount: 3)
         let waiting = CodingAgentRow(key: ProcessKey(pid: 518, startAbstime: 20), agent: .pi, worktree: "app/wt-auth", state: .waiting, cpuPercent: 0.2, footprintBytes: 180 * 1_048_576)
         let snap = CodingAgentSnapshot(
-            agents: [stalled, waiting], totalAgentCount: 2, fleetState: .stalled,
-            activeCount: 0, waitingCount: 1, stalledCount: 1, totalBusyCores: 1.9, totalFootprintBytes: 692 * 1_048_576,
+            agents: [stalled, waiting], totalAgentCount: 4, fleetState: .stalled,
+            activeCount: 0, waitingCount: 1, stalledCount: 3, totalBusyCores: 1.9, totalFootprintBytes: 692 * 1_048_576,
             status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
         )
         let frame = TelemetryFrame(
@@ -970,12 +1018,12 @@ import Testing
             cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
         )
         #expect(frame.resolveMetric(.procAgentState) == .state("STALLED"))
-        #expect(frame.resolveMetric(.procAgentCount) == .number(2))
-        #expect(frame.resolveMetric(.procAgentStalledCount) == .number(1))
+        #expect(frame.resolveMetric(.procAgentCount) == .number(4))
+        #expect(frame.resolveMetric(.procAgentStalledCount) == .number(3))
 
         let proj = TableProjector.project(widget: agentsTable, availableWidthPt: 520, frame: frame)
         #expect(proj.rows.count == 2)
-        #expect(proj.rows[0].cells[0].text == "claude")
+        #expect(proj.rows[0].cells[0].text == "claude x3")
         #expect(proj.rows[0].cells[2].text == "STALLED" && proj.rows[0].cells[2].tone == .critical)
         #expect(proj.rows[0].cells[3].text == "23.8%" && proj.rows[0].cells[3].tone == .warning)
         #expect(proj.rows[0].highlightTone == .critical)
@@ -987,8 +1035,20 @@ import Testing
     }
 
     @Test func devPackBuildsTableAndFeedMetrics() throws {
-        let src = try #require(BuiltInPacks.source(id: "dev"))
-        let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
+        let devModulePack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'dev-mod-test', name: 'Dev Mod',
+          panels: {
+            devPulse: { module: 'devPulse', rows: 6 },
+            agents: { module: 'agents', rows: 6 },
+          },
+          layouts: {
+            full: { regions: [{ cols: ['1fr', '1fr'], rows: ['1fr'], cells: [{ panel: 'devPulse', cell: [0,0,1,1] }, { panel: 'agents', cell: [1,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'devPulse', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let pack = devModulePack
         #expect(pack.requiredGroups.contains(.devPulse))
         #expect(pack.requiredGroups.contains(.codingAgents))
 
@@ -1040,7 +1100,7 @@ import Testing
     }
 
     @Test func portsPackProjectionAndExposedRules() throws {
-        let src = try #require(BuiltInPacks.source(id: "ports"))
+        let src = try #require(BuiltInPacks.source(id: "netwatch"))
         let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
         #expect(pack.requiredGroups.contains(.devPorts))
 
@@ -1144,7 +1204,7 @@ import Testing
     }
 
     @Test func atlasPackProjectionAndAnomalyRules() throws {
-        let src = try #require(BuiltInPacks.source(id: "atlas"))
+        let src = try #require(BuiltInPacks.source(id: "netwatch"))
         let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
         #expect(pack.requiredGroups.contains(.egressAtlas))
         #expect(pack.requiredGroups.contains(.devPorts))
@@ -1228,5 +1288,173 @@ import Testing
         let truncEmptyProj = TableProjector.project(widget: atlasTable, availableWidthPt: 520, frame: truncEmptyFrame)
         #expect(truncEmptyProj.rows.isEmpty && truncEmptyProj.statusTone == .warning)
         #expect(truncEmptyProj.statusMessage?.contains("PARTIAL SCAN") == true)
+    }
+
+    @Test func composableModulesAutoCollapseRedistributionAndFlushTableMetrics() throws {
+        // Every PanelModule compiles cleanly with token inheritance and zero warnings
+        for mod in PanelModule.allCases {
+            let json = """
+            {
+              schemaVersion: 1, id: 'mod-\(mod.rawValue.lowercased())', name: 'Mod \(mod.rawValue)',
+              tokens: { bg: '#0b0d12cc', ink: '#f2f4f8ff', muted: '#9aa4b5ff', hairline: '#ffffff20' },
+              panels: { p: { module: '\(mod.rawValue)' } },
+              layouts: {
+                full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+                compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+              }
+            }
+            """
+            let compiled = try PackCompiler.compile(data: Data(json.utf8)).get()
+            let f = PackCompiler.standardDisplayFixtures[0]
+            let plan = try PackCompiler.resolveLayout(pack: compiled, mode: .full, displaySize: f.size, visibleRect: f.visibleRect, backingScale: f.backingScale)
+            #expect(plan.warnings.isEmpty && plan.panels.count == 1)
+        }
+
+        // Reject invalid module combinations
+        let bothModAndWidgets = """
+        {
+          schemaVersion: 1, id: 'bad-mod', name: 'Bad',
+          panels: { p: { module: 'agents', widgets: [{ kind: 'text', text: 'HI', color: '#ffffff' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        if case .success = PackCompiler.compile(data: Data(bothModAndWidgets.utf8)) {
+            Issue.record("Expected panel with both module and widgets to fail")
+        }
+
+        let rowsWithoutMod = """
+        {
+          schemaVersion: 1, id: 'bad-rows', name: 'Bad Rows',
+          panels: { p: { rows: 5, widgets: [{ kind: 'text', text: 'HI', color: '#ffffff' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        if case .success = PackCompiler.compile(data: Data(rowsWithoutMod.utf8)) {
+            Issue.record("Expected rows without module to fail")
+        }
+
+        // Auto-collapse in workstation: hiding aiQuotas redistributes vertical height cleanly across agents & devPorts,
+        // keeps sibling columns fixed, and preserves .aiQuotas in requiredGroups so feed creation auto-reveals it!
+        let ws = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
+        let laptop = PackCompiler.standardDisplayFixtures[0]
+        let visiblePlan = try PackCompiler.resolveLayout(pack: ws, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: [])
+        let collapsedPlan = try PackCompiler.resolveLayout(pack: ws, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: ["aiQuotas"])
+
+        #expect(visiblePlan.panels.count == 9)
+        #expect(collapsedPlan.panels.count == 8)
+        #expect(collapsedPlan.panels.first { $0.panel.id == "aiQuotas" } == nil)
+        #expect(collapsedPlan.requiredGroups.contains(.aiQuotas))
+
+        let visAgents = try #require(visiblePlan.panels.first { $0.panel.id == "agents" })
+        let visPorts = try #require(visiblePlan.panels.first { $0.panel.id == "devPorts" })
+        let colAgents = try #require(collapsedPlan.panels.first { $0.panel.id == "agents" })
+        let colPorts = try #require(collapsedPlan.panels.first { $0.panel.id == "devPorts" })
+        #expect(colAgents.rect.height > visAgents.rect.height + 50)
+        #expect(colPorts.rect.height > visPorts.rect.height + 50)
+        // Top of agents and bottom of devPorts stay flush with column 0 bounds, separated by the 10pt grid gap
+        #expect(abs(colAgents.rect.y - visAgents.rect.y) <= 1.0)
+        #expect(abs((colPorts.rect.y + colPorts.rect.height) - (visPorts.rect.y + visPorts.rect.height)) <= 1.0)
+        #expect(abs(colPorts.rect.y - (colAgents.rect.y + colAgents.rect.height) - 10.0) <= 1.5)
+        // Center column (egressAtlas) did not move
+        let visAtlas = try #require(visiblePlan.panels.first { $0.panel.id == "egressAtlas" })
+        let colAtlas = try #require(collapsedPlan.panels.first { $0.panel.id == "egressAtlas" })
+        #expect(visAtlas.rect == colAtlas.rect)
+
+        // TelemetryFrame.hiddenPanels(for:) only hides aiQuotas after aiQuotas has sampled & confirmed UNAVAILABLE
+        let cpu = CPUSnapshot(totalBusy: 0.2, user: 0.15, system: 0.05, idle: 0.8, perCoreBusy: [], perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16_000_000_000, usedBytes: 8_000_000_000, appBytes: 4_000_000_000, wiredBytes: 2_000_000_000, compressedBytes: 2_000_000_000, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 20, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+        let unsampledFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 1, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: nil), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(unsampledFrame.hiddenPanels(for: ws).isEmpty)
+        let missingAI = AIQuotaSnapshot(burnState: .unavailable, status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: 2))
+        let missingFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 2, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: missingAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(missingFrame.hiddenPanels(for: ws) == ["aiQuotas"])
+        // Permission-denied and malformed-JSON feeds keep the panel visible so diagnostics are never hidden
+        let deniedAI = AIQuotaSnapshot(burnState: .unavailable, errorReason: "Feeds directory must be mode 0700", status: DomainStatus(freshness: .permissionDenied, updatedMonotonicNs: 2))
+        let deniedFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 2, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: deniedAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(deniedFrame.hiddenPanels(for: ws).isEmpty)
+        let invalidAI = AIQuotaSnapshot(burnState: .unavailable, errorReason: "Invalid JSON", status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: 2))
+        let invalidFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 2, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: invalidAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(invalidFrame.hiddenPanels(for: ws).isEmpty)
+        // Preserving previous collapse state when unsampled prevents multi-display occlusion rebuilds;
+        // scoping to active layout's collapsiblePanelIDs prevents compact-mode rebuilds.
+        #expect(unsampledFrame.hiddenPanels(for: ws, among: visiblePlan.collapsiblePanelIDs, preserving: ["aiQuotas"]) == ["aiQuotas"])
+        let compactPlan = try PackCompiler.resolveLayout(pack: ws, mode: .compact, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
+        #expect(compactPlan.collapsiblePanelIDs.isEmpty)
+        #expect(missingFrame.hiddenPanels(for: ws, among: compactPlan.collapsiblePanelIDs).isEmpty)
+
+        let liveAI = AIQuotaSnapshot(providers: [AIQuotaProviderRow(id: "c", name: "Claude", window: "5h", usedFraction: 0.4, paceLevel: .onPace, status: .ok)], burnState: .nominal, status: DomainStatus(freshness: .live, updatedMonotonicNs: 3))
+        let liveFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 3, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: liveAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(liveFrame.hiddenPanels(for: ws).isEmpty)
+
+        // Single-panel collapsible pack stays valid when collapsed (hasCollapsedPanels = true) and keeps .aiQuotas active to recover
+        let singleOptionalPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'opt-only', name: 'Optional Only',
+          panels: { q: { module: 'aiQuotas', collapseWhenUnavailable: 'ai.quotaState' } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'q', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'q', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let emptyOptPlan = try PackCompiler.resolveLayout(pack: singleOptionalPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: ["q"])
+        #expect(emptyOptPlan.panels.isEmpty && emptyOptPlan.hasCollapsedPanels && emptyOptPlan.collapsiblePanelIDs == ["q"])
+        #expect(emptyOptPlan.requiredGroups.contains(.aiQuotas))
+
+        // Cross-domain collapse condition requests its capability group EVEN WHILE VISIBLE
+        let crossDomainPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'cross-col', name: 'Cross Collapse',
+          panels: { c: { module: 'cpu', collapseWhenUnavailable: 'ai.quotaState' } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'c', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'c', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let crossVisiblePlan = try PackCompiler.resolveLayout(pack: crossDomainPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: [])
+        #expect(crossVisiblePlan.requiredGroups.contains(.aiQuotas))
+
+        // Redistribution only expands column segments where a hidden cell freed space; intentional empty cells stay untouched
+        let intentionalGapPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'gap-test', name: 'Gap Test',
+          panels: {
+            bl: { module: 'cpu' },
+            tr: { module: 'aiQuotas', collapseWhenUnavailable: 'ai.quotaState' },
+            br: { module: 'sentinel' }
+          },
+          layouts: {
+            full: { regions: [{ cols: ['1fr', '1fr'], rows: ['1fr', '1fr'], cells: [
+              { panel: 'bl', cell: [0,1,1,1] },
+              { panel: 'tr', cell: [1,0,1,1] },
+              { panel: 'br', cell: [1,1,1,1] }
+            ] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'bl', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let gapVis = try PackCompiler.resolveLayout(pack: intentionalGapPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: [])
+        let gapCol = try PackCompiler.resolveLayout(pack: intentionalGapPack, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale, hiddenPanels: ["tr"])
+        let blVis = try #require(gapVis.panels.first { $0.panel.id == "bl" })
+        let blCol = try #require(gapCol.panels.first { $0.panel.id == "bl" })
+        let brVis = try #require(gapVis.panels.first { $0.panel.id == "br" })
+        let brCol = try #require(gapCol.panels.first { $0.panel.id == "br" })
+        // Column 0 had no hidden panel -> bottom-left panel keeps its intentional top-left empty gap
+        #expect(blVis.rect == blCol.rect)
+        // Column 1 hid top-right -> bottom-right panel reclaims the vacated top-right space
+        #expect(brCol.rect.height > brVis.rect.height + 100)
+
+        // Wide tables span 100% flush width with quantized 0.125x scale steps; hero text stays crisp Retina
+        let wide = PackCompiler.tableSurfaceMetrics(widthPt: 1200, heightPt: 260, rows: 10, fontSize: 11.5, backingScale: 2.0)
+        #expect(wide.ptWidth == 1200.0)
+        #expect(wide.pixelWidth * wide.pixelHeight <= 240_000)
+        #expect((wide.scale * 8.0).rounded() == wide.scale * 8.0)
+        let narrow = PackCompiler.tableSurfaceMetrics(widthPt: 420, heightPt: 120, rows: 5, fontSize: 11.0, backingScale: 2.0)
+        #expect(narrow.ptWidth == 420.0 && narrow.scale == 2.0)
+        let heroText = PackCompiler.textSurfaceMetrics(widthPt: 640, heightPt: 44, fontSize: 28, backingScale: 2.0)
+        #expect(heroText.scale == 2.0)
     }
 }

@@ -1030,10 +1030,37 @@ import Testing
         let fSampler = ProcessSampler(probe: fProbe, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 120, topLimit: 16, selfPid: 999_999, effectiveUID: 501)
         _ = fSampler.sampleWithAgents(at: 1 * sec, hostTicks: [], includeCodingAgents: true)
         let n1 = fSampler.sampleWithAgents(at: 5 * sec, hostTicks: [], includeCodingAgents: true)
-        #expect(n1.codingAgents?.totalAgentCount == 2) // native codex parent 10 + child 11 BOTH kept!
+        #expect(n1.codingAgents?.totalAgentCount == 2) // native codex parent 10 + child 11 BOTH counted!
+        // Unknown-cwd (nil) processes stay separate per PID so unrelated sessions never merge
+        #expect(n1.codingAgents?.agents.count == 2)
         fProbe.argvs[500] = ["claude"]
         let n2 = fSampler.sampleWithAgents(at: 40 * sec, hostTicks: [], includeCodingAgents: true)
         #expect(n2.codingAgents?.totalAgentCount == 3) // PID 500 detected after 30s bounded retry!
+
+        // Explicit full-CWD grouping test:
+        // - Same (agent, fullCwd) merges CPU & footprint and preserves highest severity state
+        // - Different fullCwds sharing the same leaf folder name ("api") stay separate rows
+        // - Unknown cwd (nil) stays separate per PID
+        let gEntries: [(row: CodingAgentRow, rawCwd: String?)] = [
+            (CodingAgentRow(key: ProcessKey(pid: 10, startAbstime: 1), agent: .agy, worktree: "api", state: .idle, cpuPercent: 0.2, footprintBytes: 100_000_000), "/projects/client-a/api"),
+            (CodingAgentRow(key: ProcessKey(pid: 11, startAbstime: 1), agent: .agy, worktree: "api", state: .active, cpuPercent: 18.5, footprintBytes: 250_000_000), "/projects/client-a/api"),
+            (CodingAgentRow(key: ProcessKey(pid: 12, startAbstime: 1), agent: .agy, worktree: "api", state: .idle, cpuPercent: 0.3, footprintBytes: 150_000_000), "/projects/client-b/api"),
+            (CodingAgentRow(key: ProcessKey(pid: 13, startAbstime: 1), agent: .agy, worktree: "--", state: .idle, cpuPercent: 0.0, footprintBytes: 80_000_000), nil),
+            (CodingAgentRow(key: ProcessKey(pid: 14, startAbstime: 1), agent: .agy, worktree: "--", state: .idle, cpuPercent: 0.0, footprintBytes: 70_000_000), nil),
+        ]
+        let gSnap = CodingAgentProbeLogic.summarizeFleet(
+            entries: gEntries, displayLimit: 16,
+            processStatus: DomainStatus(freshness: .live, updatedMonotonicNs: 100),
+            isBaseline: false
+        )
+        #expect(gSnap.totalAgentCount == 5 && gSnap.activeCount == 1)
+        #expect(gSnap.agents.count == 4)
+        #expect(gSnap.agents[0].displayAgent == "agy x2" && gSnap.agents[0].worktree == "api")
+        #expect(gSnap.agents[0].state == .active && abs(gSnap.agents[0].cpuPercent - 18.7) < 0.001)
+        #expect(gSnap.agents[0].footprintBytes == 350_000_000 && gSnap.agents[0].key.pid == 11)
+        #expect(gSnap.agents[1].displayAgent == "agy" && gSnap.agents[1].worktree == "api" && gSnap.agents[1].instanceCount == 1 && gSnap.agents[1].key.pid == 12)
+        #expect(gSnap.agents[2].worktree == "--" && gSnap.agents[2].instanceCount == 1)
+        #expect(gSnap.agents[3].worktree == "--" && gSnap.agents[3].instanceCount == 1)
     }
 
     @Test func devPulseGroupingAndOptionalFeedParsing() throws {
@@ -1128,20 +1155,24 @@ import Testing
         v6Mapped.__u6_addr.__u6_addr8.12 = 127; v6Mapped.__u6_addr.__u6_addr8.15 = 1
         #expect(SocketProbeLogic.classifyIPv6Bind(v6Mapped) == ("127.0.0.1", false))
 
-        // Dual-stack deduplication: LAN wins, sorted LAN-first then port ascending
+        // Dual-stack deduplication + sort order: LAN-exposed first, then dev ports (<49152) before ephemeral IPC (>=49152)
         let raw = RawSocketScan(listeners: [
+            RawListeningSocket(pid: 15, processName: "agy", port: 51605, bindAddress: "127.0.0.1", isIPv6: false, isLanExposed: false, clientCount: 1, footprintBytes: 200_000_000),
             RawListeningSocket(pid: 20, processName: "vite", port: 5173, bindAddress: "127.0.0.1", isIPv6: false, isLanExposed: false, clientCount: 2, footprintBytes: 120_000_000),
             RawListeningSocket(pid: 20, processName: "vite", port: 5173, bindAddress: "::1", isIPv6: true, isLanExposed: false, clientCount: 2, footprintBytes: 120_000_000),
             RawListeningSocket(pid: 30, processName: "caddy", port: 8080, bindAddress: "127.0.0.1", isIPv6: false, isLanExposed: false, clientCount: 1, footprintBytes: 40_000_000),
             RawListeningSocket(pid: 30, processName: "caddy", port: 8080, bindAddress: "::", isIPv6: true, isLanExposed: true, clientCount: 3, footprintBytes: 40_000_000),
-        ], inspectedProcessCount: 2, truncated: false)
+            RawListeningSocket(pid: 40, processName: "relay", port: 52000, bindAddress: "0.0.0.0", isIPv6: false, isLanExposed: true, clientCount: 0, footprintBytes: 20_000_000),
+        ], inspectedProcessCount: 4, truncated: false)
         let snap = SocketProbeLogic.buildSnapshot(raw: raw, monotonicNs: 1_000)
         #expect(snap.state == .exposed)
-        #expect(snap.totalListenerCount == 2)
-        #expect(snap.lanExposedCount == 1)
-        #expect(snap.totalClientCount == 5)
+        #expect(snap.totalListenerCount == 4)
+        #expect(snap.lanExposedCount == 2)
+        #expect(snap.totalClientCount == 6)
         #expect(snap.listeners[0].port == 8080 && snap.listeners[0].bindLabel == ":: LAN" && snap.listeners[0].isLanExposed)
-        #expect(snap.listeners[1].port == 5173 && snap.listeners[1].bindLabel == "127.0.0.1" && !snap.listeners[1].isLanExposed)
+        #expect(snap.listeners[1].port == 52000 && snap.listeners[1].bindLabel == "0.0.0.0 LAN" && snap.listeners[1].isLanExposed)
+        #expect(snap.listeners[2].port == 5173 && snap.listeners[2].bindLabel == "127.0.0.1" && !snap.listeners[2].isLanExposed)
+        #expect(snap.listeners[3].port == 51605 && snap.listeners[3].processName == "agy" && !snap.listeners[3].isLanExposed)
 
         // Full-length IPv6 address must not be truncated
         var v6Full = in6_addr()
@@ -1313,18 +1344,23 @@ import Testing
         let nat64Res = EgressAtlasProbeLogic.classifyPublicIPv6(nat64)
         #expect(nat64Res?.address == "1.1.1.1" && nat64Res?.isIPv6 == false && nat64Res?.region == .anycast)
 
-        // Accepted inbound TCP client (remote ephemeral port 53000 on local listening port 8080) is excluded,
+        // Accepted inbound TCP client (including cross-PID parent-listener / child-worker handoff) is excluded,
         // while an outbound TCP connection to remote port 53000 from an ephemeral local port is retained and flagged.
-        let inboundFlow = RawEgressFlow(pid: 400, processName: "caddy", remoteAddress: "140.82.114.4", remotePort: 53000, transport: .tcp, region: .usEast)
-        let outboundFlow = RawEgressFlow(pid: 400, processName: "caddy", remoteAddress: "140.82.114.4", remotePort: 53000, transport: .tcp, region: .usEast)
+        let inboundSamePid = RawEgressFlow(pid: 400, processName: "caddy", remoteAddress: "140.82.114.4", remotePort: 53000, transport: .tcp, region: .usEast)
+        let inboundChildWorker = RawEgressFlow(pid: 401, processName: "worker", remoteAddress: "140.82.114.5", remotePort: 53001, transport: .tcp, region: .usEast)
+        let outboundFlow = RawEgressFlow(pid: 401, processName: "worker", remoteAddress: "140.82.114.4", remotePort: 53000, transport: .tcp, region: .usEast)
         let filtered = SocketProbeLogic.filterAcceptedInboundTCP(
-            candidates: [(localPort: 8080, flow: inboundFlow), (localPort: 54123, flow: outboundFlow)],
+            candidates: [
+                (localPort: 8080, flow: inboundSamePid),
+                (localPort: 8080, flow: inboundChildWorker),
+                (localPort: 54123, flow: outboundFlow),
+            ],
             listeningPorts: [8080]
         )
-        #expect(filtered.count == 1)
+        #expect(filtered.count == 1 && filtered[0].pid == 401 && filtered[0].remotePort == 53000)
         let inboundOnlySnap = EgressAtlasProbeLogic.buildSnapshot(
             raw: RawSocketScan(egressFlows: SocketProbeLogic.filterAcceptedInboundTCP(
-                candidates: [(localPort: 8080, flow: inboundFlow)],
+                candidates: [(localPort: 8080, flow: inboundSamePid), (localPort: 8080, flow: inboundChildWorker)],
                 listeningPorts: [8080]
             )),
             monotonicNs: 7_000
@@ -1332,6 +1368,11 @@ import Testing
         #expect(inboundOnlySnap.state == .clear && inboundOnlySnap.anomalyCount == 0)
         let outboundSnap = EgressAtlasProbeLogic.buildSnapshot(raw: RawSocketScan(egressFlows: filtered), monotonicNs: 7_000)
         #expect(outboundSnap.state == .anomaly && outboundSnap.anomalyCount == 1)
+
+        // Anycast coordinates stay visually distinct from US-West so beacons don't overlap on the map
+        let anyCoords = EgressRegion.anycast.coordinates
+        let westCoords = EgressRegion.usWest.coordinates
+        #expect(abs(anyCoords.lon - westCoords.lon) > 20.0)
 
         // Full-scan region summaries include regions beyond the 16-row table displayLimit
         var manyFlows: [RawEgressFlow] = []
