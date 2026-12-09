@@ -14,6 +14,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let networkRoute = Self(rawValue: 1 << 8)
     public static let codingAgents = Self(rawValue: 1 << 9)
     public static let devPulse = Self(rawValue: 1 << 10)
+    public static let devPorts = Self(rawValue: 1 << 11)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -68,14 +69,16 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case devBuildCount = "dev.buildCount", devBuildBusyCores = "dev.buildBusyCores"
     case devContainerRuntime = "dev.containerRuntime", devContainerCount = "dev.containerCount", devContainerMemBytes = "dev.containerMemBytes"
     case devWorktreeCount = "dev.worktreeCount", devDirtyWorktreeCount = "dev.dirtyWorktreeCount"
+    case netListeners = "net.listeners", netListenerState = "net.listenerState"
+    case netListenerCount = "net.listenerCount", netLanExposedCount = "net.lanExposedCount", netListenerClients = "net.listenerClients"
 
     public var kind: MetricKind {
         switch self {
         case .networkInterface, .diskVolumeName, .aiTopProvider, .netHardwareKind, .netVpnInterface, .netDnsPrimary, .netGateway, .netRttTarget, .devContainerRuntime: return .string
         case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory, .netRttHistory: return .series
         case .cpuCores, .memorySegments, .diskSegments: return .vector
-        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode, .procAgentState, .devBuildState: return .state
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds: return .table
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode, .procAgentState, .devBuildState, .netListenerState: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds, .netListeners: return .table
         default: return .scalar
         }
     }
@@ -114,6 +117,8 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
              .devContainerRuntime, .devContainerCount, .devContainerMemBytes,
              .devWorktreeCount, .devDirtyWorktreeCount:
             return .devPulse
+        case .netListeners, .netListenerState, .netListenerCount, .netLanExposedCount, .netListenerClients:
+            return .devPorts
         default: return .coreFast
         }
     }
@@ -132,6 +137,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .netTunnelMode: return ["direct", "tunnel", "full", "offline", "unavailable"]
         case .procAgentState: return ["clear", "idle", "waiting", "active", "stalled", "sampling", "unavailable"]
         case .devBuildState: return ["idle", "building", "hot", "sampling", "unavailable"]
+        case .netListenerState: return ["clear", "local", "exposed", "unavailable"]
         default: return nil
         }
     }
@@ -163,6 +169,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .aiQuotas: return .aiQuotas
         case .procAgents: return .procAgents
         case .devBuilds: return .devBuilds
+        case .netListeners: return .netListeners
         default: return nil
         }
     }
@@ -283,6 +290,11 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .devContainerMemBytes: return "Optional container memory bytes from local dev-pulse.json feed"
         case .devWorktreeCount: return "Optional total git worktree count from local dev-pulse.json feed"
         case .devDirtyWorktreeCount: return "Optional dirty git worktree count from local dev-pulse.json feed"
+        case .netListeners: return "User-owned local TCP listening ports, bind scopes, client counts, and memory"
+        case .netListenerState: return "Local dev port exposure state (clear|local|exposed|unavailable)"
+        case .netListenerCount: return "Count of deduplicated user-owned per-process TCP listening ports"
+        case .netLanExposedCount: return "Count of user-owned TCP listeners bound to wildcard or LAN addresses"
+        case .netListenerClients: return "Total established TCP client connections held by listening processes"
         }
     }
 }
@@ -553,6 +565,7 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
     case aiQuotas = "ai.quotas"
     case procAgents = "proc.agents"
     case devBuilds = "dev.builds"
+    case netListeners = "net.listeners"
 
     public var supportedFields: [TableField] {
         switch self {
@@ -566,6 +579,8 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
             return [.agent, .worktree, .agentState, .pid, .cpuPct, .cores, .mem]
         case .devBuilds:
             return [.toolchain, .repo, .buildState, .elapsed, .cpuPct, .mem]
+        case .netListeners:
+            return [.port, .name, .bindAddr, .clients, .mem, .pid]
         }
     }
 }
@@ -584,6 +599,7 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
     case window, quotaBar, usedPct, pace, reset
     case agent, worktree, agentState
     case toolchain, repo, buildState, elapsed
+    case port, bindAddr, clients
 
     public var defaultLabel: String {
         switch self {
@@ -612,12 +628,15 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .repo: return "REPO"
         case .buildState: return "STATE"
         case .elapsed: return "ELAPSED"
+        case .port: return "PORT"
+        case .bindAddr: return "BIND"
+        case .clients: return "CLI"
         }
     }
 
     public var defaultKind: TableColumnKind {
         if self == .quotaBar { return .meter }
-        if self == .flag || self == .assertionType || self == .pace || self == .agentState || self == .buildState { return .pill }
+        if self == .flag || self == .assertionType || self == .pace || self == .agentState || self == .buildState || self == .bindAddr { return .pill }
         return .text
     }
 
@@ -627,8 +646,8 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
 
     public var defaultAlign: TextAlign {
         switch self {
-        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace, .agent, .worktree, .agentState, .toolchain, .repo, .buildState: return .leading
-        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age, .usedPct, .reset, .elapsed: return .trailing
+        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace, .agent, .worktree, .agentState, .toolchain, .repo, .buildState, .port, .bindAddr: return .leading
+        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age, .usedPct, .reset, .elapsed, .clients: return .trailing
         }
     }
 
@@ -659,6 +678,9 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .repo: return .fr(0.95)
         case .buildState: return .pt(56)
         case .elapsed: return .pt(56)
+        case .port: return .pt(56)
+        case .bindAddr: return .pt(96)
+        case .clients: return .pt(40)
         }
     }
 }

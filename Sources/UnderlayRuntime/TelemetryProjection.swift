@@ -131,6 +131,11 @@ public struct TelemetryFrame: Sendable {
         return d.buildState.label.uppercased()
     }
 
+    public var netListenerStateLabel: String {
+        guard let p = snapshot.devPorts, p.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return p.state.label.uppercased()
+    }
+
     public func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
         let cores = logicalCoreCount
@@ -376,6 +381,17 @@ public struct TelemetryFrame: Sendable {
         case .devDirtyWorktreeCount:
             guard let d = s.devPulse, d.feedFreshness == .live, let dw = d.dirtyWorktreeCount else { return .unavailable }
             return .number(Double(dw))
+        case .netListenerState:
+            return .state(netListenerStateLabel)
+        case .netListenerCount:
+            guard let p = s.devPorts, p.status.freshness == .live || p.status.freshness == .stale else { return .unavailable }
+            return .number(Double(p.totalListenerCount))
+        case .netLanExposedCount:
+            guard let p = s.devPorts, p.status.freshness == .live || p.status.freshness == .stale else { return .unavailable }
+            return .number(Double(p.lanExposedCount))
+        case .netListenerClients:
+            guard let p = s.devPorts, p.status.freshness == .live || p.status.freshness == .stale else { return .unavailable }
+            return .number(Double(p.totalClientCount))
         default:
             return .unavailable
         }
@@ -581,6 +597,23 @@ public enum TableProjector {
                     TableColumnSpec(field: .elapsed, label: "TIME", align: .trailing, width: .pt(50)),
                 ]
             }
+        case .netListeners:
+            if availableWidthPt >= 350 {
+                return [
+                    TableColumnSpec(field: .port, label: "PORT", align: .leading, width: .pt(56)),
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .bindAddr, label: "BIND", kind: .pill, align: .leading, width: .pt(96)),
+                    TableColumnSpec(field: .clients, label: "CLI", align: .trailing, width: .pt(40)),
+                    TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(52)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .port, label: "PORT", align: .leading, width: .pt(54)),
+                    TableColumnSpec(field: .name, label: "PROCESS", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .bindAddr, label: "BIND", kind: .pill, align: .leading, width: .pt(90)),
+                    TableColumnSpec(field: .clients, label: "CLI", align: .trailing, width: .pt(36)),
+                ]
+            }
         }
     }
 
@@ -677,6 +710,9 @@ public enum TableProjector {
         if collection == .devBuilds {
             return projectDevBuilds(widget: widget, columns: columns, prefix: prefix, frame: frame)
         }
+        if collection == .netListeners {
+            return projectDevPorts(widget: widget, columns: columns, prefix: prefix, frame: frame)
+        }
 
         let coreCount = Double(frame.logicalCoreCount)
 
@@ -722,7 +758,7 @@ public enum TableProjector {
             for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
             for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
             ordered = Array(combined.prefix(rowBudget))
-        case .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds:
+        case .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds, .netListeners:
             ordered = []
         }
 
@@ -773,7 +809,7 @@ public enum TableProjector {
                     let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
                     let text = hot >= 1 ? formatShortDuration(hot) : "--"
                     return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
-                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState, .toolchain, .repo, .buildState, .elapsed:
+                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState, .toolchain, .repo, .buildState, .elapsed, .port, .bindAddr, .clients:
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
@@ -1157,5 +1193,66 @@ public enum TableProjector {
 
         let staleNote: String? = isStale ? "\(prefix)Stale build snapshot" : nil
         return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
+    }
+
+    private static func projectDevPorts(
+        widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
+    ) -> ProjectedTable {
+        guard let ports = frame.snapshot.devPorts else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for local dev ports...", statusTone: .muted)
+        }
+        if ports.status.freshness == .unavailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Listener telemetry unavailable", statusTone: .warning)
+        }
+
+        let isStale = ports.status.freshness == .stale
+        let hasFooter = isStale || ports.truncated
+        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
+        let items = Array(ports.listeners.prefix(rowBudget))
+        if items.isEmpty {
+            if isStale {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale listener snapshot", statusTone: .warning)
+            }
+            if ports.truncated {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)PARTIAL SCAN · No listeners in inspected FDs", statusTone: .warning)
+            }
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No user TCP listeners", statusTone: .ok)
+        }
+
+        let projectedRows: [ProjectedTableRow] = items.map { row in
+            let bindTone: TableTone = row.isLanExposed ? .warning : .muted
+            let highlightTone: TableTone? = (!isStale && row.isLanExposed) ? .warning : nil
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .port:
+                    return ProjectedTableCell(text: "\(prefix):\(row.port)", kind: col.kind, align: col.align, tone: isStale ? .muted : .accent)
+                case .name:
+                    return ProjectedTableCell(text: row.processName, kind: col.kind, align: col.align, tone: .neutral)
+                case .bindAddr:
+                    return ProjectedTableCell(text: row.bindLabel, kind: col.kind, align: col.align, tone: isStale ? .muted : bindTone)
+                case .clients:
+                    return ProjectedTableCell(text: "\(row.clientCount)c", kind: col.kind, align: col.align, tone: row.clientCount > 0 ? .neutral : .muted)
+                case .mem:
+                    return ProjectedTableCell(text: formatBytes(Double(row.footprintBytes)), kind: col.kind, align: col.align, tone: .neutral)
+                case .pid:
+                    return ProjectedTableCell(text: String(row.pid), kind: col.kind, align: col.align, tone: .muted)
+                default:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                }
+            }
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
+        }
+
+        let footerNote: String?
+        if isStale && ports.truncated {
+            footerNote = "\(prefix)Stale · partial scan (FD cap)"
+        } else if isStale {
+            footerNote = "\(prefix)Stale listener snapshot"
+        } else if ports.truncated {
+            footerNote = "\(prefix)Partial scan (FD cap reached)"
+        } else {
+            footerNote = nil
+        }
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: footerNote, statusTone: .warning)
     }
 }

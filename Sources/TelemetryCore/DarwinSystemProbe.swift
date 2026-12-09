@@ -11,6 +11,7 @@ public final class DarwinSystemProbe: SystemProbe {
     private let aiQuotaProbe: DarwinAIQuotaProbe
     private let networkRouteProbe: DarwinNetworkRouteProbe
     private let devPulseFeedProbe: DarwinDevPulseFeedProbe
+    private let socketProbe = DarwinSocketProbe()
     public init(feedsDirectory: URL? = nil) {
         hostPort = mach_host_self()
         dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.underlay" as CFString, nil, nil)
@@ -63,6 +64,9 @@ public final class DarwinSystemProbe: SystemProbe {
         let devPulseFeed = capabilities.contains(.devPulse)
             ? devPulseFeedProbe.readRawDevPulseFeed()
             : nil
+        let socketScan = capabilities.contains(.devPorts)
+            ? socketProbe.readListeningSockets()
+            : nil
         return RawSystemSample(
             cpuTicks: needsCPU ? readCPU() : [],
             perfLevels: perfLevels,
@@ -73,7 +77,8 @@ public final class DarwinSystemProbe: SystemProbe {
             storage: storage,
             aiQuotas: aiQuotas,
             networkRoute: networkRoute,
-            devPulseFeed: devPulseFeed
+            devPulseFeed: devPulseFeed,
+            socketScan: socketScan
         )
     }
     private func readUptimeSeconds() -> Double {

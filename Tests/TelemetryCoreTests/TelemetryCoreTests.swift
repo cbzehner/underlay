@@ -1053,13 +1053,14 @@ import Testing
             func listPIDs() -> [Int32] { [10, 11, 12, 13] }
             func readUsage(pid: Int32) -> ProcessReadResult {
                 let cpuNs: UInt64 = idx == 0 ? 0 : ((pid == 12 || pid == 13) ? 200_000_000 : 1_800_000_000)
-                return .usage(RawProcessUsage(startAbstime: 100, userTime: cpuNs, systemTime: 0, footprintBytes: 100_000_000))
+                let memBytes: UInt64 = pid == 13 ? 120_000_000 : 100_000_000
+                return .usage(RawProcessUsage(startAbstime: 100, userTime: cpuNs, systemTime: 0, footprintBytes: memBytes))
             }
             func name(pid: Int32) -> String? { (pid == 12 || pid == 13) ? "node" : "swift-frontend" }
             func argvPrefix(pid: Int32, maxArgs: Int) -> [String] { (pid == 12 || pid == 13) ? ["node", "/repo/node_modules/typescript/bin/tsc"] : [] }
             func workingDirectoryPath(pid: Int32) -> String? {
-                if pid == 12 { return "/work/client-a/web" }
-                if pid == 13 { return "/work/client-b/web" }
+                if pid == 12 { return "/work/client  a/web" }
+                if pid == 13 { return "/work/client a/web" }
                 return "/Users/alice/Developer/cbzehner/underlay"
             }
             func ownerUID(pid: Int32) -> uid_t? { 501 }
@@ -1077,6 +1078,8 @@ import Testing
         #expect(builds[0].toolchain == "swift-frontend" && builds[0].workerCount == 2 && builds[0].displayToolchain == "swift-frontend x2" && builds[0].state == .hot)
         #expect(builds[1].toolchain == "tsc" && builds[1].workerCount == 1 && builds[1].repo == "web" && builds[1].state == .running)
         #expect(builds[2].toolchain == "tsc" && builds[2].workerCount == 1 && builds[2].repo == "web" && builds[2].state == .running)
+        // Deterministic raw-cwd tiebreak puts "/work/client  a/web" (100M) before "/work/client a/web" (120M)
+        #expect(builds[1].footprintBytes == 100_000_000 && builds[2].footprintBytes == 120_000_000)
 
         let snap = DevPulseProbeLogic.summarize(
             groupedBuilds: builds, displayLimit: 16, processStatus: res.processes.status, isBaseline: false,
@@ -1104,5 +1107,105 @@ import Testing
         #expect(liveTick.devPulse?.feedFreshness == .live && liveTick.devPulse?.runningContainers == 3)
         let expiredTick = eng.sample(at: 10 * sec, wallUnixSeconds: 1_700_000_125, capabilities: [.coreFast])
         #expect(expiredTick.devPulse?.feedFreshness == .stale && expiredTick.devPulse?.runningContainers == nil)
+    }
+
+    @Test func devPortsClassificationDeduplicationAndLiveLoopbackListener() throws {
+        // IPv4 bind classification
+        var v4Loop = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+        #expect(SocketProbeLogic.classifyIPv4Bind(v4Loop) == ("127.0.0.1", false))
+        v4Loop = in_addr(s_addr: 0)
+        #expect(SocketProbeLogic.classifyIPv4Bind(v4Loop) == ("0.0.0.0", true))
+        let v4Lan = in_addr(s_addr: UInt32(0xC0A8010A).bigEndian)
+        #expect(SocketProbeLogic.classifyIPv4Bind(v4Lan) == ("192.168.1.10", true))
+
+        // IPv6 bind classification: ::, ::1, ::ffff:127.0.0.1
+        var v6Any = in6_addr()
+        #expect(SocketProbeLogic.classifyIPv6Bind(v6Any) == ("::", true))
+        v6Any.__u6_addr.__u6_addr8.15 = 1
+        #expect(SocketProbeLogic.classifyIPv6Bind(v6Any) == ("::1", false))
+        var v6Mapped = in6_addr()
+        v6Mapped.__u6_addr.__u6_addr8.10 = 0xFF; v6Mapped.__u6_addr.__u6_addr8.11 = 0xFF
+        v6Mapped.__u6_addr.__u6_addr8.12 = 127; v6Mapped.__u6_addr.__u6_addr8.15 = 1
+        #expect(SocketProbeLogic.classifyIPv6Bind(v6Mapped) == ("127.0.0.1", false))
+
+        // Dual-stack deduplication: LAN wins, sorted LAN-first then port ascending
+        let raw = RawSocketScan(listeners: [
+            RawListeningSocket(pid: 20, processName: "vite", port: 5173, bindAddress: "127.0.0.1", isIPv6: false, isLanExposed: false, clientCount: 2, footprintBytes: 120_000_000),
+            RawListeningSocket(pid: 20, processName: "vite", port: 5173, bindAddress: "::1", isIPv6: true, isLanExposed: false, clientCount: 2, footprintBytes: 120_000_000),
+            RawListeningSocket(pid: 30, processName: "caddy", port: 8080, bindAddress: "127.0.0.1", isIPv6: false, isLanExposed: false, clientCount: 1, footprintBytes: 40_000_000),
+            RawListeningSocket(pid: 30, processName: "caddy", port: 8080, bindAddress: "::", isIPv6: true, isLanExposed: true, clientCount: 3, footprintBytes: 40_000_000),
+        ], inspectedProcessCount: 2, truncated: false)
+        let snap = SocketProbeLogic.buildSnapshot(raw: raw, monotonicNs: 1_000)
+        #expect(snap.state == .exposed)
+        #expect(snap.totalListenerCount == 2)
+        #expect(snap.lanExposedCount == 1)
+        #expect(snap.totalClientCount == 5)
+        #expect(snap.listeners[0].port == 8080 && snap.listeners[0].bindLabel == ":: LAN" && snap.listeners[0].isLanExposed)
+        #expect(snap.listeners[1].port == 5173 && snap.listeners[1].bindLabel == "127.0.0.1" && !snap.listeners[1].isLanExposed)
+
+        // Full-length IPv6 address must not be truncated
+        var v6Full = in6_addr()
+        let fullHex = "2001:db8:85a3:1234:5678:8a2e:370:7334"
+        #expect(inet_pton(AF_INET6, fullHex, &v6Full) == 1)
+        #expect(SocketProbeLogic.classifyIPv6Bind(v6Full) == (fullHex, true))
+
+        // End-to-end live check: bind an ephemeral 127.0.0.1 TCP listener in this process and verify DarwinSocketProbe finds it!
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(fd, 1) == 0)
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &boundLen) }
+        }
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+        #expect(port > 0)
+
+        // End-to-end live check for XNU AF_INET6 socket bound to ::ffff:127.0.0.1 (sets INI_IPV4 only)
+        let fd6 = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        #expect(fd6 >= 0)
+        defer { if fd6 >= 0 { Darwin.close(fd6) } }
+        var v6Only: Int32 = 0
+        _ = setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+        var addr6 = sockaddr_in6()
+        addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr6.sin6_family = sa_family_t(AF_INET6)
+        addr6.sin6_port = 0
+        #expect(inet_pton(AF_INET6, "::ffff:127.0.0.1", &addr6.sin6_addr) == 1)
+        let bind6RC = withUnsafePointer(to: &addr6) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd6, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+        }
+        #expect(bind6RC == 0)
+        #expect(Darwin.listen(fd6, 1) == 0)
+        var boundAddr6 = sockaddr_in6()
+        var boundLen6 = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr6) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd6, $0, &boundLen6) }
+        }
+        let port6 = UInt16(bigEndian: boundAddr6.sin6_port)
+        #expect(port6 > 0)
+
+        let scan = DarwinSocketProbe().readListeningSockets()
+        let me = getpid()
+        let found = scan.listeners.first { $0.pid == me && $0.port == port }
+        #expect(found != nil)
+        #expect(found?.isLanExposed == false)
+        #expect(found?.bindAddress == "127.0.0.1")
+
+        let found6 = scan.listeners.first { $0.pid == me && $0.port == port6 }
+        #expect(found6 != nil)
+        #expect(found6?.isLanExposed == false)
+        #expect(found6?.bindAddress == "127.0.0.1")
+        #expect(found6?.isIPv6 == false)
     }
 }

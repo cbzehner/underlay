@@ -1473,5 +1473,122 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "ports",
+            name: "Dev Ports",
+            description: "Zero-TCC user-owned local TCP listeners, LAN-exposure badges, client counts, route, and sentinel",
+            json5: """
+            {
+              // Dev Ports: User-UID local TCP listening sockets paired with Link & Route, Dev Pulse, and Sentinel
+              schemaVersion: 1,
+              id: 'ports',
+              name: 'Dev Ports',
+              description: 'Zero-TCC user-owned local TCP listeners, LAN-exposure badges, client counts, route, and sentinel',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                devPorts: {
+                  title: 'LOCAL DEV PORTS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'LOCAL DEV PORTS · {net.listenerState:state}\\t{net.listenerCount:int} LISTENING · {net.lanExposedCount:int} LAN BIND · {net.listenerClients:int} CLI', color: '$ink', fontSize: 13.5, size: '22pt' },
+                    {
+                      kind: 'table', bind: 'net.listeners', rows: 9, color: '$ink', secondaryColor: '$sky', fontSize: 11.5, size: '1fr',
+                      columns: [
+                        { field: 'port', label: 'PORT', width: '56pt' },
+                        { field: 'name', label: 'PROCESS', width: '1fr' },
+                        { field: 'bindAddr', label: 'BIND', kind: 'pill', width: '98pt' },
+                        { field: 'clients', label: 'CLI', align: 'trailing', width: '40pt' },
+                        { field: 'mem', label: 'MEM', align: 'trailing', width: '52pt' },
+                      ],
+                    },
+                  ],
+                },
+                route: {
+                  title: 'LINK · VPN · DNS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: '{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\\tVPN {net.tunnelMode:state} ({net.vpnInterface:str})', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'DNS {net.dnsPrimary:str} · DN {network.rxRate:rate} · UP {network.txRate:rate}', color: '$muted', fontSize: 11, size: '16pt' },
+                    { kind: 'trace', bind: ['network.rxHistory', 'network.txHistory'], style: 'mirror', columns: 120, rows: 36, color: '$sky', secondaryColor: '$violet', size: '1fr' },
+                  ],
+                },
+                devPulse: {
+                  title: 'DEV PULSE', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$amber',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'DEV PULSE · {dev.buildState:state}\\t{dev.buildCount:int} JOBS · {dev.buildBusyCores:float1}c', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'dev.builds', rows: 7, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.sentinel', rows: 7, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$slate',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'PORTS {net.listenerCount:int} ({net.listenerState:state})', color: '$slate', fontSize: 11.5, size: '175pt' },
+                    { kind: 'text', text: '{net.lanExposedCount:int} LAN · {net.listenerClients:int} CLI', color: '$ink', fontSize: 11.5, size: '135pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0} · MEM {memory.usedFraction:pct0}', color: '$green', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.25fr', '1fr'], rows: ['1.15fr', '1fr'],
+                    cells: [
+                      { panel: 'devPorts', cell: [0, 0, 1, 1] },
+                      { panel: 'route', cell: [1, 0, 1, 1] },
+                      { panel: 'devPulse', cell: [0, 1, 1, 1] },
+                      { panel: 'sentinel', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.2fr', '1fr', '1fr', '1fr'],
+                    cells: [
+                      { panel: 'devPorts', cell: [0, 0, 1, 1] },
+                      { panel: 'route', cell: [0, 1, 1, 1] },
+                      { panel: 'devPulse', cell: [0, 2, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 520, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'devPorts', metric: 'net.listenerState', op: 'eq', value: 'exposed', holdTicks: 0, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'route', metric: 'net.linkState', op: 'eq', value: 'offline', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

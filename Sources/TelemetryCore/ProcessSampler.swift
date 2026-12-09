@@ -612,10 +612,9 @@ public final class ProcessSampler {
                     toolchainClassificationCache[row.key] = tc
                 }
                 guard case .toolchain(let toolName, _) = tc else { continue }
-                let rawCwd = probe.workingDirectoryPath(pid: row.key.pid)
-                let normalizedCwd = rawCwd.map { CodingAgentProbeLogic.sanitize($0, maxLength: 512) } ?? ""
-                let repo = CodingAgentProbeLogic.worktreeLabel(from: rawCwd)
-                let gk = GroupKey(toolchain: toolName, fullCwd: normalizedCwd)
+                let rawCwd = probe.workingDirectoryPath(pid: row.key.pid) ?? ""
+                let repo = CodingAgentProbeLogic.worktreeLabel(from: rawCwd.isEmpty ? nil : rawCwd)
+                let gk = GroupKey(toolchain: toolName, fullCwd: rawCwd)
                 var acc = groups[gk] ?? GroupAccum(repo: repo)
                 acc.workers += 1
                 acc.cpu += row.cpuPercent
@@ -626,7 +625,7 @@ public final class ProcessSampler {
                 }
                 groups[gk] = acc
             }
-            var buildRows: [DevBuildRow] = groups.map { key, acc in
+            var keyedBuilds: [(fullCwd: String, row: DevBuildRow)] = groups.map { key, acc in
                 let st: DevBuildActivityState
                 if acc.anyHot || acc.cpu >= 150.0 {
                     st = .hot
@@ -635,19 +634,23 @@ public final class ProcessSampler {
                 } else {
                     st = .idle
                 }
-                return DevBuildRow(
-                    toolchain: key.toolchain, repo: acc.repo, workerCount: acc.workers,
-                    state: st, cpuPercent: acc.cpu, footprintBytes: acc.mem, elapsedSeconds: acc.maxElapsed
+                return (
+                    fullCwd: key.fullCwd,
+                    row: DevBuildRow(
+                        toolchain: key.toolchain, repo: acc.repo, workerCount: acc.workers,
+                        state: st, cpuPercent: acc.cpu, footprintBytes: acc.mem, elapsedSeconds: acc.maxElapsed
+                    )
                 )
             }
-            buildRows.sort { a, b in
-                if a.state.severity != b.state.severity { return a.state.severity > b.state.severity }
-                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
-                if a.elapsedSeconds != b.elapsedSeconds { return a.elapsedSeconds > b.elapsedSeconds }
-                if a.toolchain != b.toolchain { return a.toolchain < b.toolchain }
-                return a.repo < b.repo
+            keyedBuilds.sort { a, b in
+                if a.row.state.severity != b.row.state.severity { return a.row.state.severity > b.row.state.severity }
+                if a.row.cpuPercent != b.row.cpuPercent { return a.row.cpuPercent > b.row.cpuPercent }
+                if a.row.elapsedSeconds != b.row.elapsedSeconds { return a.row.elapsedSeconds > b.row.elapsedSeconds }
+                if a.row.toolchain != b.row.toolchain { return a.row.toolchain < b.row.toolchain }
+                if a.row.repo != b.row.repo { return a.row.repo < b.row.repo }
+                return a.fullCwd < b.fullCwd
             }
-            groupedBuilds = buildRows
+            groupedBuilds = keyedBuilds.map(\.row)
         }
 
         return (procSnapshot, agentSnapshot, groupedBuilds)

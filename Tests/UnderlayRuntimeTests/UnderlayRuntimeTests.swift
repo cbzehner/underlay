@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 14)
+        #expect(BuiltInPacks.all.count == 15)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -1037,5 +1037,89 @@ import Testing
         #expect(proj.rows[0].cells[0].text == "swift-frontend x4")
         #expect(proj.rows[0].cells[2].text == "HOT" && proj.rows[0].cells[2].tone == .critical)
         #expect(proj.rows[0].cells[4].text == "01:35")
+    }
+
+    @Test func portsPackProjectionAndExposedRules() throws {
+        let src = try #require(BuiltInPacks.source(id: "ports"))
+        let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
+        #expect(pack.requiredGroups.contains(.devPorts))
+
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                #expect(plan.requiredGroups.contains(.devPorts))
+            }
+        }
+
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'port-hz', name: 'Port Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'net.listenerState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let portsTable = try #require(pack.panels["devPorts"]?.widgets.first { $0.kind == .table })
+        let lanRow = DevPortRow(pid: 80, processName: "caddy", port: 8080, bindLabel: "0.0.0.0 LAN", isLanExposed: true, clientCount: 4, footprintBytes: 32 * 1_048_576)
+        let localRow = DevPortRow(pid: 90, processName: "next-dev", port: 3000, bindLabel: "127.0.0.1", isLanExposed: false, clientCount: 2, footprintBytes: 256 * 1_048_576)
+        let snap = DevPortsSnapshot(
+            listeners: [lanRow, localRow], totalListenerCount: 2, lanExposedCount: 1, totalClientCount: 6,
+            state: .exposed, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let frame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, devPorts: snap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(frame.resolveMetric(.netListenerState) == .state("EXPOSED"))
+        #expect(frame.resolveMetric(.netListenerCount) == .number(2))
+        #expect(frame.resolveMetric(.netLanExposedCount) == .number(1))
+        #expect(frame.resolveMetric(.netListenerClients) == .number(6))
+
+        let proj = TableProjector.project(widget: portsTable, availableWidthPt: 520, frame: frame)
+        #expect(proj.rows.count == 2)
+        #expect(proj.rows[0].cells[0].text == ":8080")
+        #expect(proj.rows[0].cells[2].text == "0.0.0.0 LAN" && proj.rows[0].cells[2].tone == .warning)
+        #expect(proj.rows[0].highlightTone == .warning)
+        #expect(proj.rows[1].cells[0].text == ":3000" && proj.rows[1].cells[2].tone == .muted)
+
+        let eval = RuleEvaluator()
+        let res = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 1_000) { frame.resolveMetric($0) }
+        #expect(res.perPanel["devPorts"]?.border != nil)
+
+        // Truncated empty scan must not falsely report CLEAR
+        let truncEmptySnap = DevPortsSnapshot(
+            listeners: [], totalListenerCount: 0, lanExposedCount: 0, totalClientCount: 0,
+            state: .clear, truncated: true, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let truncEmptyFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, devPorts: truncEmptySnap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        let truncEmptyProj = TableProjector.project(widget: portsTable, availableWidthPt: 520, frame: truncEmptyFrame)
+        #expect(truncEmptyProj.rows.isEmpty)
+        #expect(truncEmptyProj.statusTone == .warning)
+        #expect(truncEmptyProj.statusMessage?.contains("PARTIAL SCAN") == true)
+
+        // Truncated non-empty scan includes a partial-scan footer note
+        let truncRowsSnap = DevPortsSnapshot(
+            listeners: [localRow], totalListenerCount: 1, lanExposedCount: 0, totalClientCount: 2,
+            state: .local, truncated: true, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let truncRowsFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, devPorts: truncRowsSnap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        let truncRowsProj = TableProjector.project(widget: portsTable, availableWidthPt: 520, frame: truncRowsFrame)
+        #expect(truncRowsProj.rows.count == 1)
+        #expect(truncRowsProj.statusTone == .warning)
+        #expect(truncRowsProj.statusMessage?.contains("Partial scan") == true)
     }
 }

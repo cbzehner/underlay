@@ -202,6 +202,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetStorageBaselines()
             self?.engine.resetAIQuotasBaselines()
             self?.engine.resetNetworkRouteBaselines()
+            self?.engine.resetDevPortsBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
@@ -218,6 +219,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetStorageBaselines()
             self?.engine.resetAIQuotasBaselines()
             self?.engine.resetNetworkRouteBaselines()
+            self?.engine.resetDevPortsBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
@@ -274,6 +276,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.networkRoute) { caps.insert(.networkRoute) }
             if g.contains(.codingAgents) { caps.insert(.codingAgents) }
             if g.contains(.devPulse) { caps.insert(.devPulse) }
+            if g.contains(.devPorts) { caps.insert(.devPorts) }
         }
         let prev = setActiveCapabilities(caps)
         let anyProcDomainActive = !caps.intersection([.processes, .codingAgents, .devPulse]).isEmpty
@@ -304,6 +307,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.engine.resetProcessBaselines()
                 }
             }
+        }
+        if prev.contains(.devPorts) && !caps.contains(.devPorts) {
+            clearStaleDevPortsSnapshot()
+            tickQueue.async { [weak self] in self?.engine.resetDevPortsBaselines() }
         }
         if prev.contains(.power) && !caps.contains(.power) {
             clearStalePowerSnapshot()
@@ -459,6 +466,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func clearStaleDevPortsSnapshot() {
+        if let existing = lastFrame, existing.snapshot.devPorts != nil {
+            var snap = existing.snapshot
+            snap.devPorts = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+    }
+
     func rebuildDisplays() {
         controllers.forEach { $0.teardown() }; controllers.removeAll()
         var loadedAnyUserPack = false
@@ -599,7 +622,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func emitSample(runProcNow: Bool, allowPurgeable: Bool = true, gen: Int, onBattery: Bool) {
         var caps = getActiveCapabilities()
-        if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents); caps.remove(.devPulse) }
+        if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents); caps.remove(.devPulse); caps.remove(.devPorts) }
         let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
         var ranPurgeable = false
         if caps.contains(.storagePurgeable) {
@@ -683,6 +706,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleNetworkRouteSnapshot()
             clearStaleCodingAgentsSnapshot()
             clearStaleDevPulseSnapshot()
+            clearStaleDevPortsSnapshot()
             return
         }
         let gen = generation

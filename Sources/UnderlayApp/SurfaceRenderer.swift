@@ -788,11 +788,17 @@ final class DisplaySurfaceController {
             let cMem = $0.containerMemBytes.map { Int64($0 / 10_485_760) } ?? -1
             return "\($0.status.freshness.rawValue)-\($0.buildState.rawValue)-\($0.totalBuildJobs)-\(Int(($0.totalBuildBusyCores * 10).rounded()))-\($0.feedFreshness.rawValue)-\($0.containerRuntime ?? "")-\($0.runningContainers ?? -1)-\(cMem)-\($0.worktreeCount ?? -1)-\($0.dirtyWorktreeCount ?? -1)-\(rows)"
         } ?? "none") : ""
+        let portsSig = requiredGroups.contains(.devPorts) ? (frame.snapshot.devPorts.map {
+            let rows = $0.listeners.map { l in
+                "\(l.pid):\(l.port):\(l.processName):\(l.bindLabel):\(l.clientCount):\(l.footprintBytes / 1_048_576)"
+            }.joined(separator: ",")
+            return "\($0.status.freshness.rawValue)-\($0.state.rawValue)-\($0.totalListenerCount)-\($0.lanExposedCount)-\($0.totalClientCount)-\($0.truncated)-\(rows)"
+        } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
-        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(agentSig)-\(devSig)-\(seriesSig)"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(agentSig)-\(devSig)-\(portsSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -945,6 +951,9 @@ final class DisplaySurfaceController {
                         case .devBuildState:
                             let state = frame.devBuildStateLabel
                             layer.isHidden = (state != "HOT")
+                        case .netListenerState:
+                            let state = frame.netListenerStateLabel
+                            layer.isHidden = (state != "EXPOSED")
                         case .memoryPressure, nil:
                             let p = frame.snapshot.memory.pressure
                             layer.isHidden = (p != .warning && p != .critical)

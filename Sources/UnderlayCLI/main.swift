@@ -31,6 +31,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.networkRoute) { names.append("networkRoute") }
     if group.contains(.codingAgents) { names.append("codingAgents") }
     if group.contains(.devPulse) { names.append("devPulse") }
+    if group.contains(.devPorts) { names.append("devPorts") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
@@ -98,6 +99,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .devBuildState: .state("BUILDING"), .devBuildCount: .number(4), .devBuildBusyCores: .number(2.8),
                 .devContainerRuntime: .string("OrbStack"), .devContainerCount: .number(3),
                 .devContainerMemBytes: .number(1_181_116_006), .devWorktreeCount: .number(4), .devDirtyWorktreeCount: .number(2),
+                .netListenerState: .state("LOCAL"), .netListenerCount: .number(5),
+                .netLanExposedCount: .number(0), .netListenerClients: .number(7),
             ]
             var i = 1
             while i < options.count {
@@ -260,13 +263,17 @@ func output(_ snapshot: TelemetrySnapshot) {
         if let dp = snapshot.devPulse, dp.status.freshness == .live || dp.status.freshness == .stale {
             line += "  Dev \(dp.buildState.label) (\(dp.totalBuildJobs) jobs)"
         }
+        if let lp = snapshot.devPorts, lp.status.freshness == .live || lp.status.freshness == .stale {
+            let trunc = lp.truncated ? " partial" : ""
+            line += "  Ports \(lp.totalListenerCount) (\(lp.lanExposedCount) LAN)\(trunc)"
+        }
         print(line)
     }
     fflush(stdout)
 }
 let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute]
-let cliWatchCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents, .devPulse]
-let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse]
+let cliWatchCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents, .devPulse, .devPorts]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse, .devPorts]
 switch mode {
 case .once:
     _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliWatchCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))
