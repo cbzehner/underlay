@@ -75,7 +75,7 @@ devenv test
 
 ## Configuration
 
-Underlay reads `~/.config/underlay/config` (or `--config <path>`, `UNDERLAY_CONFIG`, `$XDG_CONFIG_HOME/underlay/config`) and reloads on atomic saves. Menu-bar changes write back to the same file.
+Underlay reads `~/.config/underlay/config` (or `--config <path>`, `UNDERLAY_CONFIG`, `$XDG_CONFIG_HOME/underlay/config`) and reloads on atomic saves. Menu-bar changes rewrite the same file without preserving comments.
 
 ```ini
 interval_ac_ms = 2000
@@ -119,7 +119,7 @@ Underlay enforces strict file checks before reading any feed:
   "providers": [
     {
       "id": "claude-work",
-      "name": "Claude* studio.dev",
+      "name": "Claude* studio",
       "window": "5h",
       "usedFraction": 0.28,
       "windowSeconds": 18000,

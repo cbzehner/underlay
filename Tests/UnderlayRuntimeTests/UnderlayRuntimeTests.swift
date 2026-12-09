@@ -303,7 +303,16 @@ import Testing
         #expect(store.pack(id: "inherited")?.isUserPack == true)
         let (dupInherited, _) = try store.duplicatePack(id: "inherited")
         #expect(dupInherited == "my-inherited" && store.pack(id: dupInherited)?.isUserPack == true)
-        // User pack declaring its own token color keeps that custom color under any active theme.
+        // Duplicating a built-in view inherits the active theme and follows later theme changes.
+        store.setTheme(PackTheme.theme(for: .bladerunner))
+        let (dupWS, dupWSURL) = try store.duplicatePack(id: "workstation")
+        #expect(dupWS == "my-workstation")
+        #expect(store.pack(id: dupWS)?.pack.panels["cpu"]?.chrome == .chamfer)
+        #expect(store.pack(id: dupWS)?.pack.panels["cpu"]?.accent == RGBA8(hex: "#22d3eeff"))
+        store.setTheme(PackTheme.theme(for: .quake))
+        #expect(store.pack(id: dupWS)?.pack.panels["cpu"]?.chrome == .brackets)
+        #expect(store.pack(id: dupWS)?.pack.panels["cpu"]?.accent == RGBA8(hex: "#e8a848ff"))
+        // User pack declaring its own token color keeps that custom color under any active theme, including when duplicated.
         let customTokenURL = dir.appendingPathComponent("packs/custom-tok.json5")
         try Data("""
         {
@@ -318,6 +327,30 @@ import Testing
         """.utf8).write(to: customTokenURL)
         store.reloadUserPacks()
         #expect(store.pack(id: "custom-tok")?.pack.panels["p"]?.accent == RGBA8(hex: "#112233ff"))
+        let (dupCustom, _) = try store.duplicatePack(id: "custom-tok")
+        #expect(dupCustom == "my-custom-tok")
+        #expect(store.pack(id: dupCustom)?.pack.panels["p"]?.accent == RGBA8(hex: "#112233ff"))
+        #expect(store.pack(id: dupCustom)?.pack.panels["p"]?.chrome == .brackets)
+        // CLI compileTarget matches PackStore semantics: built-ins override fallback tokens; custom files preserve explicit tokens and inherit omitted ones from the requested or default theme.
+        let cliBuiltInDefault = try PackCompiler.compileTarget("builtin:workstation")
+        #expect(cliBuiltInDefault.panels["cpu"]?.chrome == .box)
+        #expect(cliBuiltInDefault.panels["cpu"]?.accent == RGBA8(hex: "#4ade80ff"))
+        let cliBuiltInBR = try PackCompiler.compileTarget("builtin:workstation", theme: PackTheme.theme(for: .bladerunner))
+        #expect(cliBuiltInBR.panels["cpu"]?.chrome == .chamfer)
+        #expect(cliBuiltInBR.panels["cpu"]?.accent == RGBA8(hex: "#22d3eeff"))
+        let cliDupDefault = try PackCompiler.compileTarget(dupWSURL.path)
+        #expect(cliDupDefault.panels["cpu"]?.chrome == .box)
+        #expect(cliDupDefault.panels["cpu"]?.accent == RGBA8(hex: "#4ade80ff"))
+        let cliDupBR = try PackCompiler.compileTarget(dupWSURL.path, theme: PackTheme.theme(for: .bladerunner))
+        #expect(cliDupBR.panels["cpu"]?.chrome == .chamfer)
+        #expect(cliDupBR.panels["cpu"]?.accent == RGBA8(hex: "#22d3eeff"))
+        let cliCustomDefault = try PackCompiler.compileTarget(customTokenURL.path)
+        #expect(cliCustomDefault.panels["p"]?.accent == RGBA8(hex: "#112233ff"))
+        #expect(cliCustomDefault.panels["p"]?.scrim == RGBA8(hex: "#0b0d12cc"))
+        let cliCustomBR = try PackCompiler.compileTarget(customTokenURL.path, theme: PackTheme.theme(for: .bladerunner))
+        #expect(cliCustomBR.panels["p"]?.accent == RGBA8(hex: "#112233ff"))
+        #expect(cliCustomBR.panels["p"]?.scrim == RGBA8(hex: "#110c0cd4"))
+        #expect(cliCustomBR.panels["p"]?.chrome == .chamfer)
         // Boot sentinel roundtrip.
         #expect(!store.hadUncleanUserPackBoot())
         store.markLoadingUserPack()

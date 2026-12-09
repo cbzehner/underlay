@@ -120,7 +120,7 @@ enum DemoScreenshot {
                 AIQuotaProviderRow(id: "codex-pro", name: "Codex personal", window: "7d", usedFraction: 0.14, elapsedFraction: 0.82, paceDelta: -0.68, paceLevel: .cool, resetInSeconds: 47_100, status: .ok),
                 AIQuotaProviderRow(id: "agy-gemini", name: "agy Gemini", window: "7d", usedFraction: 0.52, elapsedFraction: 0.55, paceDelta: -0.03, paceLevel: .onPace, resetInSeconds: 273_120, status: .ok),
                 AIQuotaProviderRow(id: "claude-personal", name: "Claude personal", window: "7d", usedFraction: 0.74, elapsedFraction: 0.51, paceDelta: 0.23, paceLevel: .hot, resetInSeconds: 298_800, status: .ok),
-                AIQuotaProviderRow(id: "codex-team", name: "Codex studio.dev", window: "7d", usedFraction: 0.41, elapsedFraction: 0.45, paceDelta: -0.04, paceLevel: .onPace, resetInSeconds: 332_400, status: .ok),
+                AIQuotaProviderRow(id: "codex-team", name: "Codex studio", window: "7d", usedFraction: 0.41, elapsedFraction: 0.45, paceDelta: -0.04, paceLevel: .onPace, resetInSeconds: 332_400, status: .ok),
             ],
             burnState: .hot, maxUsedFraction: 0.74, maxPaceDelta: 0.23, hotProviderCount: 1,
             topProviderName: "Claude personal", topProviderUsedFraction: 0.74,

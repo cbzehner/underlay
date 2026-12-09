@@ -91,6 +91,19 @@ public enum PackCompiler {
         catch { return .failure(PackValidationError(error.localizedDescription)) }
     }
 
+    public static func compileTarget(_ target: String, theme: PackTheme? = nil) throws -> CompiledPack {
+        let effectiveTheme = theme ?? .default
+        if target.hasPrefix("builtin:") {
+            guard let source = BuiltInPacks.source(id: String(target.dropFirst(8))) else {
+                throw PackValidationError("Unknown built-in pack")
+            }
+            return try compile(data: Data(source.json5.utf8), theme: effectiveTheme, overrideExistingTokens: true).get()
+        }
+        let url = URL(fileURLWithPath: target).standardizedFileURL
+        let data = try loadPackFile(at: url)
+        return try compile(data: data, theme: effectiveTheme, overrideExistingTokens: false).get()
+    }
+
     private static func parse(_ data: Data, theme: PackTheme?, overrideExistingTokens: Bool) throws -> CompiledPack {
         guard data.count <= maxFileBytes else { throw PackValidationError("Pack exceeds file size limit") }
         let raw = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed])

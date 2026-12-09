@@ -56,13 +56,6 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
             guard let target = options.first, !target.hasPrefix("--") else {
                 throw PackValidationError("Expected simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]")
             }
-            let data: Data
-            if target.hasPrefix("builtin:") {
-                guard let src = BuiltInPacks.source(id: String(target.dropFirst(8))) else { throw PackValidationError("Unknown built-in pack") }
-                data = Data(src.json5.utf8)
-            } else {
-                data = try PackCompiler.loadPackFile(at: URL(fileURLWithPath: target).standardizedFileURL)
-            }
             var simMode = PackMode.full
             var simTheme: PackTheme? = nil
             var overrides: [MetricID: MetricValue] = [
@@ -131,7 +124,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     throw PackValidationError("Unknown simulate option '\(tok)'")
                 }
             }
-            let pack = try PackCompiler.compile(data: data, theme: simTheme).get()
+            let pack = try PackCompiler.compileTarget(target, theme: simTheme)
             let fixture = PackCompiler.standardDisplayFixtures[0]
             let plan = try PackCompiler.resolveLayout(pack: pack, mode: simMode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
             let eval = RuleEvaluator().evaluate(rules: pack.rules) { overrides[$0] ?? .unavailable }
@@ -171,15 +164,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 targetPath = tok
             }
             guard let path = targetPath else { throw PackValidationError("Expected validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]") }
-            let data: Data
-            if path.hasPrefix("builtin:") {
-                guard let source = BuiltInPacks.source(id: String(path.dropFirst(8))) else { throw PackValidationError("Unknown built-in pack") }
-                data = Data(source.json5.utf8)
-            } else {
-                let url = URL(fileURLWithPath: path).standardizedFileURL
-                data = try PackCompiler.loadPackFile(at: url)
-            }
-            let pack = try PackCompiler.compile(data: data, theme: valTheme).get()
+            let pack = try PackCompiler.compileTarget(path, theme: valTheme)
             let fixtures = allAspects ? PackCompiler.standardDisplayFixtures : Array(PackCompiler.standardDisplayFixtures.prefix(1))
             var results: [[String: Any]] = []
             for fixture in fixtures { for mode in PackMode.allCases {

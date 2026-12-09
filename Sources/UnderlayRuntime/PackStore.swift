@@ -148,12 +148,23 @@ public final class PackStore {
         lock.unlock()
     }
 
+    private static func stripBuiltInTokensBlock(from source: String) throws -> String {
+        let pattern = #"(?m)^[ \t]*tokens\s*:\s*\{[^{}]*\}\s*,?[ \t]*\n?"#
+        let regex = try NSRegularExpression(pattern: pattern)
+        let ns = source as NSString
+        guard let match = regex.firstMatch(in: source, range: NSRange(location: 0, length: ns.length)) else {
+            return source
+        }
+        let comment = "  // Tokens inherit from the active theme. Add a tokens: { ... } block here to override specific colors.\n"
+        return ns.replacingCharacters(in: match.range, with: comment)
+    }
+
     public func duplicatePack(id: String) throws -> (id: String, url: URL) {
         let baseSource: String
         if let user = pack(id: id), user.isUserPack, let url = user.fileURL {
             baseSource = try String(contentsOf: url, encoding: .utf8)
         } else if let builtIn = BuiltInPacks.source(id: id) {
-            baseSource = builtIn.json5
+            baseSource = try Self.stripBuiltInTokensBlock(from: builtIn.json5)
         } else {
             throw PackValidationError("Unknown pack '\(id)'")
         }
