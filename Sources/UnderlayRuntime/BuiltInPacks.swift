@@ -1162,7 +1162,7 @@ public enum BuiltInPacks {
                   title: 'LINK · VPN · DNS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
                   cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
                   widgets: [
-                    { kind: 'text', text: '{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\\tTUNNEL {net.tunnelMode:state} ({net.vpnInterface:str}) · MTU {net.mtu:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: '{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\\tVPN {net.tunnelMode:state} ({net.vpnInterface:str}) · MTU {net.mtu:int}', color: '$ink', fontSize: 14, size: '22pt' },
                     { kind: 'text', text: 'DNS {net.dnsPrimary:str} ({net.dnsCount:int}) · GW {net.gateway:str} · RTT {net.rttMs:ms} (±{net.jitterMs:ms}) · ERR {net.errorsPerSec:perSec}', color: '$muted', fontSize: 10.5, size: '16pt' },
                     { kind: 'text', text: 'DN {network.rxRate:rate} · UP {network.txRate:rate}\\tSESSION DN {net.sessionRxBytes:bytes} UP {net.sessionTxBytes:bytes}', color: '$sky', fontSize: 12, size: '18pt' },
                     { kind: 'trace', bind: ['network.rxHistory', 'network.txHistory'], style: 'mirror', columns: 120, rows: 36, color: '$sky', secondaryColor: '$violet', size: '1fr' },
@@ -1243,6 +1243,124 @@ public enum BuiltInPacks {
                 { scope: 'route', metric: 'net.linkState', op: 'eq', value: 'offline', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
                 { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
                 { scope: 'mem', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
+        Source(
+            id: "agents",
+            name: "Agent Fleet",
+            description: "Zero-TCC active coding agents (agy, claude, codex, pi, opencode, aider, cursor-agent), AI quotas, and sentinel",
+            json5: """
+            {
+              // Agent Fleet: Active coding agents paired with AI Quotas, Sentinel, and CPU vitals
+              schemaVersion: 1,
+              id: 'agents',
+              name: 'Agent Fleet',
+              description: 'Zero-TCC active coding agents (agy, claude, codex, pi, opencode, aider, cursor-agent), AI quotas, and sentinel',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                agents: {
+                  title: 'CODING AGENTS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CODING AGENTS · {proc.agentState:state}\\t{proc.agentCount:int} AGENTS · {proc.agentActiveCount:int} ACT · {proc.agentWaitingCount:int} WAIT · {proc.agentBusyCores:float1}c · {proc.agentMemBytes:bytes}', color: '$ink', fontSize: 13.5, size: '22pt' },
+                    {
+                      kind: 'table', bind: 'proc.agents', rows: 8, color: '$ink', secondaryColor: '$sky', fontSize: 11.5, size: '1fr',
+                      columns: [
+                        { field: 'agent', label: 'AGENT', width: '80pt' },
+                        { field: 'worktree', label: 'WORKTREE', width: '1fr' },
+                        { field: 'agentState', label: 'STATE', kind: 'pill', width: '80pt' },
+                        { field: 'cpuPct', label: 'CPU', align: 'trailing', width: '52pt' },
+                        { field: 'mem', label: 'MEM', align: 'trailing', width: '52pt' },
+                      ],
+                    },
+                  ],
+                },
+                aiQuotas: {
+                  title: 'AI QUOTAS & PACE', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$violet',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'AI QUOTAS · {ai.quotaState:state}\\tTODAY {ai.todayCostUsd:usd} · {ai.todayTokens:count} TOK', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'ai.quotas', rows: 6, color: '$ink', secondaryColor: '$violet', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.sentinel', rows: 7, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                cpu: {
+                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · LOAD {host.load1m:float2}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 120, rows: 36, color: '$green', secondaryColor: '$amber', size: '2fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$green',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'AGENTS {proc.agentCount:int} ({proc.agentState:state})', color: '$green', fontSize: 11.5, size: '175pt' },
+                    { kind: 'text', text: '{proc.agentBusyCores:float1}c · {proc.agentMemBytes:bytes}', color: '$ink', fontSize: 11.5, size: '130pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0} · MEM {memory.usedFraction:pct0}', color: '$muted', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.25fr', '1fr'], rows: ['1.1fr', '1fr'],
+                    cells: [
+                      { panel: 'agents', cell: [0, 0, 1, 1] },
+                      { panel: 'aiQuotas', cell: [1, 0, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 1, 1, 1] },
+                      { panel: 'cpu', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.15fr', '1.05fr', '1fr', '1fr'],
+                    cells: [
+                      { panel: 'agents', cell: [0, 0, 1, 1] },
+                      { panel: 'aiQuotas', cell: [0, 1, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 2, 1, 1] },
+                      { panel: 'cpu', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 520, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'agents', metric: 'proc.agentState', op: 'eq', value: 'stalled', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'agents', metric: 'proc.agentState', op: 'eq', value: 'waiting', holdTicks: 0, set: { border: '$sky', accent: '$sky' } },
+                { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'hot', holdTicks: 0, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'critical', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
               ],
             }
             """

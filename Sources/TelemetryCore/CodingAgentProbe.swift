@@ -1,0 +1,311 @@
+import Foundation
+
+public enum CodingAgentKind: String, Equatable, Codable, Sendable {
+    case agy, claude, codex, pi, opencode, aider, cursorAgent = "cursor-agent"
+
+    public var displayName: String {
+        switch self {
+        case .agy: return "agy"
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .pi: return "pi"
+        case .opencode: return "opencode"
+        case .aider: return "aider"
+        case .cursorAgent: return "cursor-agent"
+        }
+    }
+}
+
+public enum CodingAgentActivityState: String, Equatable, Codable, Sendable {
+    case active, running, waiting, idle, stalled
+
+    public var pillLabel: String {
+        switch self {
+        case .active: return "THINKING"
+        case .running: return "RUNNING"
+        case .waiting: return "WAITING"
+        case .idle: return "IDLE"
+        case .stalled: return "STALLED"
+        }
+    }
+
+    public var severity: Int {
+        switch self {
+        case .stalled: return 4
+        case .running: return 3
+        case .active: return 2
+        case .waiting: return 1
+        case .idle: return 0
+        }
+    }
+}
+
+public enum CodingAgentFleetState: Int, Equatable, Codable, Sendable {
+    case clear = 0, idle = 1, waiting = 2, active = 3, stalled = 4, sampling = 5, unavailable = 6
+
+    public var label: String {
+        switch self {
+        case .clear: return "Clear"
+        case .idle: return "Idle"
+        case .waiting: return "Waiting"
+        case .active: return "Active"
+        case .stalled: return "Stalled"
+        case .sampling: return "Sampling"
+        case .unavailable: return "Unavailable"
+        }
+    }
+}
+
+public struct CodingAgentRow: Equatable, Codable, Sendable {
+    public var key: ProcessKey
+    public var agent: CodingAgentKind
+    public var worktree: String
+    public var state: CodingAgentActivityState
+    public var cpuPercent: Double
+    public var footprintBytes: UInt64
+    public var awakeAgeSeconds: Double
+
+    public init(
+        key: ProcessKey, agent: CodingAgentKind, worktree: String, state: CodingAgentActivityState,
+        cpuPercent: Double, footprintBytes: UInt64, awakeAgeSeconds: Double = 0
+    ) {
+        self.key = key; self.agent = agent; self.worktree = worktree; self.state = state
+        self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes; self.awakeAgeSeconds = awakeAgeSeconds
+    }
+}
+
+public struct CodingAgentSnapshot: Equatable, Codable, Sendable {
+    public var agents: [CodingAgentRow]
+    public var totalAgentCount: Int
+    public var fleetState: CodingAgentFleetState
+    public var activeCount: Int
+    public var waitingCount: Int
+    public var stalledCount: Int
+    public var totalBusyCores: Double
+    public var totalFootprintBytes: UInt64
+    public var status: DomainStatus
+
+    public init(
+        agents: [CodingAgentRow] = [],
+        totalAgentCount: Int? = nil,
+        fleetState: CodingAgentFleetState = .unavailable,
+        activeCount: Int = 0,
+        waitingCount: Int = 0,
+        stalledCount: Int = 0,
+        totalBusyCores: Double = 0,
+        totalFootprintBytes: UInt64 = 0,
+        status: DomainStatus = DomainStatus(freshness: .unavailable)
+    ) {
+        self.agents = agents; self.totalAgentCount = totalAgentCount ?? agents.count
+        self.fleetState = fleetState
+        self.activeCount = activeCount; self.waitingCount = waitingCount; self.stalledCount = stalledCount
+        self.totalBusyCores = totalBusyCores; self.totalFootprintBytes = totalFootprintBytes
+        self.status = status
+    }
+}
+
+public enum CodingAgentProbeLogic {
+    public static let waitingWindowSeconds = 120.0
+    public static let activeCpuThresholdPercent = 3.0
+    public static let busyChildCpuThresholdPercent = 5.0
+
+    public static func sanitize(_ text: String, maxLength: Int = 48) -> String {
+        let stripped = String(String.UnicodeScalarView(text.unicodeScalars.map { scalar in
+            CharacterSet.controlCharacters.contains(scalar) ? UnicodeScalar(32)! : scalar
+        }))
+        let collapsed = stripped.split(whereSeparator: { $0 == " " }).joined(separator: " ")
+        if collapsed.count <= maxLength { return collapsed }
+        return String(collapsed.prefix(maxLength))
+    }
+
+    public static func isScriptRuntime(processName: String) -> Bool {
+        let lower = processName.lowercased()
+        if ["node", "bun", "deno", "uv", "tsx", "npx", "python", "python3"].contains(lower) {
+            return true
+        }
+        return lower.hasPrefix("python3.")
+    }
+
+    public static func classifyDirect(processName: String, executablePath: String? = nil) -> CodingAgentKind? {
+        let candidates = [
+            processName.lowercased(),
+            executablePath.map { ($0 as NSString).lastPathComponent.lowercased() } ?? "",
+        ]
+        for name in candidates where !name.isEmpty {
+            switch name {
+            case "agy", "antigravity": return .agy
+            case "claude": return .claude
+            case "codex": return .codex
+            case "pi": return .pi
+            case "opencode": return .opencode
+            case "aider": return .aider
+            case "cursor-agent": return .cursorAgent
+            default: break
+            }
+        }
+        return nil
+    }
+
+    /// Classifies script-wrapped coding agents using ONLY bounded `argv` tokens (never `envp`).
+    /// Also checks `argv[0]` basename in case a Node/Python runtime rewrote `process.title`.
+    public static func classifyWrapped(argvPrefix: [String]) -> CodingAgentKind? {
+        guard !argvPrefix.isEmpty else { return nil }
+        let arg0Base = (argvPrefix[0] as NSString).lastPathComponent
+        if let renamed = classifyDirect(processName: arg0Base) {
+            return renamed
+        }
+        guard argvPrefix.count >= 2 else { return nil }
+        for arg in argvPrefix.dropFirst().prefix(3) {
+            if arg.hasPrefix("-") { continue }
+            let lower = arg.lowercased()
+            let base = (lower as NSString).lastPathComponent
+            if base == "claude" || base == "claude.js" || base == "claude-code"
+                || lower.contains("node_modules/@anthropic-ai/claude-code/") {
+                return .claude
+            }
+            if base == "codex" || base == "codex.js"
+                || lower.contains("node_modules/@openai/codex/") {
+                return .codex
+            }
+            if base == "pi" || base == "pi.js"
+                || lower.contains("node_modules/@mariozechner/pi-coding-agent/") {
+                return .pi
+            }
+            if base == "opencode" || base == "opencode.js"
+                || lower.contains("node_modules/opencode-ai/") {
+                return .opencode
+            }
+            if base == "aider" || base == "aider.py" {
+                return .aider
+            }
+            if base == "agy" || base == "antigravity"
+                || lower.contains("/antigravity-cli/") {
+                return .agy
+            }
+            if base == "cursor-agent" || base == "cursor-agent.js" {
+                return .cursorAgent
+            }
+            // Only inspect the first non-flag script/subcommand argument so user arguments are never misclassified.
+            break
+        }
+        return nil
+    }
+
+    /// Extracts a compact, zero-filesystem worktree label purely from the kernel-reported `cwd` string.
+    public static func worktreeLabel(from rawPath: String?) -> String {
+        guard let rawPath, !rawPath.isEmpty else { return "--" }
+        let cleaned = sanitize(rawPath, maxLength: 512)
+        guard !cleaned.isEmpty else { return "--" }
+        let parts = cleaned.split(separator: "/").map(String.init)
+        guard let last = parts.last, !last.isEmpty else { return "/" }
+        // Show parent/leaf for nested worktree folders (e.g. "app/wt-auth"), otherwise just the repo folder name.
+        if parts.count >= 2 {
+            let parent = parts[parts.count - 2]
+            let lowerLast = last.lowercased()
+            let lowerParent = parent.lowercased()
+            if lowerLast.hasPrefix("wt-") || lowerLast.contains("worktree")
+                || lowerParent == "workspaces" || lowerParent == "worktrees"
+                || lowerParent.hasSuffix(".clove") {
+                return sanitize("\(parent)/\(last)", maxLength: 32)
+            }
+            // Avoid leaking just "Users" for home directory root
+            if parent == "Users" && parts.count == 2 {
+                return "~"
+            }
+        }
+        return sanitize(last, maxLength: 32)
+    }
+
+    /// Parses strictly up to `min(argc, maxArgs)` non-empty arguments from a `KERN_PROCARGS2` buffer.
+    /// Uses XNU's exact pointer-size alignment boundary after `exec_path` so an empty `argv[0]`
+    /// (even with a short NUL run) or zero-filled `argv` entry can never advance decoding into `envp`.
+    public static func parseArgvPrefix(from bytes: [UInt8], count: Int? = nil, maxArgs: Int = 4) -> [String] {
+        let validCount = min(bytes.count, count ?? bytes.count)
+        guard maxArgs > 0, validCount >= 4 else { return [] }
+        let argc: Int32 = bytes.withUnsafeBytes { raw in
+            raw.loadUnaligned(fromByteOffset: 0, as: Int32.self)
+        }
+        guard argc > 0, argc <= 4096 else { return [] }
+        let limit = min(Int(argc), maxArgs)
+        var execEnd = 4
+        while execEnd < validCount && bytes[execEnd] != 0 { execEnd += 1 }
+        guard execEnd > 4, execEnd < validCount else { return [] }
+
+        // XNU pads exec_path + its NUL terminator to a pointer-size boundary relative to offset 4.
+        let ptrSize = MemoryLayout<UnsafeRawPointer>.size
+        let execWithNul = (execEnd - 4) + 1
+        let alignedArgv0 = 4 + ((execWithNul + ptrSize - 1) & ~(ptrSize - 1))
+        guard alignedArgv0 < validCount else { return [] }
+        for padIdx in execEnd..<alignedArgv0 {
+            if bytes[padIdx] != 0 { return [] }
+        }
+        // An empty argv[0] at the exact aligned boundary is ambiguous with envp; reject safely.
+        guard bytes[alignedArgv0] != 0 else { return [] }
+
+        var idx = alignedArgv0
+        var args: [String] = []
+        args.reserveCapacity(limit)
+        while args.count < limit && idx < validCount {
+            let start = idx
+            while idx < validCount && bytes[idx] != 0 { idx += 1 }
+            // Stop on empty/zero-filled argv entry so decoding never drifts past argv into envp.
+            if idx == start { break }
+            let token = String(decoding: bytes[start..<idx], as: UTF8.self)
+            args.append(token)
+            if idx < validCount { idx += 1 } // advance past NUL terminator of this argv entry
+        }
+        return args
+    }
+
+    public static func summarizeFleet(
+        agents: [CodingAgentRow],
+        displayLimit: Int = 16,
+        processStatus: DomainStatus,
+        isBaseline: Bool
+    ) -> CodingAgentSnapshot {
+        if processStatus.freshness == .permissionDenied || processStatus.freshness == .unavailable {
+            return CodingAgentSnapshot(agents: [], fleetState: .unavailable, status: processStatus)
+        }
+        if isBaseline || processStatus.freshness == .baseline {
+            return CodingAgentSnapshot(agents: [], fleetState: .sampling, status: processStatus)
+        }
+        var active = 0
+        var waiting = 0
+        var stalled = 0
+        var cpuSum = 0.0
+        var memSum: UInt64 = 0
+        for row in agents {
+            switch row.state {
+            case .stalled: stalled += 1
+            case .active, .running: active += 1
+            case .waiting: waiting += 1
+            case .idle: break
+            }
+            cpuSum += row.cpuPercent
+            memSum &+= row.footprintBytes
+        }
+        let fleetState: CodingAgentFleetState
+        if stalled > 0 {
+            fleetState = .stalled
+        } else if active > 0 {
+            fleetState = .active
+        } else if waiting > 0 {
+            fleetState = .waiting
+        } else if !agents.isEmpty {
+            fleetState = .idle
+        } else {
+            fleetState = .clear
+        }
+        return CodingAgentSnapshot(
+            agents: Array(agents.prefix(max(0, displayLimit))),
+            totalAgentCount: agents.count,
+            fleetState: fleetState,
+            activeCount: active,
+            waitingCount: waiting,
+            stalledCount: stalled,
+            totalBusyCores: cpuSum / 100.0,
+            totalFootprintBytes: memSum,
+            status: processStatus
+        )
+    }
+}

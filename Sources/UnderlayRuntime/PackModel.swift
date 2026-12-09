@@ -12,6 +12,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let storagePurgeable = Self(rawValue: 1 << 6)
     public static let aiQuotas = Self(rawValue: 1 << 7)
     public static let networkRoute = Self(rawValue: 1 << 8)
+    public static let codingAgents = Self(rawValue: 1 << 9)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -58,14 +59,18 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case netSessionRxBytes = "net.sessionRxBytes", netSessionTxBytes = "net.sessionTxBytes"
     case netRttMs = "net.rttMs", netJitterMs = "net.jitterMs", netLossFraction = "net.lossFraction", netRttTarget = "net.rttTarget"
     case netRttHistory = "net.rttHistory"
+    case procAgents = "proc.agents", procAgentState = "proc.agentState"
+    case procAgentCount = "proc.agentCount", procAgentActiveCount = "proc.agentActiveCount"
+    case procAgentWaitingCount = "proc.agentWaitingCount", procAgentStalledCount = "proc.agentStalledCount"
+    case procAgentBusyCores = "proc.agentBusyCores", procAgentMemBytes = "proc.agentMemBytes"
 
     public var kind: MetricKind {
         switch self {
         case .networkInterface, .diskVolumeName, .aiTopProvider, .netHardwareKind, .netVpnInterface, .netDnsPrimary, .netGateway, .netRttTarget: return .string
         case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory, .netRttHistory: return .series
         case .cpuCores, .memorySegments, .diskSegments: return .vector
-        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode: return .state
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas: return .table
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode, .procAgentState: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas, .procAgents: return .table
         default: return .scalar
         }
     }
@@ -97,6 +102,9 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
              .netSessionRxBytes, .netSessionTxBytes, .netRttMs, .netJitterMs, .netLossFraction,
              .netRttTarget, .netRttHistory:
             return .networkRoute
+        case .procAgents, .procAgentState, .procAgentCount, .procAgentActiveCount,
+             .procAgentWaitingCount, .procAgentStalledCount, .procAgentBusyCores, .procAgentMemBytes:
+            return .codingAgents
         default: return .coreFast
         }
     }
@@ -113,6 +121,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .aiQuotaState: return ["nominal", "hot", "critical", "stale", "unavailable"]
         case .netLinkState: return ["online", "degraded", "offline", "unavailable"]
         case .netTunnelMode: return ["direct", "tunnel", "full", "offline", "unavailable"]
+        case .procAgentState: return ["clear", "idle", "waiting", "active", "stalled", "sampling", "unavailable"]
         default: return nil
         }
     }
@@ -142,6 +151,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procSentinel: return .procSentinel
         case .powerSleepAssertions: return .powerSleepAssertions
         case .aiQuotas: return .aiQuotas
+        case .procAgents: return .procAgents
         default: return nil
         }
     }
@@ -245,6 +255,14 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .netLossFraction: return "Optional packet loss fraction (0..1) from local net-rtt.json feed"
         case .netRttTarget: return "Optional RTT probe target label from local net-rtt.json feed"
         case .netRttHistory: return "Recent optional RTT latency series in milliseconds"
+        case .procAgents: return "Active user-owned coding agent processes (agy, claude, codex, pi, opencode, aider, cursor-agent) and worktrees"
+        case .procAgentState: return "Coding agent fleet state (clear|idle|waiting|active|stalled|sampling|unavailable)"
+        case .procAgentCount: return "Total detected active coding agent processes"
+        case .procAgentActiveCount: return "Count of coding agents currently thinking or running tools"
+        case .procAgentWaitingCount: return "Count of coding agents recently active and waiting for input"
+        case .procAgentStalledCount: return "Count of coding agents flagged as stalled/runaway"
+        case .procAgentBusyCores: return "Aggregate core-equivalents consumed by detected coding agents"
+        case .procAgentMemBytes: return "Aggregate physical memory footprint of detected coding agents"
         }
     }
 }
@@ -513,6 +531,7 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
     case procSentinel = "proc.sentinel"
     case powerSleepAssertions = "power.sleepAssertions"
     case aiQuotas = "ai.quotas"
+    case procAgents = "proc.agents"
 
     public var supportedFields: [TableField] {
         switch self {
@@ -522,6 +541,8 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
             return [.name, .pid, .assertionType, .reason, .age]
         case .aiQuotas:
             return [.name, .window, .quotaBar, .usedPct, .pace, .reset]
+        case .procAgents:
+            return [.agent, .worktree, .agentState, .pid, .cpuPct, .cores, .mem]
         }
     }
 }
@@ -538,6 +559,7 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
     case name, pid, cpuPct, cores, mem, wakeups, diskRead, diskWrite, flag, hotFor
     case assertionType, reason, age
     case window, quotaBar, usedPct, pace, reset
+    case agent, worktree, agentState
 
     public var defaultLabel: String {
         switch self {
@@ -559,12 +581,15 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .usedPct: return "USED"
         case .pace: return "PACE"
         case .reset: return "RESET"
+        case .agent: return "AGENT"
+        case .worktree: return "WORKTREE"
+        case .agentState: return "STATE"
         }
     }
 
     public var defaultKind: TableColumnKind {
         if self == .quotaBar { return .meter }
-        if self == .flag || self == .assertionType || self == .pace { return .pill }
+        if self == .flag || self == .assertionType || self == .pace || self == .agentState { return .pill }
         return .text
     }
 
@@ -574,7 +599,7 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
 
     public var defaultAlign: TextAlign {
         switch self {
-        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace: return .leading
+        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace, .agent, .worktree, .agentState: return .leading
         case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age, .usedPct, .reset: return .trailing
         }
     }
@@ -599,6 +624,9 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .usedPct: return .pt(46)
         case .pace: return .pt(82)
         case .reset: return .pt(56)
+        case .agent: return .pt(82)
+        case .worktree: return .fr(1.1)
+        case .agentState: return .pt(80)
         }
     }
 }

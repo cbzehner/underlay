@@ -12,7 +12,8 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let storagePurgeable = Self(rawValue: 1 << 6)
     public static let aiQuotas = Self(rawValue: 1 << 7)
     public static let networkRoute = Self(rawValue: 1 << 8)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute]
+    public static let codingAgents = Self(rawValue: 1 << 9)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -47,11 +48,17 @@ public protocol ProcessProbe {
     func name(pid: Int32) -> String?
     func executablePath(pid: Int32) -> String?
     func parentPid(pid: Int32) -> Int32?
+    func ownerUID(pid: Int32) -> uid_t?
+    func workingDirectoryPath(pid: Int32) -> String?
+    func argvPrefix(pid: Int32, maxArgs: Int) -> [String]
     func currentAbsoluteTime() -> UInt64
 }
 public extension ProcessProbe {
     func executablePath(pid: Int32) -> String? { nil }
     func parentPid(pid: Int32) -> Int32? { nil }
+    func ownerUID(pid: Int32) -> uid_t? { nil }
+    func workingDirectoryPath(pid: Int32) -> String? { nil }
+    func argvPrefix(pid: Int32, maxArgs: Int) -> [String] { [] }
     func currentAbsoluteTime() -> UInt64 { 0 }
 }
 public struct ProcessRow: Equatable, Codable, Sendable {
@@ -499,17 +506,18 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var storage: StorageSnapshot?
     public var aiQuotas: AIQuotaSnapshot?
     public var networkRoute: NetworkRouteSnapshot?
+    public var codingAgents: CodingAgentSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
         host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
         power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil, aiQuotas: AIQuotaSnapshot? = nil,
-        networkRoute: NetworkRouteSnapshot? = nil
+        networkRoute: NetworkRouteSnapshot? = nil, codingAgents: CodingAgentSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
         self.host = host; self.processes = processes; self.power = power; self.storage = storage
-        self.aiQuotas = aiQuotas; self.networkRoute = networkRoute
+        self.aiQuotas = aiQuotas; self.networkRoute = networkRoute; self.codingAgents = codingAgents
     }
 }
 public struct RingBuffer<Element> {

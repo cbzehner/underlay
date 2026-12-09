@@ -29,6 +29,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.storagePurgeable) { names.append("storagePurgeable") }
     if group.contains(.aiQuotas) { names.append("aiQuotas") }
     if group.contains(.networkRoute) { names.append("networkRoute") }
+    if group.contains(.codingAgents) { names.append("codingAgents") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
@@ -90,6 +91,9 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .netErrorsPerSec: .number(0), .netSessionRxBytes: .number(1_450_000_000), .netSessionTxBytes: .number(280_000_000),
                 .netRttMs: .number(14.2), .netJitterMs: .number(1.8), .netLossFraction: .number(0),
                 .netRttTarget: .string("1.1.1.1"),
+                .procAgentState: .state("ACTIVE"), .procAgentCount: .number(3), .procAgentActiveCount: .number(2),
+                .procAgentWaitingCount: .number(1), .procAgentStalledCount: .number(0),
+                .procAgentBusyCores: .number(1.4), .procAgentMemBytes: .number(1_280_000_000),
             ]
             var i = 1
             while i < options.count {
@@ -184,7 +188,10 @@ while index < args.count {
 }
 let effectiveIntervalMs = interval ?? (mode == .watch ? 2000 : 500)
 let cliFeedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
-let engine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: cliFeedsDir), maxSampleGapSeconds: max(60.0, Double(effectiveIntervalMs) / 1000.0 * 2.5))
+let cliTb = DarwinProcessProbe.timebase()
+let cliGap = max(60.0, Double(effectiveIntervalMs) / 1000.0 * 2.5)
+let cliProcSampler = ProcessSampler(probe: DarwinProcessProbe(), timebaseNumer: cliTb.numer, timebaseDenom: cliTb.denom, maxSampleGapSeconds: cliGap, topLimit: 16)
+let engine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: cliFeedsDir), maxSampleGapSeconds: cliGap, processSampler: cliProcSampler)
 func now() -> UInt64 { DarwinSystemProbe.monotonicContinuousNanoseconds() }
 func pause(_ ms: UInt64) { usleep(useconds_t(ms * 1000)) }
 func output(_ snapshot: TelemetrySnapshot) {
@@ -240,20 +247,24 @@ func output(_ snapshot: TelemetrySnapshot) {
             var bits: [String] = [nr.hardwareKind, nr.linkState.label, nr.tunnelMode.label]
             if let vpn = nr.vpnInterface { bits.append(vpn) }
             if let dns = nr.primaryDns { bits.append("DNS \(dns)") }
-            if nr.rttFreshness == .live, let ms = nr.rttMs { bits.append("RTT \(formatMilliseconds(ms))") }
+            if nr.linkState != .offline, nr.rttFreshness == .live, let ms = nr.rttMs { bits.append("RTT \(formatMilliseconds(ms))") }
             line += "  Route \(bits.joined(separator: " · "))"
+        }
+        if let ag = snapshot.codingAgents, ag.status.freshness == .live || ag.status.freshness == .stale {
+            line += "  Agents \(ag.totalAgentCount) (\(ag.fleetState.label))"
         }
         print(line)
     }
     fflush(stdout)
 }
 let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute]
-let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute]
+let cliOnceWarmCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents]
 switch mode {
 case .once:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFastCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliOnceWarmCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))
 case .watch:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFastCaps)
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliOnceWarmCaps)
     var emitted = 0
     var lastPurgeNs: UInt64 = 0
     while count == 0 || emitted < count {
@@ -261,7 +272,7 @@ case .watch:
         let t = now()
         let needPurge = (lastPurgeNs == 0 || (t > lastPurgeNs && t - lastPurgeNs >= 30_000_000_000))
         if needPurge { lastPurgeNs = t }
-        output(engine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? cliFullCaps : cliFastCaps))
+        output(engine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? cliFullCaps : cliOnceWarmCaps))
         emitted += 1
     }
 case .bench:

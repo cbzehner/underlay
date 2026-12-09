@@ -46,7 +46,7 @@ public final class DarwinSystemProbe: SystemProbe {
     public func readSample(capabilities: SampleCapabilities) -> RawSystemSample {
         var load = 0.0
         if getloadavg(&load, 1) != 1 { load = 0 }
-        let needsCPU = !capabilities.intersection([.coreFast, .perCore, .processes]).isEmpty
+        let needsCPU = !capabilities.intersection([.coreFast, .perCore, .processes, .codingAgents]).isEmpty
         let memory = capabilities.contains(.coreFast) ? readMemory() : RawMemoryStats(totalBytes: totalMemory, pageSize: UInt64(vm_kernel_page_size), activePages: 0, inactivePages: 0, wiredPages: 0, freePages: 0, speculativePages: 0, internalPages: 0, purgeablePages: 0, externalPages: 0, compressorPages: 0, swapUsedBytes: 0, swapTotalBytes: 0, pressure: .unknown)
         let power = capabilities.contains(.power) ? DarwinPowerProbe.readRawPower() : nil
         let storage = capabilities.contains(.storage)

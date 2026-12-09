@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 12)
+        #expect(BuiltInPacks.all.count == 13)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -925,5 +925,64 @@ import Testing
         let eval = RuleEvaluator()
         let res = eval.evaluate(rules: link.rules, sampleMonotonicNs: 1_000) { offlineFrame.resolveMetric($0) }
         #expect(res.perPanel["route"]?.chrome == .hazard)
+    }
+
+    @Test func agentsPackProjectionAndStalledHazardRules() throws {
+        let src = try #require(BuiltInPacks.source(id: "agents"))
+        let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
+        #expect(pack.requiredGroups.contains(.codingAgents))
+        #expect(pack.requiredGroups.contains(.aiQuotas))
+
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                #expect(plan.requiredGroups.contains(.codingAgents))
+            }
+        }
+
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'ag-hz', name: 'Agent Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'proc.agentState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let agentsTable = try #require(pack.panels["agents"]?.widgets.first { $0.kind == .table })
+
+        let stalled = CodingAgentRow(key: ProcessKey(pid: 412, startAbstime: 10), agent: .claude, worktree: "underlay", state: .stalled, cpuPercent: 190, footprintBytes: 512 * 1_048_576)
+        let waiting = CodingAgentRow(key: ProcessKey(pid: 518, startAbstime: 20), agent: .pi, worktree: "app/wt-auth", state: .waiting, cpuPercent: 0.2, footprintBytes: 180 * 1_048_576)
+        let snap = CodingAgentSnapshot(
+            agents: [stalled, waiting], totalAgentCount: 2, fleetState: .stalled,
+            activeCount: 0, waitingCount: 1, stalledCount: 1, totalBusyCores: 1.9, totalFootprintBytes: 692 * 1_048_576,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let frame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, codingAgents: snap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(frame.resolveMetric(.procAgentState) == .state("STALLED"))
+        #expect(frame.resolveMetric(.procAgentCount) == .number(2))
+        #expect(frame.resolveMetric(.procAgentStalledCount) == .number(1))
+
+        let proj = TableProjector.project(widget: agentsTable, availableWidthPt: 520, frame: frame)
+        #expect(proj.rows.count == 2)
+        #expect(proj.rows[0].cells[0].text == "claude")
+        #expect(proj.rows[0].cells[2].text == "STALLED" && proj.rows[0].cells[2].tone == .critical)
+        #expect(proj.rows[0].cells[3].text == "23.8%" && proj.rows[0].cells[3].tone == .warning)
+        #expect(proj.rows[0].highlightTone == .critical)
+        #expect(proj.rows[1].cells[0].text == "pi" && proj.rows[1].cells[2].text == "WAITING" && proj.rows[1].cells[2].tone == .accent)
+
+        let eval = RuleEvaluator()
+        let res = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 1_000) { frame.resolveMetric($0) }
+        #expect(res.perPanel["agents"]?.chrome == .hazard)
     }
 }

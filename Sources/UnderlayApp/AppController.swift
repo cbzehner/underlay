@@ -272,11 +272,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.storagePurgeable) { caps.insert(.storage); caps.insert(.storagePurgeable) }
             if g.contains(.aiQuotas) { caps.insert(.aiQuotas) }
             if g.contains(.networkRoute) { caps.insert(.networkRoute) }
+            if g.contains(.codingAgents) { caps.insert(.codingAgents) }
         }
         let prev = setActiveCapabilities(caps)
         if prev.contains(.processes) && !caps.contains(.processes) {
             clearStaleProcessSnapshot()
-            tickQueue.async { [weak self] in self?.engine.resetProcessBaselines() }
+            tickQueue.async { [weak self] in
+                if !caps.contains(.codingAgents) {
+                    self?.engine.resetProcessBaselines()
+                } else {
+                    self?.engine.clearLastProcessSnapshot()
+                }
+            }
+        }
+        if prev.contains(.codingAgents) && !caps.contains(.codingAgents) {
+            clearStaleCodingAgentsSnapshot()
+            tickQueue.async { [weak self] in
+                self?.engine.resetCodingAgentsBaselines()
+                if !caps.contains(.processes) {
+                    self?.engine.resetProcessBaselines()
+                }
+            }
         }
         if prev.contains(.power) && !caps.contains(.power) {
             clearStalePowerSnapshot()
@@ -388,6 +404,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let existing = lastFrame, existing.snapshot.networkRoute != nil {
             var snap = existing.snapshot
             snap.networkRoute = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+    }
+
+    private func clearStaleCodingAgentsSnapshot() {
+        if let existing = lastFrame, existing.snapshot.codingAgents != nil {
+            var snap = existing.snapshot
+            snap.codingAgents = nil
             lastFrame = RenderFrame(
                 snapshot: snap,
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
@@ -540,7 +572,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func emitSample(runProcNow: Bool, allowPurgeable: Bool = true, gen: Int, onBattery: Bool) {
         var caps = getActiveCapabilities()
-        if !runProcNow { caps.remove(.processes) }
+        if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents) }
         let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
         var ranPurgeable = false
         if caps.contains(.storagePurgeable) {
@@ -622,6 +654,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleStorageSnapshot()
             clearStaleAIQuotasSnapshot()
             clearStaleNetworkRouteSnapshot()
+            clearStaleCodingAgentsSnapshot()
             return
         }
         let gen = generation

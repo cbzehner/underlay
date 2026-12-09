@@ -121,6 +121,11 @@ public struct TelemetryFrame: Sendable {
         return r.tunnelMode.rawValue.uppercased()
     }
 
+    public var procAgentStateLabel: String {
+        guard let a = snapshot.codingAgents else { return "UNAVAILABLE" }
+        return a.fleetState.label.uppercased()
+    }
+
     public func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
         let cores = logicalCoreCount
@@ -323,6 +328,26 @@ public struct TelemetryFrame: Sendable {
             guard let r = s.networkRoute, r.status.freshness != .unavailable, r.linkState != .offline,
                   r.rttFreshness == .live, let t = r.rttTarget else { return .unavailable }
             return .string(t)
+        case .procAgentState:
+            return .state(procAgentStateLabel)
+        case .procAgentCount:
+            guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
+            return .number(Double(a.totalAgentCount))
+        case .procAgentActiveCount:
+            guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
+            return .number(Double(a.activeCount))
+        case .procAgentWaitingCount:
+            guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
+            return .number(Double(a.waitingCount))
+        case .procAgentStalledCount:
+            guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
+            return .number(Double(a.stalledCount))
+        case .procAgentBusyCores:
+            guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
+            return .number(a.totalBusyCores)
+        case .procAgentMemBytes:
+            guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
+            return .number(Double(a.totalFootprintBytes))
         default:
             return .unavailable
         }
@@ -494,6 +519,23 @@ public enum TableProjector {
                     TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(52)),
                 ]
             }
+        case .procAgents:
+            if availableWidthPt >= 360 {
+                return [
+                    TableColumnSpec(field: .agent, label: "AGENT", align: .leading, width: .pt(78)),
+                    TableColumnSpec(field: .worktree, label: "WORKTREE", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .agentState, label: "STATE", kind: .pill, align: .leading, width: .pt(80)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(52)),
+                    TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(52)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .agent, label: "AGENT", align: .leading, width: .pt(72)),
+                    TableColumnSpec(field: .worktree, label: "WORKTREE", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .agentState, label: "STATE", kind: .pill, align: .leading, width: .pt(74)),
+                    TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(48)),
+                ]
+            }
         }
     }
 
@@ -584,6 +626,9 @@ public enum TableProjector {
         if collection == .aiQuotas {
             return projectAIQuotas(widget: widget, columns: columns, prefix: prefix, frame: frame)
         }
+        if collection == .procAgents {
+            return projectCodingAgents(widget: widget, columns: columns, prefix: prefix, frame: frame)
+        }
 
         let coreCount = Double(frame.logicalCoreCount)
 
@@ -629,7 +674,7 @@ public enum TableProjector {
             for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
             for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
             ordered = Array(combined.prefix(rowBudget))
-        case .powerSleepAssertions, .aiQuotas:
+        case .powerSleepAssertions, .aiQuotas, .procAgents:
             ordered = []
         }
 
@@ -680,7 +725,7 @@ public enum TableProjector {
                     let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
                     let text = hot >= 1 ? formatShortDuration(hot) : "--"
                     return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
-                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset:
+                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState:
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
@@ -920,5 +965,75 @@ public enum TableProjector {
         }
 
         return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: footer, statusTone: footerTone)
+    }
+
+    private static func projectCodingAgents(
+        widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
+    ) -> ProjectedTable {
+        guard let fleet = frame.snapshot.codingAgents else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for coding agents...", statusTone: .muted)
+        }
+        if fleet.status.freshness == .permissionDenied {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Process inspection restricted", statusTone: .warning)
+        }
+        if fleet.status.freshness == .unavailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Coding agent telemetry unavailable", statusTone: .warning)
+        }
+        if fleet.status.freshness == .baseline || fleet.fleetState == .sampling {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Sampling coding agents...", statusTone: .muted)
+        }
+
+        let isStale = fleet.status.freshness == .stale
+        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        let items = Array(fleet.agents.prefix(rowBudget))
+        if items.isEmpty {
+            if isStale {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale agent snapshot", statusTone: .warning)
+            }
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No active coding agents", statusTone: .ok)
+        }
+
+        let coreCount = Double(frame.logicalCoreCount)
+        let projectedRows: [ProjectedTableRow] = items.map { row in
+            let stateTone: TableTone
+            let highlightTone: TableTone?
+            switch row.state {
+            case .stalled:
+                stateTone = .critical; highlightTone = isStale ? nil : .critical
+            case .running, .active:
+                stateTone = .ok; highlightTone = nil
+            case .waiting:
+                stateTone = .accent; highlightTone = nil
+            case .idle:
+                stateTone = .muted; highlightTone = nil
+            }
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .agent:
+                    return ProjectedTableCell(text: "\(prefix)\(row.agent.displayName)", kind: col.kind, align: col.align, tone: .neutral)
+                case .worktree:
+                    return ProjectedTableCell(text: row.worktree, kind: col.kind, align: col.align, tone: .muted)
+                case .agentState:
+                    return ProjectedTableCell(text: row.state.pillLabel, kind: col.kind, align: col.align, tone: isStale ? .muted : stateTone)
+                case .pid:
+                    return ProjectedTableCell(text: String(row.key.pid), kind: col.kind, align: col.align, tone: .muted)
+                case .cpuPct:
+                    let macPct = row.cpuPercent / coreCount
+                    let tone: TableTone = macPct >= 25 ? .critical : (macPct >= 10 ? .warning : .neutral)
+                    return ProjectedTableCell(text: formatFixed(macPct, digits: 1) + "%", kind: col.kind, align: col.align, tone: tone)
+                case .cores:
+                    let coresVal = row.cpuPercent / 100.0
+                    return ProjectedTableCell(text: formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c", kind: col.kind, align: col.align, tone: coresVal >= 1.0 ? .warning : .neutral)
+                case .mem:
+                    return ProjectedTableCell(text: formatBytes(Double(row.footprintBytes)), kind: col.kind, align: col.align, tone: .neutral)
+                default:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                }
+            }
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
+        }
+
+        let staleNote: String? = isStale ? "\(prefix)Stale agent snapshot" : nil
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
     }
 }

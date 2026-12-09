@@ -90,6 +90,8 @@ import Testing
         #expect(procProbe.name(pid: me) != nil)
         #expect(procProbe.executablePath(pid: me) != nil)
         #expect(procProbe.parentPid(pid: me) != nil)
+        #expect(procProbe.workingDirectoryPath(pid: me) != nil)
+        #expect(!procProbe.argvPrefix(pid: me, maxArgs: 4).isEmpty)
         #expect(procProbe.currentAbsoluteTime() > 0)
         #expect(DarwinProcessProbe.ownerUID(pid: me) == getuid())
     }
@@ -866,5 +868,147 @@ import Testing
         let r2 = engine.sample(at: 3_000_000_000, wallUnixSeconds: 1_700_000_121, capabilities: [.coreFast, .network, .networkRoute])
         #expect(r2.networkRoute?.linkState == .offline)
         #expect(r2.networkRoute?.tunnelMode == .offline)
+        #expect(r2.networkRoute?.hardwareKind == "--")
+
+        // Offline -> online flap within TTL does not duplicate unchanged RTT point in netRttHistory
+        let flapEngine = TelemetryEngine(probe: Trace([s0, s2, s0]), maxSampleGapSeconds: 60)
+        _ = flapEngine.sample(at: 1_000_000_000, wallUnixSeconds: 1_700_000_010, capabilities: [.coreFast, .networkRoute])
+        _ = flapEngine.sample(at: 2_000_000_000, wallUnixSeconds: 1_700_000_012, capabilities: [.coreFast, .networkRoute])
+        _ = flapEngine.sample(at: 3_000_000_000, wallUnixSeconds: 1_700_000_014, capabilities: [.coreFast, .networkRoute])
+        #expect(flapEngine.netRttHistory.count == 1)
+    }
+
+    @Test func codingAgentArgvBoundaryClassificationAndStates() {
+        // Synthetic KERN_PROCARGS2 buffer matching exact XNU 8-byte alignment:
+        // "/usr/local/bin/node" is 19 bytes -> +5 NULs pads to 24 bytes (aligned to 8 relative to offset 4)
+        var rawBytes: [UInt8] = []
+        var argc: Int32 = 2
+        withUnsafeBytes(of: &argc) { rawBytes.append(contentsOf: $0) }
+        rawBytes.append(contentsOf: "/usr/local/bin/node".utf8)
+        rawBytes.append(contentsOf: [0, 0, 0, 0, 0])
+        rawBytes.append(contentsOf: "node".utf8); rawBytes.append(0)
+        rawBytes.append(contentsOf: "/opt/homebrew/lib/node_modules/@mariozechner/pi-coding-agent/bin/pi.js".utf8); rawBytes.append(0)
+        rawBytes.append(contentsOf: "API_KEY=super-secret-envp-must-never-be-read".utf8); rawBytes.append(0)
+
+        let argv = CodingAgentProbeLogic.parseArgvPrefix(from: rawBytes, maxArgs: 4)
+        #expect(argv == ["node", "/opt/homebrew/lib/node_modules/@mariozechner/pi-coding-agent/bin/pi.js"])
+        #expect(!argv.joined(separator: " ").contains("super-secret"))
+        #expect(CodingAgentProbeLogic.classifyWrapped(argvPrefix: argv) == .pi)
+        #expect(CodingAgentProbeLogic.classifyWrapped(argvPrefix: ["claude"]) == .claude) // process.title rewrite
+        #expect(CodingAgentProbeLogic.classifyWrapped(argvPrefix: ["node", "server.js"]) == nil)
+        #expect(CodingAgentProbeLogic.classifyWrapped(argvPrefix: ["node", "/Users/alice/src/codex/scripts/build.js"]) == nil)
+
+        // Short-run empty argv[0]: "/bin/node" (9 bytes -> 7 NULs align to 16) + empty argv[0] (1 NUL = 8 total)
+        // and "/usr/local/bin/node" (19 bytes -> 5 NULs align to 24) + empty argv[0] (1 NUL = 6 total): both rejected!
+        var shortEmptyArgv0: [UInt8] = []
+        var argc2: Int32 = 2
+        withUnsafeBytes(of: &argc2) { shortEmptyArgv0.append(contentsOf: $0) }
+        shortEmptyArgv0.append(contentsOf: "/usr/local/bin/node".utf8)
+        shortEmptyArgv0.append(contentsOf: [0, 0, 0, 0, 0]) // exact 5-byte alignment padding to offset 28
+        shortEmptyArgv0.append(0)                          // empty argv[0] (total 6 NULs <= 8!)
+        shortEmptyArgv0.append(contentsOf: "script.js".utf8); shortEmptyArgv0.append(0)
+        shortEmptyArgv0.append(contentsOf: "SECRET_ENV=never".utf8); shortEmptyArgv0.append(0)
+        #expect(CodingAgentProbeLogic.parseArgvPrefix(from: shortEmptyArgv0, maxArgs: 4).isEmpty)
+
+        var zeroedArg1: [UInt8] = []
+        withUnsafeBytes(of: &argc2) { zeroedArg1.append(contentsOf: $0) }
+        zeroedArg1.append(contentsOf: "/usr/local/bin/node".utf8)
+        zeroedArg1.append(contentsOf: [0, 0, 0, 0, 0])
+        zeroedArg1.append(contentsOf: "node".utf8); zeroedArg1.append(0)
+        zeroedArg1.append(0) // zeroed argv[1]
+        zeroedArg1.append(contentsOf: "SECRET_ENV=never".utf8); zeroedArg1.append(0)
+        let parsedZeroed = CodingAgentProbeLogic.parseArgvPrefix(from: zeroedArg1, maxArgs: 4)
+        #expect(parsedZeroed == ["node"])
+        #expect(!parsedZeroed.joined(separator: " ").contains("SECRET_ENV"))
+
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: "claude") == .claude)
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: "agy") == .agy)
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: "codex") == .codex)
+
+        #expect(CodingAgentProbeLogic.worktreeLabel(from: "/Users/alice/Developer/cbzehner/underlay") == "underlay")
+        #expect(CodingAgentProbeLogic.worktreeLabel(from: "/Users/alice/workspaces/app/wt-auth") == "app/wt-auth")
+        #expect(CodingAgentProbeLogic.worktreeLabel(from: "/Users/alice") == "~")
+        #expect(CodingAgentProbeLogic.worktreeLabel(from: nil) == "--")
+
+        final class AgentTrace: ProcessProbe {
+            var frames: [[Int32: ProcessReadResult]]
+            var idx = 0
+            var names: [Int32: String]
+            var argvs: [Int32: [String]]
+            var cwds: [Int32: String]
+            var ppids: [Int32: Int32]
+            var uids: [Int32: uid_t]
+            var uidCalls: [Int32: Int] = [:]
+            var argvCalls: [Int32: Int] = [:]
+            var cwdCalls: [Int32: Int] = [:]
+            init(frames: [[Int32: ProcessReadResult]], names: [Int32: String], argvs: [Int32: [String]], cwds: [Int32: String], ppids: [Int32: Int32], uids: [Int32: uid_t]) {
+                self.frames = frames; self.names = names; self.argvs = argvs; self.cwds = cwds; self.ppids = ppids; self.uids = uids
+            }
+            func listPIDs() -> [Int32] { Array(frames[min(idx, frames.count - 1)].keys) }
+            func readUsage(pid: Int32) -> ProcessReadResult { frames[min(idx, frames.count - 1)][pid] ?? .exited }
+            func name(pid: Int32) -> String? { names[pid] }
+            func argvPrefix(pid: Int32, maxArgs: Int) -> [String] { argvCalls[pid, default: 0] += 1; return Array((argvs[pid] ?? []).prefix(maxArgs)) }
+            func workingDirectoryPath(pid: Int32) -> String? { cwdCalls[pid, default: 0] += 1; return cwds[pid] }
+            func parentPid(pid: Int32) -> Int32? { ppids[pid] }
+            func ownerUID(pid: Int32) -> uid_t? { uidCalls[pid, default: 0] += 1; return uids[pid] }
+            func currentAbsoluteTime() -> UInt64 { 10_000_000_000 }
+        }
+
+        let sec: UInt64 = 1_000_000_000
+        let f0: [Int32: ProcessReadResult] = [
+            100: usage(10, 0, 300_000_000), // claude (direct)
+            199: usage(10, 0, 40_000_000),  // node .../codex.js wrapper parent of 200 (collapsed!)
+            200: usage(10, 0, 200_000_000), // native codex child of 199, has busy child 201
+            201: usage(10, 0, 50_000_000),  // swift-test child of 200
+            300: usage(10, 0, 100_000_000), // other user's claude (must be skipped!)
+            301: usage(10, 0, 80_000_000),  // unknown ownerUID (nil) claude (must be skipped!)
+            400: usage(10, 0, 10_000_000),  // zsh that later execs into codex!
+        ]
+        let f1: [Int32: ProcessReadResult] = [
+            100: usage(10, 200_000_000, 300_000_000), // 10% CPU over 2s -> THINKING (.active)
+            199: usage(10, 0, 40_000_000),            // wrapper parent (collapsed!)
+            200: usage(10, 0, 200_000_000),           // 0% CPU itself, child 201 busy -> RUNNING (.running)
+            201: usage(10, 1_000_000_000, 50_000_000),// 50% CPU child
+            300: usage(10, 500_000_000, 100_000_000), // other UID
+            301: usage(10, 500_000_000, 80_000_000),  // unknown UID
+            400: usage(10, 0, 10_000_000),            // still zsh
+        ]
+        let f2: [Int32: ProcessReadResult] = [
+            100: usage(10, 200_000_000, 300_000_000), // cooled to 0% within 120s -> WAITING
+            199: usage(10, 0, 40_000_000),
+            200: usage(10, 0, 200_000_000),           // child stopped -> WAITING
+            201: usage(10, 1_000_000_000, 50_000_000),
+            300: usage(10, 500_000_000, 100_000_000),
+            301: usage(10, 500_000_000, 80_000_000),
+            400: usage(10, 0, 10_000_000),            // exec'd into codex (same PID + startAbstime!)
+        ]
+        let probe = AgentTrace(
+            frames: [f0, f1, f2],
+            names: [100: "claude", 199: "node", 200: "codex", 201: "swift-test", 300: "claude", 301: "claude", 400: "zsh"],
+            argvs: [199: ["node", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js"]],
+            cwds: [100: "/Users/alice/Developer/cbzehner/underlay", 199: "/Users/alice/workspaces/app/wt-auth", 200: "/Users/alice/workspaces/app/wt-auth", 301: "/Users/other/secret", 400: "/Users/alice/Developer/cbzehner/underlay"],
+            ppids: [200: 199, 201: 200],
+            uids: [100: 501, 199: 501, 200: 501, 201: 501, 300: 0, 400: 501] // 301 intentionally absent -> nil
+        )
+        let sampler = ProcessSampler(probe: probe, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 60, topLimit: 16, selfPid: 999_999, effectiveUID: 501)
+        let s0 = sampler.sampleWithAgents(at: 1 * sec, hostTicks: [], includeCodingAgents: true)
+        #expect(s0.codingAgents?.fleetState == .sampling)
+        probe.idx = 1
+        let s1 = sampler.sampleWithAgents(at: 3 * sec, hostTicks: [], includeCodingAgents: true)
+        #expect(s1.codingAgents?.totalAgentCount == 2) // PID 199 wrapper collapsed, PID 300 & 301 excluded!
+        #expect(probe.argvCalls[301, default: 0] == 0 && probe.cwdCalls[301, default: 0] == 0)
+        #expect(s1.codingAgents?.fleetState == .active)
+        #expect(s1.codingAgents?.agents[0].key.pid == 200 && s1.codingAgents?.agents[0].agent == .codex && s1.codingAgents?.agents[0].state == .running && s1.codingAgents?.agents[0].worktree == "app/wt-auth")
+        #expect(s1.codingAgents?.agents[1].agent == .claude && s1.codingAgents?.agents[1].state == .active && s1.codingAgents?.agents[1].worktree == "underlay")
+
+        // PID 400 execs from zsh -> codex while retaining the same ProcessKey
+        probe.names[400] = "codex"
+        probe.idx = 2
+        let s2 = sampler.sampleWithAgents(at: 13 * sec, hostTicks: [], includeCodingAgents: true)
+        #expect(s2.codingAgents?.totalAgentCount == 3)
+        #expect(s2.codingAgents?.fleetState == .waiting)
+        #expect(s2.codingAgents?.waitingCount == 2)
+        // UID lookup cached across all 3 ticks for every process (including non-agent & foreign-UID).
+        #expect(probe.uidCalls[400] == 1 && probe.uidCalls[300] == 1 && probe.uidCalls[301] == 1)
     }
 }

@@ -59,6 +59,49 @@ public final class DarwinProcessProbe: ProcessProbe {
     public func parentPid(pid: Int32) -> Int32? {
         Self.procInfo(pid: pid)?.kp_eproc.e_ppid
     }
+    public func ownerUID(pid: Int32) -> uid_t? {
+        Self.ownerUID(pid: pid)
+    }
+    /// Reads only the kernel-cached current working directory string via `PROC_PIDVNODEPATHINFO`.
+    /// Never calls `stat()`, `lstat()`, or `open()` on the path (zero TCC risk).
+    public func workingDirectoryPath(pid: Int32) -> String? {
+        var info = proc_vnodepathinfo()
+        let expectedSize = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        let rc = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, expectedSize)
+        guard rc == expectedSize else { return nil }
+        return withUnsafeBytes(of: &info.pvi_cdir.vip_path) { raw in
+            let len = raw.firstIndex(of: 0) ?? raw.count
+            guard len > 0 else { return nil }
+            return String(decoding: raw[0..<len], as: UTF8.self)
+        }
+    }
+    /// Fetches `KERN_PROCARGS2` and decodes at most `maxArgs` `argv` entries, never parsing or
+    /// retaining `envp`, and zeroes the temporary kernel buffer before returning.
+    public func argvPrefix(pid: Int32, maxArgs: Int) -> [String] {
+        guard maxArgs > 0 else { return [] }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        let rcSize = mib.withUnsafeMutableBufferPointer { buf in
+            sysctl(buf.baseAddress, UInt32(buf.count), nil, &size, nil, 0)
+        }
+        guard rcSize == 0, size > 4, size <= 262_144 else { return [] }
+        var bytes = [UInt8](repeating: 0, count: size)
+        defer {
+            bytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
+        var actualSize = size
+        let rcRead = mib.withUnsafeMutableBufferPointer { buf in
+            bytes.withUnsafeMutableBytes { out in
+                sysctl(buf.baseAddress, UInt32(buf.count), out.baseAddress, &actualSize, nil, 0)
+            }
+        }
+        guard rcRead == 0, actualSize > 4 else { return [] }
+        return CodingAgentProbeLogic.parseArgvPrefix(from: bytes, count: actualSize, maxArgs: maxArgs)
+    }
     public func currentAbsoluteTime() -> UInt64 {
         mach_absolute_time()
     }
@@ -96,25 +139,39 @@ public final class ProcessSampler {
         var flag: ProcessFlag = .none
     }
 
+    private enum CachedAgentClassification {
+        case foreignUID
+        case nonAgent(processName: String)
+        case agent(CodingAgentKind, processName: String)
+    }
+
     private let probe: ProcessProbe
     private let scale: Double
     private let maxGap: Double
     private let limit: Int
     private let selfPid: Int32
+    private let effectiveUID: uid_t?
     private var previous: [ProcessKey: RawProcessUsage] = [:]
     private var names: [ProcessKey: String] = [:]
     private var trackers: [ProcessKey: RunawayTracker] = [:]
     private var pathCache: [ProcessKey: String?] = [:]
+    private var agentClassificationCache: [ProcessKey: CachedAgentClassification] = [:]
+    private var agentLastActiveNs: [ProcessKey: UInt64] = [:]
     private var lastTime: UInt64?
     private var lastHostTicks: [CoreCPUTicks]?
 
-    public init(probe: ProcessProbe, timebaseNumer: UInt32, timebaseDenom: UInt32, maxSampleGapSeconds: Double, topLimit: Int = 16, selfPid: Int32 = getpid()) {
+    public init(probe: ProcessProbe, timebaseNumer: UInt32, timebaseDenom: UInt32, maxSampleGapSeconds: Double, topLimit: Int = 16, selfPid: Int32 = getpid(), effectiveUID: uid_t? = geteuid()) {
         precondition(timebaseNumer > 0 && timebaseDenom > 0 && maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && topLimit >= 0 && topLimit <= 40)
-        self.probe = probe; scale = Double(timebaseNumer) / Double(timebaseDenom); maxGap = maxSampleGapSeconds; limit = topLimit; self.selfPid = selfPid
+        self.probe = probe; scale = Double(timebaseNumer) / Double(timebaseDenom); maxGap = maxSampleGapSeconds; limit = topLimit; self.selfPid = selfPid; self.effectiveUID = effectiveUID
     }
     public func reset() {
         previous.removeAll(); names.removeAll(); trackers.removeAll(); pathCache.removeAll()
+        agentClassificationCache.removeAll(); agentLastActiveNs.removeAll()
         lastTime = nil; lastHostTicks = nil
+    }
+    public func resetCodingAgents() {
+        agentClassificationCache.removeAll()
+        agentLastActiveNs.removeAll()
     }
 
     private static func isOrphanExecutable(_ path: String?) -> Bool {
@@ -130,6 +187,15 @@ public final class ProcessSampler {
     }
 
     public func sample(at monotonicNs: UInt64, hostTicks: [CoreCPUTicks], isOnBattery: Bool = false) -> ProcessSnapshot {
+        sampleWithAgents(at: monotonicNs, hostTicks: hostTicks, isOnBattery: isOnBattery, includeCodingAgents: false).processes
+    }
+
+    public func sampleWithAgents(
+        at monotonicNs: UInt64,
+        hostTicks: [CoreCPUTicks],
+        isOnBattery: Bool = false,
+        includeCodingAgents: Bool
+    ) -> (processes: ProcessSnapshot, codingAgents: CodingAgentSnapshot?) {
         let dt: Double? = lastTime.flatMap { monotonicNs > $0 ? Double(monotonicNs - $0) / 1e9 : nil }
         let baseline = dt == nil || dt! > maxGap
         if baseline {
@@ -267,6 +333,8 @@ public final class ProcessSampler {
         // Prune state for exited or replaced processes
         trackers = trackers.filter { current[$0.key] != nil }
         pathCache = pathCache.filter { current[$0.key] != nil }
+        agentClassificationCache = agentClassificationCache.filter { current[$0.key] != nil }
+        agentLastActiveNs = agentLastActiveNs.filter { current[$0.key] != nil }
 
         let sum = rows.reduce(0.0) { $0 + $1.cpuPercent }
         let totalWakeups = baseline ? 0.0 : rows.reduce(0.0) { $0 + $1.pkgWakeupsPerSec }
@@ -340,14 +408,138 @@ public final class ProcessSampler {
         )
         if rows.isEmpty {
             previous.removeAll(); names.removeAll(); trackers.removeAll(); pathCache.removeAll()
+            agentClassificationCache.removeAll(); agentLastActiveNs.removeAll()
             lastTime = nil; lastHostTicks = nil
         } else {
             previous = current; lastTime = monotonicNs; lastHostTicks = hostTicks
         }
-        return ProcessSnapshot(
+        let procSnapshot = ProcessSnapshot(
             topCpu: topCpu, topMem: topMem, deniedCount: denied, otherCpuPercent: other, isBaseline: baseline,
             runaways: runaways, topWakeups: topWakeups, topDisk: topDisk, totalPkgWakeupsPerSec: totalWakeups,
             observedCount: rows.count, status: status
         )
+
+        var agentSnapshot: CodingAgentSnapshot?
+        if includeCodingAgents {
+            var matched: [(row: ProcessRow, kind: CodingAgentKind, parentPid: Int32?)] = []
+            var matchedByPid: [Int32: CodingAgentKind] = [:]
+            for row in rows where row.key.pid != selfPid && row.key.pid > 1 {
+                let classification: CachedAgentClassification
+                if let cached = agentClassificationCache[row.key] {
+                    switch cached {
+                    case .foreignUID:
+                        classification = .foreignUID
+                    case .nonAgent(let prevName), .agent(_, let prevName):
+                        // Re-check process name (fast proc_name) so a shell that `exec`s into an agent is detected.
+                        let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
+                        if currentName == prevName {
+                            classification = cached
+                        } else {
+                            classification = classifyOwnedProcess(row: row, procName: currentName)
+                            agentClassificationCache[row.key] = classification
+                        }
+                    }
+                } else {
+                    let uidAllowed: Bool
+                    if let expected = effectiveUID {
+                        uidAllowed = (probe.ownerUID(pid: row.key.pid) == expected)
+                    } else {
+                        uidAllowed = true
+                    }
+                    if !uidAllowed {
+                        classification = .foreignUID
+                    } else {
+                        let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
+                        classification = classifyOwnedProcess(row: row, procName: currentName)
+                    }
+                    agentClassificationCache[row.key] = classification
+                }
+                guard case .agent(let agentKind, _) = classification else { continue }
+                let ppid = row.parentPid ?? probe.parentPid(pid: row.key.pid)
+                matched.append((row, agentKind, ppid))
+                matchedByPid[row.key.pid] = agentKind
+            }
+
+            // Collapse wrapper launcher parents when a child of the same agent kind is already present
+            // (e.g. npm `node .../codex.js` launching native `codex`).
+            var suppressedWrapperPids = Set<Int32>()
+            for item in matched {
+                if let ppid = item.parentPid, matchedByPid[ppid] == item.kind {
+                    suppressedWrapperPids.insert(ppid)
+                }
+            }
+            let effectiveMatched = matched.filter { !suppressedWrapperPids.contains($0.row.key.pid) }
+            let agentPids = Set(effectiveMatched.map { $0.row.key.pid })
+
+            var busyParentPIDs = Set<Int32>()
+            if !baseline {
+                for row in rows where row.cpuPercent >= CodingAgentProbeLogic.busyChildCpuThresholdPercent && !agentPids.contains(row.key.pid) {
+                    if let ppid = row.parentPid ?? probe.parentPid(pid: row.key.pid), ppid > 1 {
+                        busyParentPIDs.insert(ppid)
+                    }
+                }
+            }
+
+            var agentRows: [CodingAgentRow] = []
+            agentRows.reserveCapacity(effectiveMatched.count)
+            for item in effectiveMatched {
+                let row = item.row
+                let cwd = probe.workingDirectoryPath(pid: row.key.pid)
+                let worktree = CodingAgentProbeLogic.worktreeLabel(from: cwd)
+                let isBusyChild = busyParentPIDs.contains(row.key.pid)
+                let state: CodingAgentActivityState
+                if row.flag == .highCpu || row.flag == .orphanCpu {
+                    state = .stalled
+                    agentLastActiveNs[row.key] = monotonicNs
+                } else if isBusyChild {
+                    state = .running
+                    agentLastActiveNs[row.key] = monotonicNs
+                } else if row.cpuPercent >= CodingAgentProbeLogic.activeCpuThresholdPercent {
+                    state = .active
+                    agentLastActiveNs[row.key] = monotonicNs
+                } else if let lastAct = agentLastActiveNs[row.key],
+                          monotonicNs >= lastAct,
+                          Double(monotonicNs - lastAct) / 1e9 <= CodingAgentProbeLogic.waitingWindowSeconds {
+                    state = .waiting
+                } else {
+                    state = .idle
+                }
+                agentRows.append(CodingAgentRow(
+                    key: row.key,
+                    agent: item.kind,
+                    worktree: worktree,
+                    state: state,
+                    cpuPercent: row.cpuPercent,
+                    footprintBytes: row.footprintBytes,
+                    awakeAgeSeconds: row.awakeAgeSeconds
+                ))
+            }
+            agentRows.sort { a, b in
+                if a.state.severity != b.state.severity { return a.state.severity > b.state.severity }
+                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+                if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
+                return a.key.pid < b.key.pid
+            }
+            agentSnapshot = CodingAgentProbeLogic.summarizeFleet(
+                agents: agentRows,
+                displayLimit: limit,
+                processStatus: status,
+                isBaseline: baseline
+            )
+        }
+        return (procSnapshot, agentSnapshot)
+    }
+
+    private func classifyOwnedProcess(row: ProcessRow, procName: String) -> CachedAgentClassification {
+        if let direct = CodingAgentProbeLogic.classifyDirect(processName: procName, executablePath: row.executablePath) {
+            return .agent(direct, processName: procName)
+        }
+        if CodingAgentProbeLogic.isScriptRuntime(processName: procName) {
+            let argv = probe.argvPrefix(pid: row.key.pid, maxArgs: 4)
+            if let wrapped = CodingAgentProbeLogic.classifyWrapped(argvPrefix: argv) {
+                return .agent(wrapped, processName: procName)
+            }
+        }
+        return .nonAgent(processName: procName)
     }
 }
