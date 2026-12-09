@@ -203,6 +203,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetAIQuotasBaselines()
             self?.engine.resetNetworkRouteBaselines()
             self?.engine.resetDevPortsBaselines()
+            self?.engine.resetEgressAtlasBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
@@ -220,6 +221,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetAIQuotasBaselines()
             self?.engine.resetNetworkRouteBaselines()
             self?.engine.resetDevPortsBaselines()
+            self?.engine.resetEgressAtlasBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
@@ -277,6 +279,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.codingAgents) { caps.insert(.codingAgents) }
             if g.contains(.devPulse) { caps.insert(.devPulse) }
             if g.contains(.devPorts) { caps.insert(.devPorts) }
+            if g.contains(.egressAtlas) { caps.insert(.egressAtlas) }
         }
         let prev = setActiveCapabilities(caps)
         let anyProcDomainActive = !caps.intersection([.processes, .codingAgents, .devPulse]).isEmpty
@@ -311,6 +314,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if prev.contains(.devPorts) && !caps.contains(.devPorts) {
             clearStaleDevPortsSnapshot()
             tickQueue.async { [weak self] in self?.engine.resetDevPortsBaselines() }
+        }
+        if prev.contains(.egressAtlas) && !caps.contains(.egressAtlas) {
+            clearStaleEgressAtlasSnapshot()
+            tickQueue.async { [weak self] in self?.engine.resetEgressAtlasBaselines() }
         }
         if prev.contains(.power) && !caps.contains(.power) {
             clearStalePowerSnapshot()
@@ -482,6 +489,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func clearStaleEgressAtlasSnapshot() {
+        if let existing = lastFrame, existing.snapshot.egressAtlas != nil {
+            var snap = existing.snapshot
+            snap.egressAtlas = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+    }
+
     func rebuildDisplays() {
         controllers.forEach { $0.teardown() }; controllers.removeAll()
         var loadedAnyUserPack = false
@@ -622,7 +645,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func emitSample(runProcNow: Bool, allowPurgeable: Bool = true, gen: Int, onBattery: Bool) {
         var caps = getActiveCapabilities()
-        if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents); caps.remove(.devPulse); caps.remove(.devPorts) }
+        if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents); caps.remove(.devPulse); caps.remove(.devPorts); caps.remove(.egressAtlas) }
         let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
         var ranPurgeable = false
         if caps.contains(.storagePurgeable) {
@@ -707,6 +730,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleCodingAgentsSnapshot()
             clearStaleDevPulseSnapshot()
             clearStaleDevPortsSnapshot()
+            clearStaleEgressAtlasSnapshot()
             return
         }
         let gen = generation

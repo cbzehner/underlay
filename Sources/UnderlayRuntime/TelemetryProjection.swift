@@ -136,6 +136,11 @@ public struct TelemetryFrame: Sendable {
         return p.state.label.uppercased()
     }
 
+    public var netEgressStateLabel: String {
+        guard let e = snapshot.egressAtlas, e.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return e.state.label.uppercased()
+    }
+
     public func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
         let cores = logicalCoreCount
@@ -392,6 +397,20 @@ public struct TelemetryFrame: Sendable {
         case .netListenerClients:
             guard let p = s.devPorts, p.status.freshness == .live || p.status.freshness == .stale else { return .unavailable }
             return .number(Double(p.totalClientCount))
+        case .netEgressState:
+            return .state(netEgressStateLabel)
+        case .netEgressFlowCount:
+            guard let e = s.egressAtlas, e.status.freshness == .live || e.status.freshness == .stale else { return .unavailable }
+            return .number(Double(e.totalFlowCount))
+        case .netEgressEndpointCount:
+            guard let e = s.egressAtlas, e.status.freshness == .live || e.status.freshness == .stale else { return .unavailable }
+            return .number(Double(e.uniqueEndpointCount))
+        case .netEgressRegionCount:
+            guard let e = s.egressAtlas, e.status.freshness == .live || e.status.freshness == .stale else { return .unavailable }
+            return .number(Double(e.regionCount))
+        case .netEgressAnomalyCount:
+            guard let e = s.egressAtlas, e.status.freshness == .live || e.status.freshness == .stale else { return .unavailable }
+            return .number(Double(e.anomalyCount))
         default:
             return .unavailable
         }
@@ -614,6 +633,23 @@ public enum TableProjector {
                     TableColumnSpec(field: .clients, label: "CLI", align: .trailing, width: .pt(36)),
                 ]
             }
+        case .netEgressFlows:
+            if availableWidthPt >= 380 {
+                return [
+                    TableColumnSpec(field: .name, label: "APP", align: .leading, width: .pt(96)),
+                    TableColumnSpec(field: .endpoint, label: "ENDPOINT", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .region, label: "REGION", kind: .pill, align: .leading, width: .pt(72)),
+                    TableColumnSpec(field: .remotePort, label: "PORT", align: .trailing, width: .pt(52)),
+                    TableColumnSpec(field: .flows, label: "CNT", align: .trailing, width: .pt(32)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "APP", align: .leading, width: .pt(84)),
+                    TableColumnSpec(field: .endpoint, label: "ENDPOINT", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .region, label: "REGION", kind: .pill, align: .leading, width: .pt(68)),
+                    TableColumnSpec(field: .remotePort, label: "PORT", align: .trailing, width: .pt(48)),
+                ]
+            }
         }
     }
 
@@ -693,6 +729,31 @@ public enum TableProjector {
         return widths
     }
 
+    /// Chooses the best `.text` column index to host an inline badge (e.g. `PARTIAL` or runaway tag).
+    /// Prefers column 0 if it is `.text` and fits; otherwise picks the widest `.text` column that fits,
+    /// returning `nil` only when no column has room (caller can fall back to the table header bar).
+    public static func inlineBadgeColumnIndex(
+        columns: [TableColumnSpec],
+        colWidths: [Int],
+        badgeWidthPx: Int,
+        gapPx: Int,
+        minTextPx: Int
+    ) -> Int? {
+        let minRequired = badgeWidthPx + gapPx + minTextPx
+        if !columns.isEmpty, !colWidths.isEmpty, columns[0].kind == .text, colWidths[0] >= minRequired {
+            return 0
+        }
+        var bestIdx: Int?
+        var bestWidth = minRequired - 1
+        for i in 0..<min(columns.count, colWidths.count) where columns[i].kind == .text {
+            if colWidths[i] > bestWidth {
+                bestWidth = colWidths[i]
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
     public static func project(widget: CompiledWidget, availableWidthPt: Double, frame: TelemetryFrame) -> ProjectedTable {
         let collection = widget.bind.first?.collectionID ?? .procTopCpu
         let columns = widget.tableColumns ?? defaultColumns(for: collection, availableWidthPt: availableWidthPt)
@@ -712,6 +773,9 @@ public enum TableProjector {
         }
         if collection == .netListeners {
             return projectDevPorts(widget: widget, columns: columns, prefix: prefix, frame: frame)
+        }
+        if collection == .netEgressFlows {
+            return projectEgressFlows(widget: widget, columns: columns, prefix: prefix, frame: frame)
         }
 
         let coreCount = Double(frame.logicalCoreCount)
@@ -758,7 +822,7 @@ public enum TableProjector {
             for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
             for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
             ordered = Array(combined.prefix(rowBudget))
-        case .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds, .netListeners:
+        case .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds, .netListeners, .netEgressFlows:
             ordered = []
         }
 
@@ -809,7 +873,7 @@ public enum TableProjector {
                     let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
                     let text = hot >= 1 ? formatShortDuration(hot) : "--"
                     return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
-                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState, .toolchain, .repo, .buildState, .elapsed, .port, .bindAddr, .clients:
+                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState, .toolchain, .repo, .buildState, .elapsed, .port, .bindAddr, .clients, .endpoint, .region, .remotePort, .proto, .flows:
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
@@ -1219,9 +1283,12 @@ public enum TableProjector {
             return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No user TCP listeners", statusTone: .ok)
         }
 
-        let projectedRows: [ProjectedTableRow] = items.map { row in
+        let projectedRows: [ProjectedTableRow] = items.enumerated().map { idx, row in
             let bindTone: TableTone = row.isLanExposed ? .warning : .muted
             let highlightTone: TableTone? = (!isStale && row.isLanExposed) ? .warning : nil
+            let singleRowBadge: ProjectedBadge? = (widget.rows <= 1 && idx == 0 && hasFooter)
+                ? ProjectedBadge(text: isStale ? "STALE" : "PARTIAL", tone: .warning)
+                : nil
             let cells = columns.map { col -> ProjectedTableCell in
                 switch col.field {
                 case .port:
@@ -1240,16 +1307,83 @@ public enum TableProjector {
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
-            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: singleRowBadge, isMuted: isStale)
         }
 
         let footerNote: String?
         if isStale && ports.truncated {
-            footerNote = "\(prefix)Stale · partial scan (FD cap)"
+            footerNote = "\(prefix)Stale · partial scan (scan cap)"
         } else if isStale {
             footerNote = "\(prefix)Stale listener snapshot"
         } else if ports.truncated {
-            footerNote = "\(prefix)Partial scan (FD cap reached)"
+            footerNote = "\(prefix)Partial scan (scan cap reached)"
+        } else {
+            footerNote = nil
+        }
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: footerNote, statusTone: .warning)
+    }
+
+    private static func projectEgressFlows(
+        widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
+    ) -> ProjectedTable {
+        guard let atlas = frame.snapshot.egressAtlas else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for egress flows...", statusTone: .muted)
+        }
+        if atlas.status.freshness == .unavailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Egress telemetry unavailable", statusTone: .warning)
+        }
+
+        let isStale = atlas.status.freshness == .stale
+        let hasFooter = isStale || atlas.truncated
+        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
+        let items = Array(atlas.flows.prefix(rowBudget))
+        if items.isEmpty {
+            if isStale {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale egress snapshot", statusTone: .warning)
+            }
+            if atlas.truncated {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)PARTIAL SCAN · No public flows in inspected FDs", statusTone: .warning)
+            }
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No active public egress flows", statusTone: .ok)
+        }
+
+        let projectedRows: [ProjectedTableRow] = items.enumerated().map { idx, row in
+            let regionTone: TableTone = row.isAnomalous ? .critical : (row.region == .other ? .warning : .accent)
+            let highlightTone: TableTone? = (!isStale && row.isAnomalous) ? .critical : nil
+            let singleRowBadge: ProjectedBadge? = (widget.rows <= 1 && idx == 0 && hasFooter)
+                ? ProjectedBadge(text: isStale ? "STALE" : "PARTIAL", tone: .warning)
+                : nil
+            let portText = row.transport == .udp ? "U:\(row.remotePort)" : ":\(row.remotePort)"
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .name:
+                    return ProjectedTableCell(text: "\(prefix)\(row.processName)", kind: col.kind, align: col.align, tone: .neutral)
+                case .endpoint:
+                    return ProjectedTableCell(text: row.remoteAddress, kind: col.kind, align: col.align, tone: .muted)
+                case .region:
+                    return ProjectedTableCell(text: row.region.rawValue, kind: col.kind, align: col.align, tone: isStale ? .muted : regionTone)
+                case .remotePort:
+                    return ProjectedTableCell(text: portText, kind: col.kind, align: col.align, tone: row.isAnomalous ? .critical : .neutral)
+                case .proto:
+                    return ProjectedTableCell(text: row.transport.rawValue, kind: col.kind, align: col.align, tone: .muted)
+                case .flows:
+                    return ProjectedTableCell(text: "\(row.flowCount)", kind: col.kind, align: col.align, tone: row.flowCount > 1 ? .neutral : .muted)
+                case .pid:
+                    return ProjectedTableCell(text: String(row.pid), kind: col.kind, align: col.align, tone: .muted)
+                default:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                }
+            }
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: singleRowBadge, isMuted: isStale)
+        }
+
+        let footerNote: String?
+        if isStale && atlas.truncated {
+            footerNote = "\(prefix)Stale · partial scan (scan cap)"
+        } else if isStale {
+            footerNote = "\(prefix)Stale egress snapshot"
+        } else if atlas.truncated {
+            footerNote = "\(prefix)Partial scan (scan cap reached)"
         } else {
             footerNote = nil
         }

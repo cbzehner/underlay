@@ -64,8 +64,10 @@ public final class DarwinSystemProbe: SystemProbe {
         let devPulseFeed = capabilities.contains(.devPulse)
             ? devPulseFeedProbe.readRawDevPulseFeed()
             : nil
-        let socketScan = capabilities.contains(.devPorts)
-            ? socketProbe.readListeningSockets()
+        let wantListeners = capabilities.contains(.devPorts)
+        let wantEgress = capabilities.contains(.egressAtlas)
+        let socketScan = (wantListeners || wantEgress)
+            ? socketProbe.readSockets(includeListeners: wantListeners, includeEgress: wantEgress)
             : nil
         return RawSystemSample(
             cpuTicks: needsCPU ? readCPU() : [],

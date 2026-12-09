@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 15)
+        #expect(BuiltInPacks.all.count == 16)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -1111,15 +1111,122 @@ import Testing
         // Truncated non-empty scan includes a partial-scan footer note
         let truncRowsSnap = DevPortsSnapshot(
             listeners: [localRow], totalListenerCount: 1, lanExposedCount: 0, totalClientCount: 2,
-            state: .local, truncated: true, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+            state: .partial, truncated: true, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
         )
         let truncRowsFrame = TelemetryFrame(
             snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, devPorts: truncRowsSnap),
             cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
         )
+        #expect(truncRowsFrame.resolveMetric(.netListenerState) == .state("PARTIAL"))
         let truncRowsProj = TableProjector.project(widget: portsTable, availableWidthPt: 520, frame: truncRowsFrame)
         #expect(truncRowsProj.rows.count == 1)
         #expect(truncRowsProj.statusTone == .warning)
         #expect(truncRowsProj.statusMessage?.contains("Partial scan") == true)
+
+        // Single-row truncated table attaches inline PARTIAL badge and selects PROCESS (col 1) instead of narrow PORT (col 0)
+        var oneRowPorts = portsTable
+        oneRowPorts.rows = 1
+        let oneRowProj = TableProjector.project(widget: oneRowPorts, availableWidthPt: 520, frame: truncRowsFrame)
+        #expect(oneRowProj.rows.count == 1)
+        #expect(oneRowProj.rows[0].inlineBadge?.text == "PARTIAL")
+        let portCols = oneRowProj.columns
+        let portWidths = TableProjector.resolveColumnPixelWidths(columns: portCols, totalPx: 500, gapPx: 6, scale: 1.0)
+        let chosenPortBadgeCol = TableProjector.inlineBadgeColumnIndex(
+            columns: portCols, colWidths: portWidths, badgeWidthPx: 54, gapPx: 5, minTextPx: 24
+        )
+        #expect(chosenPortBadgeCol == 1)
+
+        // Ultra-narrow table returns nil so renderer falls back to header bar badge
+        let ultraNarrowWidths = TableProjector.resolveColumnPixelWidths(columns: portCols, totalPx: 120, gapPx: 4, scale: 1.0)
+        #expect(TableProjector.inlineBadgeColumnIndex(
+            columns: portCols, colWidths: ultraNarrowWidths, badgeWidthPx: 64, gapPx: 5, minTextPx: 24
+        ) == nil)
+    }
+
+    @Test func atlasPackProjectionAndAnomalyRules() throws {
+        let src = try #require(BuiltInPacks.source(id: "atlas"))
+        let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
+        #expect(pack.requiredGroups.contains(.egressAtlas))
+        #expect(pack.requiredGroups.contains(.devPorts))
+
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                #expect(plan.requiredGroups.contains(.egressAtlas))
+                #expect(plan.resources.ownedRasterBytes <= 24 * 1024 * 1024)
+            }
+        }
+
+        // Atlas widget rejects bindings other than net.egressFlows
+        let badAtlas = """
+        {
+          schemaVersion: 1, id: 'bad-atlas', name: 'Bad Atlas',
+          panels: { p: { widgets: [{ kind: 'atlas', bind: 'net.listeners' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        if case .success = PackCompiler.compile(data: Data(badAtlas.utf8)) {
+            Issue.record("Expected atlas widget binding error")
+        }
+
+        // Hazard widget accepts net.egressState
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'atlas-hz', name: 'Atlas Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'net.egressState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let atlasTable = try #require(pack.panels["egressAtlas"]?.widgets.first { $0.kind == .table })
+        let anomRow = EgressFlowRow(pid: 50, processName: "curl", remoteAddress: "140.82.114.4", remotePort: 4444, transport: .tcp, region: .usEast, latitude: 39.0, longitude: -77.5, flowCount: 1, isAnomalous: true)
+        let normRow = EgressFlowRow(pid: 60, processName: "Safari", remoteAddress: "142.250.190.46", remotePort: 443, transport: .udp, region: .usWest, latitude: 37.4, longitude: -122.1, flowCount: 3, isAnomalous: false)
+        let snap = EgressAtlasSnapshot(
+            flows: [anomRow, normRow], totalFlowCount: 4, uniqueEndpointCount: 2, regionCount: 2, anomalyCount: 1,
+            state: .anomaly, truncated: false, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let frame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, egressAtlas: snap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(frame.resolveMetric(.netEgressState) == .state("ANOMALY"))
+        #expect(frame.resolveMetric(.netEgressFlowCount) == .number(4))
+        #expect(frame.resolveMetric(.netEgressEndpointCount) == .number(2))
+        #expect(frame.resolveMetric(.netEgressRegionCount) == .number(2))
+        #expect(frame.resolveMetric(.netEgressAnomalyCount) == .number(1))
+
+        let proj = TableProjector.project(widget: atlasTable, availableWidthPt: 520, frame: frame)
+        #expect(proj.rows.count == 2)
+        #expect(proj.rows[0].cells[0].text == "curl")
+        #expect(proj.rows[0].cells[2].text == "US-East" && proj.rows[0].cells[2].tone == .critical)
+        #expect(proj.rows[0].cells[3].text == ":4444" && proj.rows[0].highlightTone == .critical)
+        #expect(proj.rows[1].cells[3].text == "U:443" && proj.rows[1].highlightTone == nil)
+
+        // Anomaly triggers hazard chrome on egressAtlas panel
+        let eval = RuleEvaluator()
+        let res = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 1_000) { frame.resolveMetric($0) }
+        #expect(res.perPanel["egressAtlas"]?.chrome == .hazard)
+
+        // Truncated empty scan reports PARTIAL SCAN (not CLEAR)
+        let truncEmptySnap = EgressAtlasSnapshot(
+            flows: [], totalFlowCount: 0, uniqueEndpointCount: 0, regionCount: 0, anomalyCount: 0,
+            state: .partial, truncated: true, status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let truncEmptyFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, egressAtlas: truncEmptySnap),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(truncEmptyFrame.resolveMetric(.netEgressState) == .state("PARTIAL"))
+        let truncEmptyProj = TableProjector.project(widget: atlasTable, availableWidthPt: 520, frame: truncEmptyFrame)
+        #expect(truncEmptyProj.rows.isEmpty && truncEmptyProj.statusTone == .warning)
+        #expect(truncEmptyProj.statusMessage?.contains("PARTIAL SCAN") == true)
     }
 }

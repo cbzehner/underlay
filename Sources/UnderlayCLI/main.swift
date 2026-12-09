@@ -32,6 +32,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.codingAgents) { names.append("codingAgents") }
     if group.contains(.devPulse) { names.append("devPulse") }
     if group.contains(.devPorts) { names.append("devPorts") }
+    if group.contains(.egressAtlas) { names.append("egressAtlas") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
@@ -101,6 +102,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .devContainerMemBytes: .number(1_181_116_006), .devWorktreeCount: .number(4), .devDirtyWorktreeCount: .number(2),
                 .netListenerState: .state("LOCAL"), .netListenerCount: .number(5),
                 .netLanExposedCount: .number(0), .netListenerClients: .number(7),
+                .netEgressState: .state("NOMINAL"), .netEgressFlowCount: .number(12),
+                .netEgressEndpointCount: .number(6), .netEgressRegionCount: .number(3), .netEgressAnomalyCount: .number(0),
             ]
             var i = 1
             while i < options.count {
@@ -131,6 +134,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 for pw in placed.widgets {
                     if let tmpl = pw.widget.template {
                         print("    text: \(tmpl.render { overrides[$0] ?? .unavailable })")
+                    } else if pw.widget.kind == .atlas {
+                        print("    atlas[\(pw.widget.bind.first?.rawValue ?? "net.egressFlows")]: world dot-matrix (\(Int(pw.rect.width))x\(Int(pw.rect.height))pt)")
                     } else if pw.widget.kind == .table, let colID = pw.widget.bind.first?.collectionID {
                         let cols = pw.widget.tableColumns ?? TableProjector.defaultColumns(for: colID, availableWidthPt: pw.rect.width)
                         let desc = cols.map { "\($0.label)(\($0.kind.rawValue))" }.joined(separator: " | ")
@@ -267,13 +272,17 @@ func output(_ snapshot: TelemetrySnapshot) {
             let trunc = lp.truncated ? " partial" : ""
             line += "  Ports \(lp.totalListenerCount) (\(lp.lanExposedCount) LAN)\(trunc)"
         }
+        if let ea = snapshot.egressAtlas, ea.status.freshness == .live || ea.status.freshness == .stale {
+            let trunc = ea.truncated ? " partial" : ""
+            line += "  Atlas \(ea.totalFlowCount) flows (\(ea.uniqueEndpointCount) IPs, \(ea.regionCount) reg, \(ea.state.label))\(trunc)"
+        }
         print(line)
     }
     fflush(stdout)
 }
 let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute]
-let cliWatchCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents, .devPulse, .devPorts]
-let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse, .devPorts]
+let cliWatchCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents, .devPulse, .devPorts, .egressAtlas]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse, .devPorts, .egressAtlas]
 switch mode {
 case .once:
     _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliWatchCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))

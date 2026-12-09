@@ -419,6 +419,7 @@ private enum WidgetNode {
     case segments(CompiledWidget, [CALayer])
     case matrix(CompiledWidget, SurfaceSlot)
     case hazard(CompiledWidget, CALayer)
+    case atlas(CompiledWidget, SurfaceSlot)
 }
 
 private struct PanelNode {
@@ -684,6 +685,12 @@ final class DisplaySurfaceController {
                         hz.contents = ChromeTemplates.shared.image(for: .hazard, color: w.color)
                         disableActions(hz); scrim.addSublayer(hz)
                         nodes.append(.hazard(w, hz))
+                    case .atlas:
+                        let mapPxW = min(520, max(64, Int(wFrame.width.rounded())))
+                        let mapPxH = min(220, max(32, Int(wFrame.height.rounded())))
+                        if let slot = SurfaceSlot(frame: wFrame, pixelWidth: mapPxW, pixelHeight: mapPxH, scale: 1.0) {
+                            scrim.addSublayer(slot.layer); nodes.append(.atlas(w, slot))
+                        }
                     }
                 }
                 panelNodes.append(PanelNode(base: p, scrimLayer: scrim, chromeLayer: chromeLayer, hazardBar: hazardBar, widgets: nodes))
@@ -794,11 +801,20 @@ final class DisplaySurfaceController {
             }.joined(separator: ",")
             return "\($0.status.freshness.rawValue)-\($0.state.rawValue)-\($0.totalListenerCount)-\($0.lanExposedCount)-\($0.totalClientCount)-\($0.truncated)-\(rows)"
         } ?? "none") : ""
+        let atlasSig = requiredGroups.contains(.egressAtlas) ? (frame.snapshot.egressAtlas.map {
+            let rows = $0.flows.map { f in
+                "\(f.processName):\(f.remoteAddress):\(f.remotePort):\(f.transport.rawValue):\(f.region.rawValue):\(f.flowCount):\(f.isAnomalous)"
+            }.joined(separator: ",")
+            let regs = $0.regions.map { r in
+                "\(r.region.rawValue):\(r.flowCount):\(r.anomalyCount)"
+            }.joined(separator: ",")
+            return "\($0.status.freshness.rawValue)-\($0.state.rawValue)-\($0.totalFlowCount)-\($0.uniqueEndpointCount)-\($0.regionCount)-\($0.anomalyCount)-\($0.truncated)-\(regs)-\(rows)"
+        } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
-        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(agentSig)-\(devSig)-\(portsSig)-\(seriesSig)"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(agentSig)-\(devSig)-\(portsSig)-\(atlasSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -954,12 +970,18 @@ final class DisplaySurfaceController {
                         case .netListenerState:
                             let state = frame.netListenerStateLabel
                             layer.isHidden = (state != "EXPOSED")
+                        case .netEgressState:
+                            let state = frame.netEgressStateLabel
+                            layer.isHidden = (state != "ANOMALY")
                         case .memoryPressure, nil:
                             let p = frame.snapshot.memory.pressure
                             layer.isHidden = (p != .warning && p != .critical)
                         default:
                             layer.isHidden = true
                         }
+
+                    case .atlas(let w, let slot):
+                        renderAtlas(widget: w, slot: slot, frame: frame, accentOverride: accentOverride)
                     }
                 }
             }
@@ -1457,6 +1479,7 @@ final class DisplaySurfaceController {
             }
 
             var drawnRows = 0
+            var unplacedHeaderBadge: ProjectedBadge? = nil
             for (idx, row) in projected.rows.prefix(w.rows).enumerated() {
                 let rowTop = bodyTop + idx * rowH
                 if rowTop + atlas.cellH > slot.height { break }
@@ -1468,6 +1491,27 @@ final class DisplaySurfaceController {
                     fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: rowTop, w: slot.width, h: bgH, color: pal.fill)
                     fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: rowTop, w: barW, h: bgH, color: pal.text)
                 }
+                let badgeGap = max(4, Int(5 * s))
+                let badgeColIdx: Int?
+                if let badge = row.inlineBadge {
+                    let badgeW = badge.text.unicodeScalars.count * pillAtlas.cellW + pillPadX * 2
+                    let effectiveWidths = colWidths.enumerated().map { ci, cw -> Int in
+                        let colX = colXs[ci]
+                        let cellX = (ci == 0 && row.highlightTone != nil) ? max(colX, barW + max(3, Int(4 * s))) : colX
+                        return max(1, colX + cw - cellX)
+                    }
+                    let chosen = TableProjector.inlineBadgeColumnIndex(
+                        columns: projected.columns, colWidths: effectiveWidths,
+                        badgeWidthPx: badgeW, gapPx: badgeGap, minTextPx: atlas.cellW * 3
+                    )
+                    badgeColIdx = chosen
+                    if chosen == nil && unplacedHeaderBadge == nil {
+                        unplacedHeaderBadge = badge
+                    }
+                } else {
+                    badgeColIdx = nil
+                }
+
                 for (ci, cell) in row.cells.enumerated() where ci < colWidths.count {
                     let colX = colXs[ci]
                     let colW = colWidths[ci]
@@ -1479,22 +1523,15 @@ final class DisplaySurfaceController {
                         drawPill(text: cell.text, tone: cell.tone, normalInk: normalInk, accent: accent, colX: cellX, colW: effW, align: cell.align, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
                     } else if cell.kind == .meter {
                         drawMeter(cell: cell, normalInk: normalInk, accent: accent, colX: cellX, colW: effW, rowTop: rowTop, rowH: rowH, scale: s, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
-                    } else if ci == 0, let badge = row.inlineBadge {
+                    } else if ci == badgeColIdx, let badge = row.inlineBadge {
                         let badgeW = badge.text.unicodeScalars.count * pillAtlas.cellW + pillPadX * 2
-                        let gap = max(4, Int(5 * s))
-                        if effW >= badgeW + gap + atlas.cellW * 5 {
-                            let nameBudget = effW - badgeW - gap
-                            let clippedName = cell.text.truncated(to: max(1, nameBudget / atlas.cellW))
-                            let ink = row.isMuted ? mutedInk : tonePalette(cell.tone, normalInk: normalInk, accent: accent).text
-                            atlas.drawText(clippedName, x: cellX, y: textY, color: ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-                            let bx = cellX + clippedName.unicodeScalars.count * atlas.cellW + gap
-                            let py = rowTop + max(0, (rowH - pillH) / 2)
-                            drawPill(text: badge.text, tone: badge.tone, normalInk: normalInk, accent: accent, colX: bx, colW: max(1, cellX + effW - bx), align: .leading, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
-                        } else {
-                            let clippedName = cell.text.truncated(to: max(1, effW / atlas.cellW))
-                            let ink = row.isMuted ? mutedInk : tonePalette(cell.tone, normalInk: normalInk, accent: accent).text
-                            atlas.drawText(clippedName, x: cellX, y: textY, color: ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
-                        }
+                        let nameBudget = max(atlas.cellW, effW - badgeW - badgeGap)
+                        let clippedName = cell.text.truncated(to: max(1, nameBudget / atlas.cellW))
+                        let ink = row.isMuted ? mutedInk : tonePalette(cell.tone, normalInk: normalInk, accent: accent).text
+                        atlas.drawText(clippedName, x: cellX, y: textY, color: ink, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
+                        let bx = cellX + clippedName.unicodeScalars.count * atlas.cellW + badgeGap
+                        let py = rowTop + max(0, (rowH - pillH) / 2)
+                        drawPill(text: badge.text, tone: badge.tone, normalInk: normalInk, accent: accent, colX: bx, colW: max(1, cellX + effW - bx), align: .leading, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
                     } else {
                         let clipped = cell.text.truncated(to: max(1, effW / atlas.cellW))
                         let tw = clipped.unicodeScalars.count * atlas.cellW
@@ -1517,7 +1554,200 @@ final class DisplaySurfaceController {
                     let col = tonePalette(projected.statusTone, normalInk: normalInk, accent: accent).text
                     atlas.drawText(footer.truncated(to: max(1, usableW / atlas.cellW)), x: leftPad, y: ty, color: col, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
                 }
+            } else if let hdrBadge = unplacedHeaderBadge {
+                // Ultra-narrow 1-row table fallback: render badge cleanly on the trailing edge of the header bar.
+                let bw = hdrBadge.text.unicodeScalars.count * pillAtlas.cellW + pillPadX * 2
+                let bx = max(leftPad, slot.width - bw - max(2, Int(2 * s)))
+                let hdrPillH = min(divY, pillAtlas.cellH + max(1, Int(s)))
+                drawPill(text: hdrBadge.text, tone: hdrBadge.tone, normalInk: normalInk, accent: accent, colX: bx, colW: min(bw, slot.width - bx), align: .trailing, y: 0, height: hdrPillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
             }
+        }
+    }
+
+    // 72x30 equirectangular world landmass mask (lon -180..+180, lat +78..-60)
+    private static let worldLandMask: [String] = [
+        "..................########..............................................",
+        ".............#############..####..............################..........",
+        "......####################...####........########################.......",
+        "....######################....##.....################################...",
+        ".....######################........###################################..",
+        "........###################........##################################...",
+        ".........################..........#################################....",
+        "..........###############.........#.###############################.....",
+        "...........#############...........################################.....",
+        "............###########............###############################......",
+        ".............#########............###############################.......",
+        "..............######..............##############################........",
+        "...............####...............#############.################........",
+        "................###..............##############..#####..######..........",
+        ".................###.............##############...###....####...........",
+        "...................####...........############....##.....##.#...........",
+        "...................#######........###########............#.##.#.........",
+        "....................########.......#########................####........",
+        "....................#########.......#######..................##.........",
+        ".....................########.......######...................#####......",
+        ".....................#######........######..................#######.....",
+        "......................######.........####...................########....",
+        "......................#####..........####...................########....",
+        "......................####...........###.....................######...#.",
+        "......................###.............................................#.",
+        "......................##................................................",
+        "......................##................................................",
+        ".......................#................................................",
+        "........................................................................",
+        "........................................................................",
+    ]
+
+    private static let worldLandPoints: [(lat: Double, lon: Double)] = {
+        let rows = worldLandMask.count
+        var pts: [(Double, Double)] = []
+        pts.reserveCapacity(700)
+        for (r, line) in worldLandMask.enumerated() {
+            let chars = Array(line)
+            let cols = chars.count
+            let lat = 78.0 - (Double(r) + 0.5) / Double(rows) * 138.0
+            for (c, ch) in chars.enumerated() where ch == "#" {
+                let lon = -180.0 + (Double(c) + 0.5) / Double(cols) * 360.0
+                pts.append((lat, lon))
+            }
+        }
+        return pts
+    }()
+
+    private func renderAtlas(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame, accentOverride: RGBA8?) {
+        let primary = accentOverride ?? w.color
+        let alertColor = w.secondaryColor ?? RGBA8(r: 251, g: 113, b: 133)
+        let homeColor = RGBA8(r: 74, g: 222, b: 128)
+        let atlasSnap = frame.snapshot.egressAtlas
+        let isStale = atlasSnap?.status.freshness == .stale
+
+        // Zero-TCC approximate home anchor from local timezone meridian
+        let tzHours = Double(TimeZone.current.secondsFromGMT()) / 3600.0
+        let homeLon = max(-165.0, min(165.0, tzHours * 15.0))
+        let homeLat: Double = TimeZone.current.identifier.hasPrefix("Australia/") ? -33.8 : 38.0
+
+        slot.drawCGAndPresent { ctx, width, height in
+            let wF = CGFloat(width), hF = CGFloat(height)
+            let padX: CGFloat = 8, padY: CGFloat = 6
+            let mapW = max(1, wF - padX * 2), mapH = max(1, hF - padY * 2)
+
+            func project(lat: Double, lon: Double) -> CGPoint {
+                let clampedLat = min(78.0, max(-60.0, lat))
+                let clampedLon = min(180.0, max(-180.0, lon))
+                let x = padX + CGFloat((clampedLon + 180.0) / 360.0) * mapW
+                let y = padY + CGFloat((clampedLat + 60.0) / 138.0) * mapH
+                return CGPoint(x: x, y: y)
+            }
+
+            // Subtle dark inset canvas + hairline border
+            let bounds = CGRect(x: 0.5, y: 0.5, width: max(1, wF - 1), height: max(1, hF - 1))
+            let bgPath = CGPath(roundedRect: bounds, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.28))
+            ctx.addPath(bgPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.09))
+            ctx.setLineWidth(1)
+            ctx.addPath(bgPath)
+            ctx.strokePath()
+
+            // Latitude graticules (-30, 0, 30, 60) + prime meridian
+            ctx.setLineWidth(0.75)
+            for lat in [-30.0, 0.0, 30.0, 60.0] {
+                let y = project(lat: lat, lon: 0).y.rounded() + 0.5
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: lat == 0 ? 0.11 : 0.05))
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: padX, y: y))
+                ctx.addLine(to: CGPoint(x: wF - padX, y: y))
+                ctx.strokePath()
+            }
+            let pmX = project(lat: 0, lon: 0).x.rounded() + 0.5
+            ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.05))
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: pmX, y: padY))
+            ctx.addLine(to: CGPoint(x: pmX, y: hF - padY))
+            ctx.strokePath()
+
+            // Dot-matrix landmass
+            let dotSize: CGFloat = max(1.5, min(2.5, mapW / 180.0))
+            ctx.setFillColor(CGColor(red: 0.58, green: 0.64, blue: 0.73, alpha: isStale ? 0.16 : 0.28))
+            for pt in Self.worldLandPoints {
+                let p = project(lat: pt.lat, lon: pt.lon)
+                ctx.fill(CGRect(x: p.x - dotSize * 0.5, y: p.y - dotSize * 0.5, width: dotSize, height: dotSize))
+            }
+
+            let homePt = project(lat: homeLat, lon: homeLon)
+
+            // Draw full-scan per-region beacons (pre-aggregated before displayLimit) so map always matches header regionCount
+            if let snap = atlasSnap, snap.status.freshness == .live || snap.status.freshness == .stale {
+                let summaries: [EgressRegionSummary]
+                if !snap.regions.isEmpty {
+                    summaries = snap.regions
+                } else {
+                    var fallback: [EgressRegion: EgressRegionSummary] = [:]
+                    for row in snap.flows {
+                        if var existing = fallback[row.region] {
+                            existing.flowCount += row.flowCount
+                            if row.isAnomalous { existing.anomalyCount += 1 }
+                            fallback[row.region] = existing
+                        } else {
+                            fallback[row.region] = EgressRegionSummary(
+                                region: row.region, latitude: row.latitude, longitude: row.longitude,
+                                flowCount: row.flowCount, anomalyCount: row.isAnomalous ? 1 : 0
+                            )
+                        }
+                    }
+                    summaries = Array(fallback.values)
+                }
+
+                // Draw normal arcs first, anomalous arcs on top
+                let ordered = summaries.sorted { ($0.anomalyCount == 0) && ($1.anomalyCount > 0) }
+                for beacon in ordered {
+                    let isAnomalous = beacon.anomalyCount > 0
+                    let endPt = project(lat: beacon.latitude, lon: beacon.longitude)
+                    let strokeCol = isAnomalous ? alertColor : primary
+                    let alphaScale = isStale ? 0.35 : (isAnomalous ? 0.88 : 0.55)
+
+                    // Quadratic Bezier arc with gentle northward lift
+                    let dx = endPt.x - homePt.x, dy = endPt.y - homePt.y
+                    let dist = hypot(dx, dy)
+                    if dist >= 4 {
+                        let lift = min(38, max(10, dist * 0.24))
+                        let ctrl = CGPoint(x: (homePt.x + endPt.x) * 0.5, y: min(hF - padY, max(homePt.y, endPt.y) + lift))
+                        ctx.setStrokeColor(cgColor(strokeCol, alphaScale: alphaScale))
+                        ctx.setLineWidth(isAnomalous ? 1.6 : 1.1)
+                        ctx.beginPath()
+                        ctx.move(to: homePt)
+                        ctx.addQuadCurve(to: endPt, control: ctrl)
+                        ctx.strokePath()
+                    }
+
+                    // Endpoint beacon halo + core dot
+                    let haloR: CGFloat = isAnomalous ? 6.5 : min(6.0, 3.8 + CGFloat(min(6, beacon.flowCount)) * 0.35)
+                    ctx.setFillColor(cgColor(strokeCol, alphaScale: isStale ? 0.14 : 0.24))
+                    ctx.fillEllipse(in: CGRect(x: endPt.x - haloR, y: endPt.y - haloR, width: haloR * 2, height: haloR * 2))
+                    if isAnomalous && !isStale {
+                        ctx.setStrokeColor(cgColor(alertColor, alphaScale: 0.9))
+                        ctx.setLineWidth(1.2)
+                        ctx.strokeEllipse(in: CGRect(x: endPt.x - haloR, y: endPt.y - haloR, width: haloR * 2, height: haloR * 2))
+                    }
+                    let coreR: CGFloat = isAnomalous ? 2.6 : 2.1
+                    ctx.setFillColor(cgColor(strokeCol, alphaScale: isStale ? 0.45 : 0.98))
+                    ctx.fillEllipse(in: CGRect(x: endPt.x - coreR, y: endPt.y - coreR, width: coreR * 2, height: coreR * 2))
+                }
+
+                // Subtle amber corner indicator if scan was truncated
+                if snap.truncated {
+                    let indRect = CGRect(x: wF - padX - 6, y: hF - padY - 6, width: 5, height: 5)
+                    ctx.setFillColor(CGColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 0.9))
+                    ctx.fillEllipse(in: indRect)
+                }
+            }
+
+            // Home origin beacon
+            ctx.setFillColor(cgColor(homeColor, alphaScale: isStale ? 0.18 : 0.32))
+            ctx.fillEllipse(in: CGRect(x: homePt.x - 5.5, y: homePt.y - 5.5, width: 11, height: 11))
+            ctx.setFillColor(cgColor(homeColor, alphaScale: isStale ? 0.5 : 1.0))
+            ctx.fillEllipse(in: CGRect(x: homePt.x - 2.3, y: homePt.y - 2.3, width: 4.6, height: 4.6))
         }
     }
 }

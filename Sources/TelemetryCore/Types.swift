@@ -15,7 +15,8 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let codingAgents = Self(rawValue: 1 << 9)
     public static let devPulse = Self(rawValue: 1 << 10)
     public static let devPorts = Self(rawValue: 1 << 11)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse, .devPorts]
+    public static let egressAtlas = Self(rawValue: 1 << 12)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse, .devPorts, .egressAtlas]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -515,19 +516,21 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var codingAgents: CodingAgentSnapshot?
     public var devPulse: DevPulseSnapshot?
     public var devPorts: DevPortsSnapshot?
+    public var egressAtlas: EgressAtlasSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
         host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
         power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil, aiQuotas: AIQuotaSnapshot? = nil,
         networkRoute: NetworkRouteSnapshot? = nil, codingAgents: CodingAgentSnapshot? = nil,
-        devPulse: DevPulseSnapshot? = nil, devPorts: DevPortsSnapshot? = nil
+        devPulse: DevPulseSnapshot? = nil, devPorts: DevPortsSnapshot? = nil,
+        egressAtlas: EgressAtlasSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
         self.host = host; self.processes = processes; self.power = power; self.storage = storage
         self.aiQuotas = aiQuotas; self.networkRoute = networkRoute; self.codingAgents = codingAgents
-        self.devPulse = devPulse; self.devPorts = devPorts
+        self.devPulse = devPulse; self.devPorts = devPorts; self.egressAtlas = egressAtlas
     }
 }
 public struct RingBuffer<Element> {

@@ -175,7 +175,7 @@ public enum PackCompiler {
                 case .segments: allowed = [.scalar, .vector]
                 case .matrix: allowed = [.vector]
                 case .arc: allowed = [.scalar]
-                case .table: allowed = [.table]
+                case .table, .atlas: allowed = [.table]
                 case .hazard: allowed = [.state]
                 case .text: allowed = []
                 }
@@ -185,9 +185,12 @@ public enum PackCompiler {
                 guard countOK, bindings.allSatisfy({ allowed.contains($0.kind) }) else {
                     throw PackValidationError("Metric kind mismatch at \(path).bind")
                 }
+                if kind == .atlas && bindings != [.netEgressFlows] {
+                    throw PackValidationError("Atlas widget at \(path).bind only supports 'net.egressFlows'")
+                }
                 if kind == .hazard, let b = bindings.first,
-                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState, .diskHeadroomState, .aiQuotaState, .netLinkState, .procAgentState, .devBuildState, .netListenerState].contains(b) {
-                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', 'power.thermalState', 'disk.headroomState', 'ai.quotaState', 'net.linkState', 'proc.agentState', 'dev.buildState', or 'net.listenerState'")
+                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState, .diskHeadroomState, .aiQuotaState, .netLinkState, .procAgentState, .devBuildState, .netListenerState, .netEgressState].contains(b) {
+                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', 'power.thermalState', 'disk.headroomState', 'ai.quotaState', 'net.linkState', 'proc.agentState', 'dev.buildState', 'net.listenerState', or 'net.egressState'")
                 }
                 if (kind == .dotPlot || kind == .trace) && bindings.count == 2 {
                     guard let u0 = bindings[0].seriesUnit, let u1 = bindings[1].seriesUnit,
@@ -637,6 +640,13 @@ public enum PackCompiler {
                         resources.ownedRasterBytes += stride * mh * 2
                     case .hazard:
                         resources.expandedLayers += 2
+                    case .atlas:
+                        resources.expandedLayers += 1
+                        let aw = min(520, max(64, Int(ceil(max(1, w.width)))))
+                        let ah = min(220, max(32, Int(ceil(max(1, w.height)))))
+                        resources.plotTexels += aw * ah
+                        let aStride = ((aw * 4 + 63) / 64) * 64
+                        resources.ownedRasterBytes += aStride * ah * 2
                     }
 
                     guard resources.expandedLayers <= 1500,

@@ -1590,5 +1590,123 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "atlas",
+            name: "Egress Atlas",
+            description: "Zero-TCC public egress dot-matrix world atlas, offline GeoIP regions, live flow ledger, dev ports, and route",
+            json5: """
+            {
+              // Egress Atlas: Offline GeoIP world dot-matrix map + live public egress flows paired with Route, Dev Ports, and Sentinel
+              schemaVersion: 1,
+              id: 'atlas',
+              name: 'Egress Atlas',
+              description: 'Zero-TCC public egress dot-matrix world atlas, offline GeoIP regions, live flow ledger, dev ports, and route',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                egressAtlas: {
+                  title: 'EGRESS ATLAS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'EGRESS ATLAS · {net.egressState:state}\\t{net.egressFlowCount:int} FLOWS · {net.egressEndpointCount:int} IPS · {net.egressRegionCount:int} REG', color: '$ink', fontSize: 13.5, size: '22pt' },
+                    { kind: 'atlas', bind: 'net.egressFlows', color: '$sky', secondaryColor: '$coral', size: '1.05fr' },
+                    {
+                      kind: 'table', bind: 'net.egressFlows', rows: 6, color: '$ink', secondaryColor: '$sky', fontSize: 11, size: '1fr',
+                      columns: [
+                        { field: 'name', label: 'APP', width: '92pt' },
+                        { field: 'endpoint', label: 'ENDPOINT', width: '1fr' },
+                        { field: 'region', label: 'REGION', kind: 'pill', width: '72pt' },
+                        { field: 'remotePort', label: 'PORT', align: 'trailing', width: '50pt' },
+                      ],
+                    },
+                  ],
+                },
+                route: {
+                  title: 'LINK · VPN · DNS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: '{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\\tVPN {net.tunnelMode:state} ({net.vpnInterface:str})', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'DNS {net.dnsPrimary:str} · DN {network.rxRate:rate} · UP {network.txRate:rate}', color: '$muted', fontSize: 11, size: '16pt' },
+                    { kind: 'trace', bind: ['network.rxHistory', 'network.txHistory'], style: 'mirror', columns: 120, rows: 36, color: '$sky', secondaryColor: '$violet', size: '1fr' },
+                  ],
+                },
+                devPorts: {
+                  title: 'LOCAL DEV PORTS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'LOCAL DEV PORTS · {net.listenerState:state}\\t{net.listenerCount:int} LISTENING · {net.lanExposedCount:int} LAN', color: '$ink', fontSize: 13.5, size: '22pt' },
+                    { kind: 'table', bind: 'net.listeners', rows: 7, color: '$ink', secondaryColor: '$sky', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.sentinel', rows: 7, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$sky',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'ATLAS {net.egressFlowCount:int} ({net.egressState:state})', color: '$sky', fontSize: 11.5, size: '175pt' },
+                    { kind: 'text', text: '{net.egressRegionCount:int} REG · {net.egressAnomalyCount:int} UNUSUAL', color: '$ink', fontSize: 11.5, size: '150pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0} · MEM {memory.usedFraction:pct0}', color: '$green', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.3fr', '1fr'], rows: ['1.2fr', '1fr'],
+                    cells: [
+                      { panel: 'egressAtlas', cell: [0, 0, 1, 1] },
+                      { panel: 'route', cell: [1, 0, 1, 1] },
+                      { panel: 'devPorts', cell: [0, 1, 1, 1] },
+                      { panel: 'sentinel', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.35fr', '1fr', '1fr', '1fr'],
+                    cells: [
+                      { panel: 'egressAtlas', cell: [0, 0, 1, 1] },
+                      { panel: 'route', cell: [0, 1, 1, 1] },
+                      { panel: 'devPorts', cell: [0, 2, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 540, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'egressAtlas', metric: 'net.egressState', op: 'eq', value: 'anomaly', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'devPorts', metric: 'net.listenerState', op: 'eq', value: 'exposed', holdTicks: 0, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'route', metric: 'net.linkState', op: 'eq', value: 'offline', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

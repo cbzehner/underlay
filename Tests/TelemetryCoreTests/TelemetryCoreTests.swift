@@ -1207,5 +1207,145 @@ import Testing
         #expect(found6?.isLanExposed == false)
         #expect(found6?.bindAddress == "127.0.0.1")
         #expect(found6?.isIPv6 == false)
+
+        // Truncated scan with no LAN exposure reports .partial rather than .clear/.local; exposed still wins.
+        let truncEmpty = SocketProbeLogic.buildSnapshot(raw: RawSocketScan(listeners: [], truncated: true), monotonicNs: 2_000)
+        #expect(truncEmpty.state == .partial && truncEmpty.truncated)
+        let truncLocal = SocketProbeLogic.buildSnapshot(
+            raw: RawSocketScan(listeners: [
+                RawListeningSocket(pid: 1, processName: "vite", port: 5173, bindAddress: "127.0.0.1", isLanExposed: false),
+            ], truncated: true),
+            monotonicNs: 2_000
+        )
+        #expect(truncLocal.state == .partial)
+        let truncExposed = SocketProbeLogic.buildSnapshot(
+            raw: RawSocketScan(listeners: [
+                RawListeningSocket(pid: 1, processName: "caddy", port: 8080, bindAddress: "0.0.0.0", isLanExposed: true),
+            ], truncated: true),
+            monotonicNs: 2_000
+        )
+        #expect(truncExposed.state == .exposed)
+    }
+
+    @Test func egressAtlasClassificationGeoIPAndDeduplication() throws {
+        // Static CIDR table must remain strictly sorted and non-overlapping for O(log N) binary search
+        #expect(EgressAtlasProbeLogic.isPrefixTableSortedAndDisjoint)
+
+        // Private / loopback / CGNAT / link-local / doc / multicast IPv4 addresses are excluded
+        for priv in ["0.0.0.0", "10.0.0.1", "127.0.0.1", "100.64.0.1", "100.100.100.100", "169.254.1.1", "172.16.0.1", "192.168.1.1", "198.51.100.1", "224.0.0.1"] {
+            var a = in_addr()
+            #expect(inet_pton(AF_INET, priv, &a) == 1)
+            #expect(EgressAtlasProbeLogic.classifyPublicIPv4(a) == nil)
+        }
+
+        // Public IPv4 GeoIP classification (zero DNS)
+        func checkV4(_ ip: String, _ expected: EgressRegion) {
+            var a = in_addr()
+            #expect(inet_pton(AF_INET, ip, &a) == 1)
+            let res = EgressAtlasProbeLogic.classifyPublicIPv4(a)
+            #expect(res?.address == ip)
+            #expect(res?.region == expected)
+        }
+        checkV4("1.1.1.1", .anycast)
+        checkV4("8.8.8.8", .anycast)
+        checkV4("17.253.144.10", .usWest)
+        checkV4("140.82.114.4", .usEast)
+        checkV4("160.79.104.10", .usEast)
+        checkV4("142.250.190.46", .usWest)
+        checkV4("54.72.10.5", .euWest)
+        checkV4("3.64.10.5", .euCentral)
+        checkV4("52.192.10.5", .apEast)
+        checkV4("177.10.10.10", .saEast)
+        checkV4("41.10.10.10", .africa)
+
+        // IPv6 filtering (loopback, ULA, link-local, doc excluded; mapped IPv4 delegated; global unicast resolved)
+        for priv6 in ["::", "::1", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "2001:db8::1", "::ffff:127.0.0.1", "::ffff:10.0.0.5"] {
+            var a6 = in6_addr()
+            #expect(inet_pton(AF_INET6, priv6, &a6) == 1)
+            #expect(EgressAtlasProbeLogic.classifyPublicIPv6(a6) == nil)
+        }
+        var mappedPub = in6_addr()
+        #expect(inet_pton(AF_INET6, "::ffff:1.1.1.1", &mappedPub) == 1)
+        let mappedRes = EgressAtlasProbeLogic.classifyPublicIPv6(mappedPub)
+        #expect(mappedRes?.address == "1.1.1.1" && mappedRes?.isIPv6 == false && mappedRes?.region == .anycast)
+
+        var cf6 = in6_addr()
+        #expect(inet_pton(AF_INET6, "2606:4700:4700::1111", &cf6) == 1)
+        let cfRes = EgressAtlasProbeLogic.classifyPublicIPv6(cf6)
+        #expect(cfRes?.isIPv6 == true && cfRes?.region == .anycast)
+
+        var eu6 = in6_addr()
+        #expect(inet_pton(AF_INET6, "2a00:1450:4001::1", &eu6) == 1)
+        #expect(EgressAtlasProbeLogic.classifyPublicIPv6(eu6)?.region == .euCentral)
+
+        // Port anomaly rules: standard TCP & high UDP (QUIC/WireGuard) are nominal; non-standard TCP & odd low UDP flag anomaly
+        #expect(!EgressAtlasProbeLogic.isUnusualPort(port: 443, transport: .tcp))
+        #expect(!EgressAtlasProbeLogic.isUnusualPort(port: 22, transport: .tcp))
+        #expect(EgressAtlasProbeLogic.isUnusualPort(port: 4444, transport: .tcp))
+        #expect(!EgressAtlasProbeLogic.isUnusualPort(port: 443, transport: .udp))
+        #expect(!EgressAtlasProbeLogic.isUnusualPort(port: 41641, transport: .udp))
+        #expect(EgressAtlasProbeLogic.isUnusualPort(port: 69, transport: .udp))
+
+        // Snapshot deduplication, sorting (anomaly first, then flowCount desc), and state logic
+        let raw = RawSocketScan(egressFlows: [
+            RawEgressFlow(pid: 100, processName: "Safari", remoteAddress: "142.250.190.46", remotePort: 443, transport: .tcp, region: .usWest),
+            RawEgressFlow(pid: 101, processName: "Safari", remoteAddress: "142.250.190.46", remotePort: 443, transport: .tcp, region: .usWest),
+            RawEgressFlow(pid: 200, processName: "curl", remoteAddress: "140.82.114.4", remotePort: 4444, transport: .tcp, region: .usEast),
+            RawEgressFlow(pid: 300, processName: "tailscaled", remoteAddress: "54.72.10.5", remotePort: 41641, transport: .udp, region: .euWest),
+        ], inspectedProcessCount: 3, truncated: false)
+        let snap = EgressAtlasProbeLogic.buildSnapshot(raw: raw, monotonicNs: 5_000)
+        #expect(snap.state == .anomaly)
+        #expect(snap.totalFlowCount == 4)
+        #expect(snap.uniqueEndpointCount == 3)
+        #expect(snap.regionCount == 3)
+        #expect(snap.anomalyCount == 1)
+        #expect(snap.flows.count == 3)
+        #expect(snap.flows[0].processName == "curl" && snap.flows[0].isAnomalous)
+        #expect(snap.flows[1].processName == "Safari" && snap.flows[1].flowCount == 2 && !snap.flows[1].isAnomalous)
+
+        // Truncated scan with no anomaly reports .partial (not .clear / .nominal)
+        let truncEmpty = EgressAtlasProbeLogic.buildSnapshot(raw: RawSocketScan(egressFlows: [], truncated: true), monotonicNs: 6_000)
+        #expect(truncEmpty.state == .partial && truncEmpty.truncated)
+
+        // NAT64 64:ff9b::/96 delegates to public IPv4 lookup
+        var nat64 = in6_addr()
+        #expect(inet_pton(AF_INET6, "64:ff9b::1.1.1.1", &nat64) == 1)
+        let nat64Res = EgressAtlasProbeLogic.classifyPublicIPv6(nat64)
+        #expect(nat64Res?.address == "1.1.1.1" && nat64Res?.isIPv6 == false && nat64Res?.region == .anycast)
+
+        // Accepted inbound TCP client (remote ephemeral port 53000 on local listening port 8080) is excluded,
+        // while an outbound TCP connection to remote port 53000 from an ephemeral local port is retained and flagged.
+        let inboundFlow = RawEgressFlow(pid: 400, processName: "caddy", remoteAddress: "140.82.114.4", remotePort: 53000, transport: .tcp, region: .usEast)
+        let outboundFlow = RawEgressFlow(pid: 400, processName: "caddy", remoteAddress: "140.82.114.4", remotePort: 53000, transport: .tcp, region: .usEast)
+        let filtered = SocketProbeLogic.filterAcceptedInboundTCP(
+            candidates: [(localPort: 8080, flow: inboundFlow), (localPort: 54123, flow: outboundFlow)],
+            listeningPorts: [8080]
+        )
+        #expect(filtered.count == 1)
+        let inboundOnlySnap = EgressAtlasProbeLogic.buildSnapshot(
+            raw: RawSocketScan(egressFlows: SocketProbeLogic.filterAcceptedInboundTCP(
+                candidates: [(localPort: 8080, flow: inboundFlow)],
+                listeningPorts: [8080]
+            )),
+            monotonicNs: 7_000
+        )
+        #expect(inboundOnlySnap.state == .clear && inboundOnlySnap.anomalyCount == 0)
+        let outboundSnap = EgressAtlasProbeLogic.buildSnapshot(raw: RawSocketScan(egressFlows: filtered), monotonicNs: 7_000)
+        #expect(outboundSnap.state == .anomaly && outboundSnap.anomalyCount == 1)
+
+        // Full-scan region summaries include regions beyond the 16-row table displayLimit
+        var manyFlows: [RawEgressFlow] = []
+        for idx in 1...16 {
+            for _ in 0..<2 {
+                manyFlows.append(RawEgressFlow(pid: 500, processName: "app\(idx)", remoteAddress: "142.250.190.\(idx)", remotePort: 443, transport: .tcp, region: .usWest))
+            }
+        }
+        manyFlows.append(RawEgressFlow(pid: 600, processName: "zz-sync", remoteAddress: "3.64.10.5", remotePort: 443, transport: .tcp, region: .euCentral))
+        let cappedSnap = EgressAtlasProbeLogic.buildSnapshot(raw: RawSocketScan(egressFlows: manyFlows), displayLimit: 16, monotonicNs: 8_000)
+        #expect(cappedSnap.flows.count == 16)
+        #expect(cappedSnap.regionCount == 2)
+        #expect(cappedSnap.regions.count == 2)
+        #expect(cappedSnap.regions.first { $0.region == .usWest }?.flowCount == 32)
+        #expect(cappedSnap.regions.first { $0.region == .euCentral }?.flowCount == 1)
     }
 }
