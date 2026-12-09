@@ -1,82 +1,129 @@
 # Underlay
 
-Underlay is a native macOS (`arm64`, macOS 14+) live desktop telemetry app. It sits above the macOS wallpaper and below Finder desktop icons, showing CPU, memory pressure, and primary-interface network telemetry with low memory and battery overhead.
+Underlay is a native macOS (`arm64`, macOS 14+) desktop telemetry overlay. It sits above your wallpaper and below Finder desktop icons, showing live system, network, dev, and coding-agent metrics without hogging memory or battery.
 
-## Architecture
+It is written in pure Swift and AppKit (no SwiftUI, no Electron, no root helper, and zero TCC permission prompts). Resident memory stays under ~20 MiB in single-display use (see [docs/phase1-benchmark.md](docs/phase1-benchmark.md) for 3-display prototype measurements), and sampling pauses automatically when windows cover the desktop, when the screen locks, or when Low Power Mode turns on.
 
-- **`TelemetryCore`** (`Sources/TelemetryCore/`): Pure synchronous state machine (`sample(at:wallUnixSeconds:capabilities:isOnBattery:)`) backed by Darwin, Mach, SystemConfiguration, IOKit, and hardened local feed probes. It samples host CPU ticks (`host_processor_info`), memory stats (`host_statistics64` with runtime `vm_kernel_page_size`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`), 64-bit primary-interface network counters (`NET_RT_IFLIST2`), uptime (`kern.boottime`), processes (`proc_pid_rusage` with `pkgWakeupsPerSec`, per-process disk I/O, two-lane runaway detection, user-UID coding agent and build-toolchain detection via `KERN_PROCARGS2` argv-only decoding and kernel-only `PROC_PIDVNODEPATHINFO` worktree labels, and freshness/coverage status), power (`IOPSCopyPowerSourcesInfo`, `AppleSmartBattery`, `ProcessInfo.thermalState`, `IOPMCopyAssertionsByProcess`, and freshness status), storage (physical `IOBlockStorageDriver` counters, startup Data volume `statfs`, and cadenced `volumeAvailableCapacityForImportantUsage` purgeable estimates), network route/VPN/DNS (`SCDynamicStore`, `SCNetworkInterfaceCopyAll`, `getifaddrs`, and `NET_RT_IFLIST2` with zero CoreWLAN, zero reverse DNS, and zero outgoing pings), local user-UID TCP listener and public IPv4/IPv6 egress flow inspection (`PROC_PIDLISTFDS`/`PROC_PIDFDSOCKETINFO` with bundled offline CIDR GeoIP lookup and zero reverse DNS), and hardened local JSON feeds (`~/.config/underlay/feeds/ai-quotas.json`, optional `net-rtt.json`, and optional `dev-pulse.json`, enforcing owner-only `0700`-or-stricter directory mode, `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `<= 64 KiB`, owner UID, and single hardlink). Zero timers, zero AppKit, zero TCC permissions.
-- **`UnderlayRuntime`** (`Sources/UnderlayRuntime/`): Plain-text config parser (`~/.config/underlay/config`), declarative JSON5 Pack Engine (`PackModel`, `PanelModules`, `PackCompiler`, `PackStore`, `RuleEvaluator`, `TelemetryProjection`), 10 built-in packs (3 dense curated cockpits: `workstation`, `netwatch`, `vitals`, plus 7 signature theme packs: `ricer`, `visor`, `arena`, `reactor`, `noir`, `deck`, `flight`), reusable panel modules (`module: 'agents' | 'aiQuotas' | ...`), `collapseWhenUnavailable` dynamic layout redistribution, aggregate multi-display raster budgets, and deterministic power/occlusion cadence policy.
-- **`Underlay`** (`Sources/UnderlayApp/`): Pure AppKit menu-bar app (`NSStatusItem` + `NSMenu`, no SwiftUI) rendering compiled packs through 1 layer-hosted desktop `NSWindow` per display, backing-free `CALayer` chrome + `64×64` 9-slice templates, antialiased `1x` `CGContext`/`IOSurface` plots (including signed Watts and mirrored network/disk waveforms) with Y-axis gutters, `1x` dot-matrix world egress atlas canvases, bounded radial `CAShapeLayer` arcs, single-surface core matrices, shared `GlyphAtlas` text and typed pill-badge/meter-bar tables (`proc.sentinel`, `proc.topWakeups`, `proc.topDisk`, `proc.runaways`, `proc.topCpu`, `proc.topMem`, `power.sleepAssertions`, `ai.quotas`, `proc.agents`, `dev.builds`, `net.listeners`, `net.egressFlows`), and an optional "Needs Attention" menu section with confirmed, PID-start-time-verified `SIGTERM` actions for user-owned runaway processes.
-- **`underlay-cli`** (`Sources/UnderlayCLI/`): Headless CLI for live telemetry (`--once`, `--watch`, `--bench`, `--json`) and pack authoring (`metrics`, `list-packs`, `validate-pack`, `simulate`).
-- **Phase 1 hardware spike** (`spike/`): Benchmark suite and results in [docs/phase1-benchmark.md](docs/phase1-benchmark.md).
+![Workstation view with Terminal theme](docs/screenshots/workstation-terminal.png)
 
-See [docs/architecture.md](docs/architecture.md) for the full engineering contract.
+## Views and themes
 
-## Quick start
+Underlay separates **what data you see** (views) from **how it looks** (themes). Pick any view per display, then switch themes from the menu bar without changing your layout.
 
-Run the full check suite (Python spike and packaging tests, Swift Testing suites, and spike smoke build):
+**Built-in views:**
+
+- **Workstation** (default) - Coding agents, auto-collapsing AI quotas, local dev ports, egress geo atlas, link/VPN route, CPU, memory and APFS space, runaway sentinel, and active build pulse.
+- **NetWatch** - Full-height egress geo atlas, link/VPN/DNS route, local dev ports, and runaway sentinel.
+- **System Vitals** - CPU and per-core matrix, memory and APFS space, signed battery/system Watts and thermals, NVMe I/O, runaway sentinel, and active sleep locks.
+- **Overview** - Clean 4-panel essentials: CPU, memory and APFS, link and network I/O, and runaway sentinel.
+
+**Built-in themes:**
+
+`Terminal`, `Blade Runner`, `Quake`, `Spartan Visor`, `Arc Reactor`, `Noir CRT`, `LCARS Deck`, and `Flight Deck`.
+
+| Blade Runner (Workstation) | Quake (Workstation) |
+| --- | --- |
+| ![Blade Runner theme](docs/screenshots/workstation-bladerunner.png) | ![Quake theme](docs/screenshots/workstation-quake.png) |
+
+| Spartan Visor (NetWatch) | Flight Deck (System Vitals) |
+| --- | --- |
+| ![Spartan Visor theme](docs/screenshots/netwatch-spartan.png) | ![Flight Deck theme](docs/screenshots/vitals-flight.png) |
+
+Every view also includes a **Compact** strip mode (small corner bar) and adapts to portrait displays.
+
+## What it monitors (zero TCC, zero root)
+
+- **CPU and memory:** Host CPU ticks, Apple Silicon P/E cluster traces, per-core bars, macOS memory pressure (`kern.memorystatus_vm_pressure_level`), and swap usage.
+- **Processes and runaway sentinel:** `proc_pid_rusage` scanning with CPU, memory, idle wakeups/s, per-process disk I/O, and runaway/orphan flagging. Includes optional confirmed `SIGTERM` actions in the menu bar for your own processes.
+- **Coding agents and builds:** Detects running `claude`, `codex`, `agy`, `pi`, `opencode`, `aider`, `cursor-agent`, and local compilers (`swift-frontend`, `cargo`, `tsc`, `vite`, etc.) using bounded `KERN_PROCARGS2` argv decoding (never reading `envp`) and kernel-cached `cwd` labels.
+- **Local dev ports and egress atlas:** Lists your listening TCP ports (flagging wildcard/LAN binds first) and maps active public egress flows onto an offline dot-matrix world map using a bundled CIDR table. Zero reverse DNS, zero outgoing pings.
+- **Power, thermals, and storage:** Signed battery/system Watts from `AppleSmartBattery`, `ProcessInfo.thermalState`, active sleep assertions, physical NVMe throughput/IOPS, and APFS free vs. purgeable headroom.
+- **Optional local JSON feeds:** Reads `~/.config/underlay/feeds/` for AI quotas (`ai-quotas.json`), RTT (`net-rtt.json`), and container/worktree counts (`dev-pulse.json`). If `ai-quotas.json` is missing, the AI Quotas panel collapses automatically and neighboring panels reclaim the space.
+
+## Build and run
+
+Requires Apple Silicon macOS 14+ and Swift (Xcode Command Line Tools).
+
+Run the desktop app directly:
+
+```sh
+swift run Underlay
+```
+
+Build a local ad-hoc signed `.app` bundle in `dist/Underlay.app`:
+
+```sh
+./scripts/package-release.sh --local --no-dmg
+open dist/Underlay.app
+```
+
+Use the headless CLI to inspect telemetry or validate custom packs:
+
+```sh
+swift run underlay-cli --once
+swift run underlay-cli list-packs
+swift run underlay-cli list-themes
+swift run underlay-cli validate-pack builtin:workstation --theme bladerunner --all-aspects
+swift run underlay-cli simulate builtin:workstation --theme quake cpu.total=0.92 memory.pressure=critical
+```
+
+Run the test suite (via `devenv` if installed, or `swift test` directly):
 
 ```sh
 devenv test
 ```
 
-Run the headless CLI or validate/simulate packs:
-
-```sh
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli --once
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli list-packs
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli validate-pack builtin:workstation --all-aspects
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run underlay-cli simulate builtin:flight cpu.total=0.92 memory.pressure=critical
-```
-
-Launch the menu-bar desktop app:
-
-```sh
-env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift run Underlay
-```
-
-Run the Phase 1 hardware benchmark across attached displays:
-
-```sh
-python3 spike/bench.py
-```
-
 ## Configuration
 
-Underlay selects its config path in this order: `--config <path>`, `UNDERLAY_CONFIG`, `$XDG_CONFIG_HOME/underlay/config`, then `~/.config/underlay/config`. It reloads automatically on atomic editor saves. Menu-bar changes write back to the same file using the canonical serializer (comments and unknown keys are not preserved).
+Underlay reads `~/.config/underlay/config` (or `--config <path>`, `UNDERLAY_CONFIG`, `$XDG_CONFIG_HOME/underlay/config`) and reloads on atomic saves. Menu-bar changes write back to the same file.
 
 ```ini
 interval_ac_ms = 2000
 interval_battery_ms = 3000
 pause_on_low_power = true
 hide_in_screen_capture = false
-display.built-in = ricer:full
-display.external = ricer:full
-# Optional per-display override (takes precedence over built-in/external; written by menu-bar selection):
-# display.<DISPLAY-UUID> = visor:full
+ai_quotas_display = used
+theme = terminal
+display.built-in = workstation:full
+display.external = workstation:full
+# Optional per-display override (written by menu-bar selection):
+# display.<DISPLAY-UUID> = netwatch:full
 ```
 
-Custom JSON5 packs live in `~/.config/underlay/packs/` (hot-reloaded on atomic save; use **Duplicate & Edit Current Pack…** from the menu bar to clone any built-in pack). Panels can declare `module: 'agents' | 'aiQuotas' | 'devPorts' | 'devPulse' | 'egressAtlas' | 'route' | 'cpu' | 'memoryDisk' | 'power' | 'storageIo' | 'sentinel' | 'sleepLocks'` to reuse curated widgets that inherit your pack's color tokens, and optional feed panels can set `collapseWhenUnavailable: 'ai.quotaState'` so neighboring panels reclaim vertical space when a feed file is absent. Legacy `layout.*` keys (`horizon`, `canvas`, `off`) are automatically migrated on load.
+Set `ai_quotas_display = remaining` (or toggle **Settings -> Show AI Quotas as Remaining (% Left)** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
 
-Local JSON feeds (`ai-quotas.json`, optional `net-rtt.json`, and optional `dev-pulse.json`) live in `~/.config/underlay/feeds/` (or `UNDERLAY_FEEDS_DIR`). Underlay refuses to read feeds unless the directory is owner-only with zero group/other permission bits (e.g. `chmod 700`) and each feed is a non-symlink, single-link, non-group/world-writable regular file of at most 64 KiB. Producers should write to a temporary file in the same directory and `rename` it atomically.
+### Custom views (JSON5 packs)
 
-Minimal `ai-quotas.json` schema (`schemaVersion: 1`, timestamps in Unix seconds, `ttlSeconds` 10..86400 default 300, up to 16 providers; `status` accepts `ok|degraded|exhausted|relogin|error`; elapsed pace is taken from `elapsedFraction` or derived from `windowSeconds` + `resetAt`):
+Drop `.json5` files into `~/.config/underlay/packs/` or click **Customize -> Duplicate & Edit Current View...** in the menu bar. Underlay hot-reloads on save and keeps the last known good pack if an edit fails validation.
+
+Panels can reuse built-in modules (`agents`, `aiQuotas`, `devPorts`, `devPulse`, `egressAtlas`, `route`, `cpu`, `memoryDisk`, `power`, `storageIo`, `sentinel`, `sleepLocks`). Custom packs keep any tokens or chrome styles you define locally and inherit omitted tokens and default chrome from the active theme.
+
+### Optional local feeds
+
+Underlay never stores API keys or makes network requests. To populate optional panels, write JSON files atomically (temp file in the same directory, then `rename`) into `~/.config/underlay/feeds/` (or `UNDERLAY_FEEDS_DIR`).
+
+Underlay enforces strict file checks before reading any feed:
+- Feeds directory must be owner-only (`chmod 700`) and not a symlink.
+- Each feed file must be a non-group/world-writable regular file (for example `chmod 600`), owned by you, single hardlink, non-symlink, and at most 64 KiB.
+
+**`ai-quotas.json`** (`schemaVersion: 1`, `ttlSeconds` 10..86400, up to 16 providers):
 
 ```json
 {
   "schemaVersion": 1,
   "generatedAt": 1765240000,
-  "ttlSeconds": 300,
-  "todayCostUsd": 7.85,
-  "todayTokens": 4100000,
-  "cacheHitFraction": 0.82,
+  "ttlSeconds": 900,
+  "todayCostUsd": 3.42,
+  "todayTokens": 4600000,
+  "cacheHitFraction": 0.94,
   "providers": [
     {
-      "name": "Claude Max",
+      "id": "claude-work",
+      "name": "Claude* studio.dev",
       "window": "5h",
-      "usedFraction": 0.72,
+      "usedFraction": 0.28,
       "windowSeconds": 18000,
-      "weeklyUsedFraction": 0.38,
+      "weeklyUsedFraction": 0.34,
       "resetAt": 1765248400,
       "status": "ok"
     }
@@ -84,7 +131,7 @@ Minimal `ai-quotas.json` schema (`schemaVersion: 1`, timestamps in Unix seconds,
 }
 ```
 
-Minimal optional `net-rtt.json` schema (`schemaVersion: 1`, `generatedAt` in Unix seconds, `rttMs` in `0..60000`, optional `ttlSeconds` `5..86400` default `60`, `jitterMs`, `lossFraction` `0..1`, `target`):
+**`net-rtt.json`** (optional ping/jitter/loss for Link & Route):
 
 ```json
 {
@@ -92,13 +139,13 @@ Minimal optional `net-rtt.json` schema (`schemaVersion: 1`, `generatedAt` in Uni
   "generatedAt": 1765240000,
   "ttlSeconds": 60,
   "target": "1.1.1.1",
-  "rttMs": 14.2,
-  "jitterMs": 1.8,
+  "rttMs": 12.4,
+  "jitterMs": 1.6,
   "lossFraction": 0.0
 }
 ```
 
-Minimal optional `dev-pulse.json` schema (`schemaVersion: 1`, `generatedAt` in Unix seconds, optional `ttlSeconds` `10..86400` default `120`, `containerRuntime`, `runningContainers`, `containerMemBytes`, `worktreeCount`, `dirtyWorktreeCount`):
+**`dev-pulse.json`** (optional container and git worktree counts):
 
 ```json
 {
@@ -107,20 +154,26 @@ Minimal optional `dev-pulse.json` schema (`schemaVersion: 1`, `generatedAt` in U
   "ttlSeconds": 120,
   "containerRuntime": "OrbStack",
   "runningContainers": 3,
-  "containerMemBytes": 1181116006,
+  "containerMemBytes": 1180000000,
   "worktreeCount": 4,
-  "dirtyWorktreeCount": 2
+  "dirtyWorktreeCount": 1
 }
 ```
 
-## Packaging
+## Architecture and limits
 
-Run `./scripts/package-release.sh --local` to build an ad-hoc signed `dist/Underlay.app`, a DMG, and a local Homebrew cask (`dist/underlay.rb`). Run `./scripts/package-release.sh --release` for Developer ID signing and notarization using the Apple release variables in `secretspec.toml`. Sparkle 2 appcast signing is not yet automated; `SPARKLE_FEED_URL` and `SPARKLE_PUBLIC_ED_KEY` populate `Info.plist` when set, and appcast signing requires `sign_update` with `SPARKLE_EDDSA_PRIVATE_KEY`.
+- **`TelemetryCore`** (`Sources/TelemetryCore/`): Pure synchronous sampling state machine backed by Darwin, Mach, IOKit, and SystemConfiguration. No timers, no AppKit, no UI state.
+- **`UnderlayRuntime`** (`Sources/UnderlayRuntime/`): Config, JSON5 pack compiler, theme overrides, rule evaluator, table projector, and power/cadence policy.
+- **`Underlay`** (`Sources/UnderlayApp/`): Pure AppKit menu-bar app using layer-hosted desktop windows, `IOSurface` double-buffered `CGContext` plots, and a shared `GlyphAtlas`.
+- **`underlay-cli`** (`Sources/UnderlayCLI/`): Headless CLI for sampling, benchmarks, and pack validation.
 
-## Domains to register
+See [docs/architecture.md](docs/architecture.md) and [docs/phase1-benchmark.md](docs/phase1-benchmark.md) for the memory budgets and Phase 1 hardware benchmarks.
 
-Available as of 2026-12-07 (checked via `tldx`):
-- `underlay.app`
-- `underlay.sh`
-- `underlay.top`
-- `underlay.tools`
+Real limits worth knowing up front:
+- Apple Silicon (`arm64`) and macOS 14+ only.
+- **Exclude from Screen Capture** uses `NSWindow.SharingType.none`, which is best-effort on macOS. Use **Hide Underlay** (`⌘H`) if you need desktop panels completely gone during a screen share.
+- Signed/notarized `.dmg` and Homebrew cask packaging scripts live in `scripts/package-release.sh` and `packaging/`; local builds are ad-hoc signed.
+
+## License
+
+[MIT](LICENSE)

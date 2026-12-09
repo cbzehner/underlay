@@ -486,6 +486,18 @@ public func formatDuration(_ value: Double) -> String {
     return value > 0 ? "<1m" : "0m"
 }
 
+/// Compact countdown for multi-day resets: switches to `Xd Yh` when `> 24h` so
+/// narrow table columns never clip `152h 23m`, while keeping minute precision up to 24h.
+public func formatResetDuration(_ value: Double) -> String {
+    guard value.isFinite, value >= 0, value < 1e12 else { return "--" }
+    let totalMin = Int((value / 60.0).rounded())
+    if totalMin > 24 * 60 {
+        let totalHours = Int((value / 3_600.0).rounded())
+        return "\(totalHours / 24)d \(totalHours % 24)h"
+    }
+    return formatDuration(value)
+}
+
 public func formatUptime(_ value: Double) -> String {
     guard value.isFinite, value >= 0, value < 1e12 else { return "--" }
     let s = Int(value)

@@ -81,13 +81,17 @@ public enum PackCompiler {
         return data
     }
 
-    public static func compile(data: Data) -> Result<CompiledPack, PackValidationError> {
-        do { return .success(try parse(data)) }
+    public static func compile(
+        data: Data,
+        theme: PackTheme? = nil,
+        overrideExistingTokens: Bool = true
+    ) -> Result<CompiledPack, PackValidationError> {
+        do { return .success(try parse(data, theme: theme, overrideExistingTokens: overrideExistingTokens)) }
         catch let e as PackValidationError { return .failure(e) }
         catch { return .failure(PackValidationError(error.localizedDescription)) }
     }
 
-    private static func parse(_ data: Data) throws -> CompiledPack {
+    private static func parse(_ data: Data, theme: PackTheme?, overrideExistingTokens: Bool) throws -> CompiledPack {
         guard data.count <= maxFileBytes else { throw PackValidationError("Pack exceeds file size limit") }
         let raw = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed])
 
@@ -166,8 +170,13 @@ public enum PackCompiler {
         guard root["tokens"] == nil || root["tokens"] is [String: Any] else {
             throw PackValidationError("tokens must be an object")
         }
-        let rawTokens = root["tokens"] as? [String: Any] ?? [:]
+        var rawTokens = root["tokens"] as? [String: Any] ?? [:]
         guard rawTokens.count <= 64 else { throw PackValidationError("Too many tokens (max 64)") }
+        if let theme {
+            for (k, v) in theme.tokens where overrideExistingTokens || rawTokens[k] == nil {
+                rawTokens[k] = v
+            }
+        }
         func color(_ x: Any?, _ path: String, default fallback: String) throws -> RGBA8 {
             var s = try string(x ?? fallback, path)
             if s.hasPrefix("$") {
@@ -421,10 +430,12 @@ public enum PackCompiler {
             }
             let inset = try number(d["inset"], p + ".inset", default: panelModule != nil ? 12 : 10)
             let gap = try number(d["gap"], p + ".gap", default: 6)
-            let radius = try number(d["cornerRadius"], p + ".cornerRadius", default: panelModule != nil ? 6 : 5)
+            let defaultRadius = theme?.cornerRadius ?? (panelModule != nil ? 6 : 5)
+            let radius = try number(d["cornerRadius"], p + ".cornerRadius", default: defaultRadius)
             guard inset >= 0, gap >= 0, radius >= 0 else { throw PackValidationError("Negative geometry in \(p)") }
             let defaultScrim = (panelModule != nil && resolvedTokens["bg"] != nil) ? "$bg" : "#0e1014b8"
             let defaultBorder = (panelModule != nil && resolvedTokens["hairline"] != nil) ? "$hairline" : "#ffffff33"
+            let defaultChrome = theme?.chrome ?? .box
             let defaultStack: StackAxis = panelModule.map { PanelModuleLibrary.defaultStack(for: $0, compact: modCompact) } ?? .v
             let resolvedTitle: String?
             if let rawTitle = d["title"] {
@@ -435,7 +446,7 @@ public enum PackCompiler {
             panels[key] = CompiledPanel(
                 id: key,
                 title: resolvedTitle,
-                chrome: try enumValue(d["chrome"], p + ".chrome", ChromeStyle.self, default: .box),
+                chrome: try enumValue(d["chrome"], p + ".chrome", ChromeStyle.self, default: defaultChrome),
                 scrim: try color(d["scrim"], p + ".scrim", default: defaultScrim),
                 border: try color(d["border"], p + ".border", default: defaultBorder),
                 accent: panelAccent,

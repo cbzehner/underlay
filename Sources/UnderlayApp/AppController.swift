@@ -8,10 +8,12 @@ import UnderlayRuntime
 struct CLIOptions {
     var configURL = UnderlayConfig.defaultConfigURL()
     var assignmentOverride: DisplayAssignment?
+    var themeOverride: PackThemeID?
+    var demoScreenshotPath: String?
     var duration: Double?
     var json = false
     static let help = """
-    Usage: Underlay [--config PATH] [--pack ID] [--mode full|compact] [--layout off|horizon|canvas] [--duration-s SECONDS] [--json] [--help]
+    Usage: Underlay [--config PATH] [--pack ID] [--theme ID] [--mode full|compact] [--layout off|horizon|canvas] [--duration-s SECONDS] [--demo-screenshot PATH] [--json] [--help]
     """
     init(arguments: [String]) {
         var packID: String?
@@ -21,7 +23,7 @@ struct CLIOptions {
             let argument = arguments[index]
             switch argument {
             case "--json": json = true
-            case "--config", "--layout", "--pack", "--mode", "--duration-s":
+            case "--config", "--layout", "--pack", "--theme", "--mode", "--duration-s", "--demo-screenshot":
                 guard index + 1 < arguments.count else { fputs("Missing value for \(argument)\n", stderr); exit(2) }
                 index += 1
                 let value = arguments[index]
@@ -31,9 +33,14 @@ struct CLIOptions {
                     guard let parsed = DisplayAssignment.parse(value) else { fputs("Invalid layout\n", stderr); exit(2) }
                     assignmentOverride = parsed
                 case "--pack": packID = value.lowercased()
+                case "--theme":
+                    guard let parsed = PackThemeID.parse(value) else { fputs("Invalid theme\n", stderr); exit(2) }
+                    themeOverride = parsed
                 case "--mode":
                     guard let parsed = PackMode(rawValue: value.lowercased()) else { fputs("Invalid mode\n", stderr); exit(2) }
                     packMode = parsed
+                case "--demo-screenshot":
+                    demoScreenshotPath = (value as NSString).expandingTildeInPath
                 default:
                     guard let parsed = Double(value), parsed.isFinite, parsed >= 0 else { fputs("Invalid duration\n", stderr); exit(2) }
                     duration = parsed
@@ -45,7 +52,7 @@ struct CLIOptions {
         if let packID {
             assignmentOverride = .pack(id: packID, mode: packMode ?? .full)
         } else if let packMode {
-            assignmentOverride = .pack(id: "ricer", mode: packMode)
+            assignmentOverride = .pack(id: BuiltInPacks.defaultID, mode: packMode)
         }
     }
 }
@@ -55,6 +62,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let configURL: URL
     var config: UnderlayConfig
     var assignmentOverride: DisplayAssignment?
+    var themeOverride: PackThemeID?
     var state = RuntimeState()
     let tickQueue = DispatchQueue(label: "com.cbzehner.underlay.tick", qos: .utility)
     let engine: TelemetryEngine
@@ -105,10 +113,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.options = options
         self.configURL = options.configURL
         self.assignmentOverride = options.assignmentOverride
+        self.themeOverride = options.themeOverride
         let loaded = UnderlayConfig.load(from: options.configURL)
         self.config = loaded
+        let initialTheme = PackTheme.theme(for: options.themeOverride ?? loaded.theme)
         let packsDir = UnderlayConfig.defaultPacksDirectoryURL(configURL: options.configURL)
-        let store = PackStore(packsDirectory: packsDir, sentinelDirectory: options.configURL.deletingLastPathComponent())
+        let store = PackStore(packsDirectory: packsDir, sentinelDirectory: options.configURL.deletingLastPathComponent(), theme: initialTheme)
         self.packStore = store
         if store.hadUncleanUserPackBoot() {
             self.bootFallbackTriggered = true
@@ -156,8 +166,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     || next.externalAssignment != self.config.externalAssignment
                     || next.displayAssignments != self.config.displayAssignments
                     || next.hideInScreenCapture != self.config.hideInScreenCapture
+                    || next.theme != self.config.theme
+                let needsRepaint = next.aiQuotasDisplay != self.config.aiQuotasDisplay
                 self.config = next
-                if needsRebuild { self.rebuildDisplays() } else { self.reschedule() }
+                let targetTheme = PackTheme.theme(for: self.themeOverride ?? next.theme)
+                if self.packStore.activeTheme != targetTheme {
+                    self.packStore.setTheme(targetTheme)
+                }
+                if needsRebuild {
+                    self.rebuildDisplays()
+                } else {
+                    self.reschedule()
+                    if needsRepaint { self.rerenderLastFrame() }
+                }
             }
         }
         watcher?.start()
@@ -360,148 +381,83 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func replaceLastFrameSnapshot(_ mutate: (inout TelemetrySnapshot) -> Void) {
+        guard let existing = lastFrame else { return }
+        var snap = existing.snapshot
+        mutate(&snap)
+        lastFrame = RenderFrame(
+            snapshot: snap,
+            cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+            netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+            powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+            diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+            netRttHistory: existing.netRttHistory,
+            packError: existing.packError, ignoredProcessKeys: ignoredRunaways,
+            aiQuotasDisplay: config.aiQuotasDisplay
+        )
+    }
+
+    private func rerenderLastFrame() {
+        guard let existing = lastFrame else { return }
+        let updated = frameWithIgnored(existing)
+        lastFrame = updated
+        for ctrl in controllers where !ctrl.isOccluded {
+            record(ctrl.render(frame: updated), for: ctrl)
+        }
+    }
+
     private func clearStaleProcessSnapshot() {
-        if let existing = lastFrame, existing.snapshot.processes != nil {
-            var snap = existing.snapshot
-            snap.processes = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.processes != nil {
+            replaceLastFrameSnapshot { $0.processes = nil }
         }
         updateStatusIcon()
     }
 
     private func clearStalePowerSnapshot() {
-        if let existing = lastFrame, existing.snapshot.power != nil {
-            var snap = existing.snapshot
-            snap.power = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.power != nil {
+            replaceLastFrameSnapshot { $0.power = nil }
         }
     }
 
     private func clearStaleStorageSnapshot() {
-        if let existing = lastFrame, existing.snapshot.storage != nil {
-            var snap = existing.snapshot
-            snap.storage = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.storage != nil {
+            replaceLastFrameSnapshot { $0.storage = nil }
         }
     }
 
     private func clearStaleAIQuotasSnapshot() {
-        if let existing = lastFrame, existing.snapshot.aiQuotas != nil {
-            var snap = existing.snapshot
-            snap.aiQuotas = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.aiQuotas != nil {
+            replaceLastFrameSnapshot { $0.aiQuotas = nil }
         }
     }
 
     private func clearStaleNetworkRouteSnapshot() {
-        if let existing = lastFrame, existing.snapshot.networkRoute != nil {
-            var snap = existing.snapshot
-            snap.networkRoute = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.networkRoute != nil {
+            replaceLastFrameSnapshot { $0.networkRoute = nil }
         }
     }
 
     private func clearStaleCodingAgentsSnapshot() {
-        if let existing = lastFrame, existing.snapshot.codingAgents != nil {
-            var snap = existing.snapshot
-            snap.codingAgents = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.codingAgents != nil {
+            replaceLastFrameSnapshot { $0.codingAgents = nil }
         }
     }
 
     private func clearStaleDevPulseSnapshot() {
-        if let existing = lastFrame, existing.snapshot.devPulse != nil {
-            var snap = existing.snapshot
-            snap.devPulse = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.devPulse != nil {
+            replaceLastFrameSnapshot { $0.devPulse = nil }
         }
     }
 
     private func clearStaleDevPortsSnapshot() {
-        if let existing = lastFrame, existing.snapshot.devPorts != nil {
-            var snap = existing.snapshot
-            snap.devPorts = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.devPorts != nil {
+            replaceLastFrameSnapshot { $0.devPorts = nil }
         }
     }
 
     private func clearStaleEgressAtlasSnapshot() {
-        if let existing = lastFrame, existing.snapshot.egressAtlas != nil {
-            var snap = existing.snapshot
-            snap.egressAtlas = nil
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.egressAtlas != nil {
+            replaceLastFrameSnapshot { $0.egressAtlas = nil }
         }
     }
 
@@ -580,7 +536,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.hasActiveDisplays = !controllers.isEmpty
         state.allSurfacesOccluded = !controllers.isEmpty && controllers.allSatisfy(\.isOccluded)
         updateActiveCapabilities()
-        if let frame = lastFrame {
+        if let existing = lastFrame {
+            let frame = frameWithIgnored(existing)
+            lastFrame = frame
             for controller in controllers { record(controller.render(frame: frame, force: true), for: controller) }
         }
         reschedule()
@@ -593,19 +551,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func removeRunawayFromLastFrame(_ key: ProcessKey) {
-        if let existing = lastFrame, var procs = existing.snapshot.processes {
-            procs.runaways.removeAll { $0.key == key }
-            var snap = existing.snapshot
-            snap.processes = procs
-            lastFrame = RenderFrame(
-                snapshot: snap,
-                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
-                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
-                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
-                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
-                netRttHistory: existing.netRttHistory,
-                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
-            )
+        if lastFrame?.snapshot.processes != nil {
+            replaceLastFrameSnapshot { snap in
+                snap.processes?.runaways.removeAll { $0.key == key }
+            }
         }
         updateStatusIcon()
     }
@@ -646,7 +595,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             powerWattsHistory: frame.powerWattsHistory, powerSystemWattsHistory: frame.powerSystemWattsHistory,
             diskReadHistory: frame.diskReadHistory, diskWriteHistory: frame.diskWriteHistory,
             netRttHistory: frame.netRttHistory,
-            packError: frame.packError, ignoredProcessKeys: ignoredRunaways
+            packError: frame.packError, ignoredProcessKeys: ignoredRunaways,
+            aiQuotasDisplay: config.aiQuotasDisplay
         )
     }
 
@@ -796,7 +746,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add("⚠ Pack Error: \(err.prefix(64))", nil)
         }
         if bootFallbackTriggered {
-            add("Recovered to built-in Ricer after unclean exit", nil)
+            add("Recovered to built-in Workstation after unclean exit", nil)
         }
 
         let culprits = activeRunaways(verifyAlive: true)
@@ -862,7 +812,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let activeMode: PackMode?
             switch current {
             case .pack(let id, let mode): activePackID = id; activeMode = mode
-            case .off: activePackID = "ricer"; activeMode = nil
+            case .off: activePackID = BuiltInPacks.defaultID; activeMode = nil
             }
             for mode in PackMode.allCases {
                 let item = NSMenuItem(title: mode.label, action: #selector(selectAssignment(_:)), keyEquivalent: "")
@@ -880,20 +830,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             let modeForPack = activeMode ?? .full
             let builtIns = descriptors.filter { !$0.isUserPack }
-            let cockpits = builtIns.filter { BuiltInPacks.curatedCockpitIDs.contains($0.id) }
-            let themes = builtIns.filter { !BuiltInPacks.curatedCockpitIDs.contains($0.id) }
             let userPacks = descriptors.filter { $0.isUserPack }
-            for desc in cockpits {
-                let item = NSMenuItem(title: desc.name, action: #selector(selectAssignment(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
-                item.state = (activeMode != nil && activePackID == desc.id) ? .on : .off
-                targetMenu.addItem(item)
-            }
-            if !cockpits.isEmpty && !themes.isEmpty {
-                targetMenu.addItem(.separator())
-            }
-            for desc in themes {
+            for desc in builtIns {
                 let item = NSMenuItem(title: desc.name, action: #selector(selectAssignment(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
@@ -913,10 +851,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if screens.count == 1, let only = screens.first {
-            // Single display: zero submenus — 1-click mode toggle + 1-click pack switching!
+            // Single display: zero submenus — 1-click mode toggle + 1-click view switching!
             populateDisplayMenu(menu, identity: only)
         } else {
-            // Multiple displays: 1-level submenu per display with live pack/mode inline.
+            // Multiple displays: 1-level submenu per display with live view/mode inline.
             for identity in screens {
                 let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
                 let summary: String
@@ -935,18 +873,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        let activeThemeID = themeOverride ?? config.theme
+        let activeTheme = PackTheme.theme(for: activeThemeID)
+        let themeItem = NSMenuItem(title: "Theme — \(activeTheme.name)", action: nil, keyEquivalent: "")
+        let themeMenu = NSMenu(title: "Theme")
+        for theme in PackTheme.all {
+            let item = NSMenuItem(title: theme.name, action: #selector(selectTheme(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = theme.id.rawValue
+            item.state = (theme.id == activeThemeID) ? .on : .off
+            item.toolTip = theme.description
+            themeMenu.addItem(item)
+        }
+        themeItem.submenu = themeMenu
+        menu.addItem(themeItem)
+
         let customItem = NSMenuItem(title: "Customize", action: nil, keyEquivalent: "")
         let customMenu = NSMenu(title: "Customize")
-        addTo(customMenu, "Duplicate & Edit Current Pack…", #selector(duplicateCurrentPack))
+        addTo(customMenu, "Duplicate & Edit Current View…", #selector(duplicateCurrentPack))
         addTo(customMenu, "Open Packs Folder…", #selector(openPacksFolder))
         customMenu.addItem(.separator())
-        addTo(customMenu, "Restore Built-in Default (Ricer)", #selector(restoreDefaultPack))
+        addTo(customMenu, "Restore Default (Workstation · Terminal)", #selector(restoreDefaultPack))
         customItem.submenu = customMenu
         menu.addItem(customItem)
 
         let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let settingsMenu = NSMenu(title: "Settings")
         addTo(settingsMenu, "Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
+        addTo(settingsMenu, "Show AI Quotas as Remaining (% Left)", #selector(toggleAIQuotasDisplay), checked: config.aiQuotasDisplay == .remaining, toolTip: "Switch AI Quotas table bars and percentages between % Used and % Left.")
         addTo(settingsMenu, "Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
         settingsMenu.addItem(.separator())
         addTo(settingsMenu, "Open Config File…", #selector(openConfig))
@@ -979,11 +933,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         save(); rebuildDisplays()
     }
 
+    @objc func selectTheme(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let parsed = PackThemeID.parse(raw) else { return }
+        themeOverride = nil
+        config.theme = parsed
+        packStore.setTheme(PackTheme.theme(for: parsed))
+        save()
+        rebuildDisplays()
+    }
+
     @objc func duplicateCurrentPack() {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let identity = screen.flatMap { DisplayIdentity(screen: $0) }
         let matched = identity.flatMap { id in controllers.first { $0.identity.displayID == id.displayID } } ?? controllers.first
-        let activeID = matched?.pack.id ?? "ricer"
+        let activeID = matched?.pack.id ?? BuiltInPacks.defaultID
         let activeMode = matched?.mode ?? .full
         do {
             let (newID, url) = try packStore.duplicatePack(id: activeID)
@@ -1008,15 +972,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func restoreDefaultPack() {
-        assignmentOverride = nil; bootFallbackTriggered = false
-        config.builtInAssignment = .pack(id: "ricer", mode: .full)
-        config.externalAssignment = .pack(id: "ricer", mode: .full)
+        assignmentOverride = nil; themeOverride = nil; bootFallbackTriggered = false
+        config.theme = .terminal
+        config.builtInAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full)
+        config.externalAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full)
         config.displayAssignments.removeAll()
+        packStore.setTheme(.default)
         save(); rebuildDisplays()
     }
 
     @objc func toggleHidden() { state.isHidden.toggle(); rebuildDisplays() }
     @objc func toggleLowPower() { config.pauseOnLowPower.toggle(); save(); reschedule() }
+    @objc func toggleAIQuotasDisplay() {
+        config.aiQuotasDisplay = (config.aiQuotasDisplay == .used) ? .remaining : .used
+        save()
+        rerenderLastFrame()
+    }
     @objc func toggleCapture() { config.hideInScreenCapture.toggle(); save(); rebuildDisplays() }
     @objc func openConfig() { if !FileManager.default.fileExists(atPath: configURL.path) { save() }; NSWorkspace.shared.open(configURL) }
 

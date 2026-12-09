@@ -23,21 +23,47 @@ public final class PackStore {
     private var source: DispatchSourceFileSystemObject?
     private var debounce: DispatchWorkItem?
     private var onChange: (() -> Void)?
+    private var _activeTheme: PackTheme
 
-    public init(packsDirectory: URL, sentinelDirectory: URL? = nil) {
+    public var activeTheme: PackTheme {
+        lock.lock(); defer { lock.unlock() }
+        return _activeTheme
+    }
+
+    public init(packsDirectory: URL, sentinelDirectory: URL? = nil, theme: PackTheme = .default) {
         self.packsDirectory = packsDirectory
         self.sentinelURL = (sentinelDirectory ?? packsDirectory.deletingLastPathComponent()).appendingPathComponent("boot.sentinel")
+        self._activeTheme = theme
+        compileBuiltInsLocked(theme: theme)
+        reloadUserPacks()
+    }
+
+    public func setTheme(_ theme: PackTheme) {
+        lock.lock()
+        let changed = _activeTheme != theme
+        _activeTheme = theme
+        if changed {
+            compileBuiltInsLocked(theme: theme)
+        }
+        lock.unlock()
+        if changed {
+            reloadUserPacks()
+        }
+    }
+
+    private func compileBuiltInsLocked(theme: PackTheme) {
+        var next: [String: PackDescriptor] = [:]
         for src in BuiltInPacks.all {
-            if case .success(let compiled) = PackCompiler.compile(data: Data(src.json5.utf8)) {
-                builtIns[src.id] = PackDescriptor(id: src.id, name: src.name, description: src.description, isUserPack: false, fileURL: nil, pack: compiled)
+            if case .success(let compiled) = PackCompiler.compile(data: Data(src.json5.utf8), theme: theme) {
+                next[src.id] = PackDescriptor(id: src.id, name: src.name, description: src.description, isUserPack: false, fileURL: nil, pack: compiled)
             }
         }
-        reloadUserPacks()
+        builtIns = next
     }
 
     public var fallbackPack: CompiledPack {
         lock.lock(); defer { lock.unlock() }
-        if let ricer = builtIns["ricer"]?.pack { return ricer }
+        if let preferred = builtIns[BuiltInPacks.defaultID]?.pack { return preferred }
         return builtIns.values.first!.pack
     }
 
@@ -61,6 +87,7 @@ public final class PackStore {
     }
 
     public func reloadUserPacks() {
+        let themeSnapshot = activeTheme
         var discovered: [String: PackDescriptor] = [:]
         var errors: [String: String] = [:]
         var failedPaths = Set<String>()
@@ -85,8 +112,8 @@ public final class PackStore {
                 let label = file.lastPathComponent
                 do {
                     let data = try PackCompiler.loadPackFile(at: file, withinRoot: packsDirectory)
-                    let compiled = try PackCompiler.compile(data: data).get()
-                    guard builtIns[compiled.id] == nil else {
+                    let compiled = try PackCompiler.compile(data: data, theme: themeSnapshot, overrideExistingTokens: false).get()
+                    guard BuiltInPacks.source(id: compiled.id) == nil else {
                         errors[label] = "User pack id '\(compiled.id)' cannot shadow built-in pack"
                         failedPaths.insert(file.standardizedFileURL.path)
                         continue
@@ -104,6 +131,11 @@ public final class PackStore {
             }
         }
         lock.lock()
+        // If setTheme changed the active theme while this reload was in flight, drop stale results.
+        guard _activeTheme == themeSnapshot else {
+            lock.unlock()
+            return
+        }
         // Keep last-known-good ONLY for files that failed validation in this reload (never ghost renamed IDs).
         for (id, prev) in lastGoodUserPacks where discovered[id] == nil {
             if let file = prev.fileURL, failedPaths.contains(file.standardizedFileURL.path) {
@@ -141,7 +173,7 @@ public final class PackStore {
             throw PackValidationError("Could not rewrite pack id in duplicated source")
         }
         let updated = regex.stringByReplacingMatches(in: baseSource, range: match.range, withTemplate: "$1\(newID)$2")
-        let compiled = try PackCompiler.compile(data: Data(updated.utf8)).get()
+        let compiled = try PackCompiler.compile(data: Data(updated.utf8), theme: activeTheme, overrideExistingTokens: false).get()
         guard compiled.id == newID else {
             throw PackValidationError("Duplicated pack id mismatch")
         }

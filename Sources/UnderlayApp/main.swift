@@ -1,4 +1,6 @@
 import AppKit
+import Foundation
+import UnderlayRuntime
 
 if CommandLine.arguments.contains("--help") {
     print(CLIOptions.help)
@@ -6,6 +8,29 @@ if CommandLine.arguments.contains("--help") {
     let options = CLIOptions(arguments: CommandLine.arguments)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if let outPath = options.demoScreenshotPath {
+        let loaded = UnderlayConfig.load(from: options.configURL)
+        let targetPack: String
+        let targetMode: PackMode
+        switch options.assignmentOverride ?? loaded.builtInAssignment {
+        case .pack(let id, let mode): targetPack = id; targetMode = mode
+        case .off: targetPack = BuiltInPacks.defaultID; targetMode = .full
+        }
+        let targetTheme = options.themeOverride ?? loaded.theme
+        do {
+            try DemoScreenshot.render(
+                packID: targetPack,
+                themeID: targetTheme,
+                mode: targetMode,
+                aiQuotasDisplay: loaded.aiQuotasDisplay,
+                to: URL(fileURLWithPath: outPath)
+            )
+            exit(0)
+        } catch {
+            fputs("Screenshot error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
     let controller = AppController(options: options)
     app.delegate = controller
     app.run()

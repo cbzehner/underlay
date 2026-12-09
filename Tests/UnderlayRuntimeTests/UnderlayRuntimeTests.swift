@@ -10,28 +10,31 @@ import Testing
         #expect(defaults.intervalAcMs == 2_000)
         #expect(defaults.intervalBatteryMs == 3_000)
         #expect(defaults.pauseOnLowPower && !defaults.hideInScreenCapture)
-        #expect(defaults.builtInAssignment == .pack(id: "ricer", mode: .full))
-        #expect(defaults.externalAssignment == .pack(id: "ricer", mode: .full))
+        #expect(defaults.builtInAssignment == .pack(id: "workstation", mode: .full))
+        #expect(defaults.externalAssignment == .pack(id: "workstation", mode: .full))
+        #expect(defaults.theme == .terminal)
         let parsed = UnderlayConfig.parse("""
             # comment
             interval_ac_ms = 20 # clamp
             interval_battery_ms = 999999
             pause_on_low_power = NO
             hide_in_screen_capture = 1
+            theme = bladerunner
             layout.built-in = CANVAS
             layout.external = off
             layout.ab-cd = Horizon
-            display.ef-01 = visor:full
+            display.ef-01 = netwatch:full
             unknown = ignored
             interval_ac_ms = invalid
             display.external = invalid
             """)
         #expect(parsed.intervalAcMs == 500 && parsed.intervalBatteryMs == 120_000)
         #expect(!parsed.pauseOnLowPower && parsed.hideInScreenCapture)
-        #expect(parsed.builtInAssignment == .pack(id: "ricer", mode: .full))
+        #expect(parsed.theme == .bladerunner)
+        #expect(parsed.builtInAssignment == .pack(id: "overview", mode: .full))
         #expect(parsed.externalAssignment == .off)
-        #expect(parsed.displayAssignments["AB-CD"] == .pack(id: "ricer", mode: .compact))
-        #expect(parsed.displayAssignments["EF-01"] == .pack(id: "visor", mode: .full))
+        #expect(parsed.displayAssignments["AB-CD"] == .pack(id: "overview", mode: .compact))
+        #expect(parsed.displayAssignments["EF-01"] == .pack(id: "netwatch", mode: .full))
         #expect(UnderlayConfig(intervalAcMs: 100_000, intervalBatteryMs: 1).intervalAcMs == 60_000)
         #expect(UnderlayConfig(intervalBatteryMs: 1).intervalBatteryMs == 2_000)
         for value in ["true", "1", "yes"] {
@@ -43,13 +46,14 @@ import Testing
     }
 
     @Test func serializationAndResolution() {
-        var config = UnderlayConfig(builtInAssignment: .off, externalAssignment: .pack(id: "visor", mode: .full), displayAssignments: [" z ": .off])
-        config.setAssignment(.pack(id: "arena", mode: .compact), forDisplayUUID: " a ")
-        #expect(config.resolveAssignment(displayUUID: " A ", isBuiltIn: true) == .pack(id: "arena", mode: .compact))
+        var config = UnderlayConfig(theme: .quake, builtInAssignment: .off, externalAssignment: .pack(id: "netwatch", mode: .full), displayAssignments: [" z ": .off])
+        config.setAssignment(.pack(id: "vitals", mode: .compact), forDisplayUUID: " a ")
+        #expect(config.resolveAssignment(displayUUID: " A ", isBuiltIn: true) == .pack(id: "vitals", mode: .compact))
         #expect(config.resolveAssignment(displayUUID: nil, isBuiltIn: true) == .off)
-        #expect(config.resolveAssignment(displayUUID: "missing", isBuiltIn: false) == .pack(id: "visor", mode: .full))
+        #expect(config.resolveAssignment(displayUUID: "missing", isBuiltIn: false) == .pack(id: "netwatch", mode: .full))
         let text = config.serialize()
         #expect(text.hasSuffix("\n"))
+        #expect(text.contains("theme = quake"))
         #expect(text.range(of: "display.A =")!.lowerBound < text.range(of: "display.Z =")!.lowerBound)
         #expect(UnderlayConfig.parse(text) == config)
     }
@@ -107,7 +111,8 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 10)
+        #expect(BuiltInPacks.all.count == 4)
+        #expect(PackTheme.all.count == 8)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -133,12 +138,21 @@ import Testing
     }
 
     @Test func rejectsUnknownKeyAndBadBinding() throws {
-        let source = try #require(BuiltInPacks.source(id: "ricer"))
-        let badKey = source.json5.replacingOccurrences(of: "color: '$ink'", with: "colr: '$ink'")
+        let source = try #require(BuiltInPacks.source(id: "overview"))
+        let badKey = source.json5.replacingOccurrences(of: "color: '$ok'", with: "colr: '$ok'")
         if case .failure(let error) = PackCompiler.compile(data: Data(badKey.utf8)) {
             #expect(error.message.contains("did you mean 'color'"))
         } else { Issue.record("Expected unknown key error") }
-        let badMetric = source.json5.replacingOccurrences(of: "bind: 'cpu.history'", with: "bind: 'memory.pressure'")
+        let badMetric = """
+        {
+          schemaVersion: 1, id: 'bad-bind', name: 'Bad Bind',
+          panels: { p: { widgets: [{ kind: 'dotPlot', bind: 'memory.pressure', color: '#ffffff' }] } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """
         if case .success = PackCompiler.compile(data: Data(badMetric.utf8)) { Issue.record("Expected metric kind error") }
     }
 
@@ -186,8 +200,18 @@ import Testing
 
     @Test func limits() throws {
         if case .success = PackCompiler.compile(data: Data(repeating: 32, count: 256 * 1024 + 1)) { Issue.record("Expected file size error") }
-        let source = try #require(BuiltInPacks.source(id: "ricer"))
-        for text in [source.json5.replacingOccurrences(of: "columns: 120", with: "columns: 513"), String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
+        let source = try #require(BuiltInPacks.source(id: "overview"))
+        let tooWideCols = """
+        {
+          schemaVersion: 1, id: 'too-wide', name: 'Too Wide',
+          panels: { p: { widgets: [{ kind: 'dotPlot', bind: 'cpu.history', columns: 513, color: '#ffffff' }] } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """
+        for text in [tooWideCols, String(repeating: "[", count: 14) + "0" + String(repeating: "]", count: 14)] {
             if case .success = PackCompiler.compile(data: Data(text.utf8)) { Issue.record("Expected validation error") }
         }
         let lowAlpha = source.json5.replacingOccurrences(of: "#f2f4f8ff", with: "#f2f4f840")
@@ -205,7 +229,7 @@ import Testing
     }
 
     @Test func contrastWarning() throws {
-        let source = try #require(BuiltInPacks.source(id: "ricer"))
+        let source = try #require(BuiltInPacks.source(id: "overview"))
         let text = source.json5.replacingOccurrences(of: "#f2f4f8ff", with: "#181a1eff")
         let pack = try PackCompiler.compile(data: Data(text.utf8)).get(), fixture = PackCompiler.standardDisplayFixtures[0]
         let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
@@ -213,26 +237,26 @@ import Testing
     }
 
     @Test func ruleEvaluatorHysteresisAndHold() throws {
-        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "flight")!.json5.utf8)).get()
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
         let eval = RuleEvaluator()
-        let r1 = eval.evaluate(rules: pack.rules) { $0 == .cpuTotal ? .number(0.90) : .state("NORMAL") }
-        #expect(r1.perPanel["scopeCpu"]?.chrome == .hazard)
-        // Below 0.85 but above clearValue 0.75 -> stays active!
-        let r2 = eval.evaluate(rules: pack.rules) { $0 == .cpuTotal ? .number(0.80) : .state("NORMAL") }
-        #expect(r2.perPanel["scopeCpu"]?.chrome == .hazard)
-        // At or below 0.75 -> clears!
-        let r3 = eval.evaluate(rules: pack.rules) { $0 == .cpuTotal ? .number(0.70) : .state("NORMAL") }
-        #expect(r3.perPanel["scopeCpu"] == nil)
+        let r1 = eval.evaluate(rules: pack.rules) { $0 == .cpuTotal ? .number(0.85) : .state("NORMAL") }
+        #expect(r1.perPanel["cpu"] != nil)
+        // Below 0.80 but above clearValue 0.70 -> stays active!
+        let r2 = eval.evaluate(rules: pack.rules) { $0 == .cpuTotal ? .number(0.75) : .state("NORMAL") }
+        #expect(r2.perPanel["cpu"] != nil)
+        // At or below 0.70 -> clears!
+        let r3 = eval.evaluate(rules: pack.rules) { $0 == .cpuTotal ? .number(0.65) : .state("NORMAL") }
+        #expect(r3.perPanel["cpu"] == nil)
 
         // State rule with holdTicks = 2 stays active for 2 ticks after leaving critical.
         let s1 = eval.evaluate(rules: pack.rules) { $0 == .memoryPressure ? .state("CRITICAL") : .number(0.2) }
-        #expect(s1.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(s1.perPanel["memDisk"] != nil)
         let s2 = eval.evaluate(rules: pack.rules) { $0 == .memoryPressure ? .state("NORMAL") : .number(0.2) }
-        #expect(s2.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(s2.perPanel["memDisk"] != nil)
         let s3 = eval.evaluate(rules: pack.rules) { $0 == .memoryPressure ? .state("NORMAL") : .number(0.2) }
-        #expect(s3.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(s3.perPanel["memDisk"] != nil)
         let s4 = eval.evaluate(rules: pack.rules) { $0 == .memoryPressure ? .state("NORMAL") : .number(0.2) }
-        #expect(s4.perPanel["coreBank"] == nil)
+        #expect(s4.perPanel["memDisk"] == nil)
     }
 
     @Test func packStoreDuplicateAndLastGoodRetention() throws {
@@ -240,8 +264,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PackStore(packsDirectory: dir.appendingPathComponent("packs"), sentinelDirectory: dir)
         #expect(store.allDescriptors().count == BuiltInPacks.all.count)
-        let (dupID, url) = try store.duplicatePack(id: "ricer")
-        #expect(dupID == "my-ricer")
+        let (dupID, url) = try store.duplicatePack(id: "overview")
+        #expect(dupID == "my-overview")
         #expect(store.pack(id: dupID)?.isUserPack == true)
         // Corrupt the user pack on disk: last-known-good remains loaded and error is surfaced.
         try Data("{ invalid".utf8).write(to: url)
@@ -249,7 +273,7 @@ import Testing
         #expect(store.pack(id: dupID) != nil)
         #expect(store.lastErrorSummary() != nil)
         // Validly rename ID inside the file: old ID is removed cleanly (no ghost pack).
-        let renamed = BuiltInPacks.source(id: "ricer")!.json5.replacingOccurrences(of: "id: 'ricer'", with: "\"id\":\"renamed-pack\"")
+        let renamed = BuiltInPacks.source(id: "overview")!.json5.replacingOccurrences(of: "id: 'overview'", with: "\"id\":\"renamed-pack\"")
         try Data(renamed.utf8).write(to: url)
         store.reloadUserPacks()
         #expect(store.pack(id: dupID) == nil)
@@ -257,6 +281,43 @@ import Testing
         let (dup2, _) = try store.duplicatePack(id: "renamed-pack")
         #expect(dup2 == "my-renamed-pack")
         #expect(store.pack(id: dup2)?.isUserPack == true)
+        // Switching theme updates built-in view chrome and tokens cleanly.
+        #expect(store.pack(id: "workstation")?.pack.panels["cpu"]?.chrome == .box)
+        store.setTheme(PackTheme.theme(for: .bladerunner))
+        #expect(store.pack(id: "workstation")?.pack.panels["cpu"]?.chrome == .chamfer)
+        store.setTheme(PackTheme.theme(for: .quake))
+        #expect(store.pack(id: "workstation")?.pack.panels["cpu"]?.chrome == .brackets)
+        // User pack omitting local tokens inherits active theme tokens AND duplicates cleanly.
+        let inheritedURL = dir.appendingPathComponent("packs/inherited.json5")
+        try Data("""
+        {
+          schemaVersion: 1, id: 'inherited', name: 'Inherited',
+          panels: { p: { module: 'devPorts', accent: '$sky' } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8).write(to: inheritedURL)
+        store.reloadUserPacks()
+        #expect(store.pack(id: "inherited")?.isUserPack == true)
+        let (dupInherited, _) = try store.duplicatePack(id: "inherited")
+        #expect(dupInherited == "my-inherited" && store.pack(id: dupInherited)?.isUserPack == true)
+        // User pack declaring its own token color keeps that custom color under any active theme.
+        let customTokenURL = dir.appendingPathComponent("packs/custom-tok.json5")
+        try Data("""
+        {
+          schemaVersion: 1, id: 'custom-tok', name: 'Custom Tok',
+          tokens: { ok: '#112233ff' },
+          panels: { p: { module: 'cpu', accent: '$ok' } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8).write(to: customTokenURL)
+        store.reloadUserPacks()
+        #expect(store.pack(id: "custom-tok")?.pack.panels["p"]?.accent == RGBA8(hex: "#112233ff"))
         // Boot sentinel roundtrip.
         #expect(!store.hadUncleanUserPackBoot())
         store.markLoadingUserPack()
@@ -266,55 +327,55 @@ import Testing
     }
 
     @Test func ruleEvaluatorDecouplesHoldTicksFromForcedRepaints() throws {
-        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "flight")!.json5.utf8)).get()
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
         let eval = RuleEvaluator()
-        // Tick 1 (ns=100): memory pressure critical (holdTicks=2) + 1 runaway (holdTicks=0).
+        // Tick 1 (ns=100): memory pressure critical (holdTicks=2) + sentinel runaway (holdTicks=0).
         let t1 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 100) {
             if $0 == .memoryPressure { return .state("CRITICAL") }
-            if $0 == .procRunawayCount { return .number(1) }
+            if $0 == .procSentinelState { return .state("RUNAWAY") }
             return .number(0.2)
         }
-        #expect(t1.perPanel["coreBank"]?.chrome == .hazard)
-        #expect(t1.perPanel["dossier"] != nil)
+        #expect(t1.perPanel["memDisk"] != nil)
+        #expect(t1.perPanel["sentinel"] != nil)
 
         // Forced repaint at SAME ns=100 after user ignores the runaway: holdTicks=0 rule clears immediately!
         let t1Ignored = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 100) {
             if $0 == .memoryPressure { return .state("CRITICAL") }
-            if $0 == .procRunawayCount { return .number(0) }
+            if $0 == .procSentinelState { return .state("NOMINAL") }
             return .number(0.2)
         }
-        #expect(t1Ignored.perPanel["dossier"] == nil)
-        #expect(t1Ignored.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(t1Ignored.perPanel["sentinel"] == nil)
+        #expect(t1Ignored.perPanel["memDisk"] != nil)
 
         // Tick 2 (ns=200): pressure returns to NORMAL -> holdRemaining 2 -> 1.
         let t2 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 200) {
             $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
         }
-        #expect(t2.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(t2.perPanel["memDisk"] != nil)
         // Multiple forced repaints at SAME ns=200 must NOT decrement holdRemaining!
         for _ in 0..<5 {
             let repaint = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 200) {
                 $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
             }
-            #expect(repaint.perPanel["coreBank"]?.chrome == .hazard)
+            #expect(repaint.perPanel["memDisk"] != nil)
         }
 
         // Tick 3 (ns=300): holdRemaining 1 -> 0 (still held for Tick 3!).
         let t3 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 300) {
             $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
         }
-        #expect(t3.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(t3.perPanel["memDisk"] != nil)
         // Forced repaint during final hold tick (ns=300) must STILL stay held!
         let t3Repaint = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 300) {
             $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
         }
-        #expect(t3Repaint.perPanel["coreBank"]?.chrome == .hazard)
+        #expect(t3Repaint.perPanel["memDisk"] != nil)
 
         // Tick 4 (ns=400): hold expired, rule clears cleanly.
         let t4 = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 400) {
             $0 == .memoryPressure ? .state("NORMAL") : .number(0.2)
         }
-        #expect(t4.perPanel["coreBank"] == nil)
+        #expect(t4.perPanel["memDisk"] == nil)
     }
 
     @Test func typedTableColumnsAndStateRulesValidation() throws {
@@ -391,9 +452,18 @@ import Testing
 
     @Test func tableProjectorSentinelWakeupsPillsAndCoverage() throws {
         let vitals = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "vitals")!.json5.utf8)).get()
-        let ricer = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "ricer")!.json5.utf8)).get()
         let sentinelWidget = try #require(vitals.panels["sentinel"]?.widgets.first { $0.kind == .table })
-        let topCpuWidget = try #require(ricer.panels["proc"]?.widgets.first { $0.kind == .table })
+        let topCpuPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'top-cpu-test', name: 'Top CPU',
+          panels: { proc: { widgets: [{ kind: 'table', bind: 'proc.topCpu', rows: 6, color: '#f2f4f8ff' }] } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'proc', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'proc', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """.utf8)).get()
+        let topCpuWidget = try #require(topCpuPack.panels["proc"]?.widgets.first { $0.kind == .table })
 
         let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 10), perfLevels: [])
         let mem = MemorySnapshot(pressure: .normal, totalBytes: 16_000_000_000, usedBytes: 8_000_000_000, appBytes: 4_000_000_000, wiredBytes: 2_000_000_000, compressedBytes: 2_000_000_000, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
@@ -1517,5 +1587,75 @@ import Testing
         let projectedQuotas = TableProjector.project(widget: quotaTable.widget, availableWidthPt: quotaTable.rect.width, frame: eightFrame)
         #expect(projectedQuotas.rows.count == 8)
         #expect(projectedQuotas.statusMessage?.contains("TODAY $1.25") == true)
+
+        // Reset duration formatting uses compact Xd Yh when > 24h and preserves minute precision up to 24h
+        #expect(formatResetDuration(152 * 3_600 + 23 * 60) == "6d 8h")
+        #expect(formatResetDuration(75 * 3_600 + 52 * 60) == "3d 4h")
+        #expect(formatResetDuration(25 * 3_600 + 10 * 60) == "1d 1h")
+        #expect(formatResetDuration(24 * 3_600) == "24h 0m")
+        #expect(formatResetDuration(14 * 3_600 + 8 * 60) == "14h 8m")
+        #expect(formatResetDuration(27 * 60) == "27m")
+
+        // Every built-in view compiles and passes layout + contrast checks under every built-in theme
+        for view in BuiltInPacks.all {
+            for theme in PackTheme.all {
+                let compiled = try PackCompiler.compile(data: Data(view.json5.utf8), theme: theme).get()
+                for fixture in PackCompiler.standardDisplayFixtures {
+                    for mode in PackMode.allCases {
+                        let plan = try PackCompiler.resolveLayout(pack: compiled, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                        #expect(plan.warnings.isEmpty, "Warnings for \(view.id) x \(theme.id.rawValue) [\(fixture.name)/\(mode.rawValue)]: \(plan.warnings)")
+                        #expect(plan.resources.ownedRasterBytes <= 24 * 1024 * 1024)
+                    }
+                }
+            }
+        }
+
+        // Config parses/serializes ai_quotas_display = used | remaining (with left alias)
+        let remCfg = UnderlayConfig.parse("ai_quotas_display = remaining\n")
+        #expect(remCfg.aiQuotasDisplay == .remaining)
+        #expect(UnderlayConfig.parse(remCfg.serialize()).aiQuotasDisplay == .remaining)
+        #expect(UnderlayConfig.parse("ai_quotas_display = left\n").aiQuotasDisplay == .remaining)
+        #expect(UnderlayConfig.parse("").aiQuotasDisplay == .used)
+
+        // Remaining (% Left) projection flips headers, bar fill, pace marker, weekly sub-bar, and % text while keeping critical tones
+        let remRows = [
+            AIQuotaProviderRow(
+                id: "codex-ok", name: "Codex Personal", window: "7d",
+                usedFraction: 0.06, elapsedFraction: 0.92, weeklyUsedFraction: 0.10,
+                paceDelta: -0.86, paceLevel: .cool, resetInSeconds: 152 * 3_600 + 23 * 60, status: .ok
+            ),
+            AIQuotaProviderRow(
+                id: "codex-full", name: "Codex Work", window: "7d",
+                usedFraction: 1.0, elapsedFraction: 0.92,
+                paceDelta: 0.08, paceLevel: .critical, resetInSeconds: 14 * 3_600 + 5 * 60, status: .exhausted
+            ),
+        ]
+        let remQuota = AIQuotaSnapshot(
+            providers: remRows, burnState: .critical, maxUsedFraction: 1.0,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000_000_000)
+        )
+        let remFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000_000_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: remQuota),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [],
+            packError: nil, aiQuotasDisplay: .remaining
+        )
+        let remProj = TableProjector.project(widget: quotaTable.widget, availableWidthPt: 460, frame: remFrame)
+        #expect(remProj.columns.first { $0.field == .quotaBar }?.label == "REMAINING")
+        #expect(remProj.columns.first { $0.field == .usedPct }?.label == "LEFT")
+        #expect(remProj.rows.count == 2)
+        // Row 0: 6% used -> 94% left, bar=0.94, marker=0.08, sub=0.90, reset="6d 8h"
+        let r0Bar = remProj.rows[0].cells[2]
+        let r0Pct = remProj.rows[0].cells[3]
+        let r0Rst = remProj.rows[0].cells[5]
+        #expect(r0Pct.text == "94%" && r0Pct.tone == .neutral)
+        #expect(abs((r0Bar.meterValue ?? -1) - 0.94) < 0.001)
+        #expect(abs((r0Bar.meterMarker ?? -1) - 0.08) < 0.001)
+        #expect(abs((r0Bar.meterSubValue ?? -1) - 0.90) < 0.001)
+        #expect(r0Rst.text == "6d 8h")
+        // Row 1: 100% used -> 0% left with critical tone preserved, reset="14h 5m"
+        let r1Pct = remProj.rows[1].cells[3]
+        let r1Rst = remProj.rows[1].cells[5]
+        #expect(r1Pct.text == "0%" && r1Pct.tone == .critical)
+        #expect(r1Rst.text == "14h 5m")
     }
 }

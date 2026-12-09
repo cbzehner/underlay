@@ -7,8 +7,9 @@ let usage = """
 Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [--iterations N] [--json]
        underlay-cli metrics [--json]
        underlay-cli list-packs [--json]
-       underlay-cli validate-pack <path|builtin:id> [--all-aspects] [--json]
-       underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact]
+       underlay-cli list-themes [--json]
+       underlay-cli validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]
+       underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]
   --once       Sample twice and print a summary (default; interval 500 ms)
   --watch      Print each sample (default interval 2000 ms; count 0 runs forever)
   --bench      Measure synchronous sampling (default 1000 iterations)
@@ -36,7 +37,7 @@ func groupName(_ group: MetricGroup) -> String {
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
-if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "simulate"].contains(command) {
+if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "validate-pack", "simulate"].contains(command) {
     let options = Array(commandArgs.dropFirst()), asJSON = options.contains("--json")
     do {
         if command == "metrics" {
@@ -47,9 +48,13 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
             guard options.allSatisfy({ $0 == "--json" }) else { throw PackValidationError("Invalid list-packs arguments") }
             let entries = BuiltInPacks.all.map { ["id": $0.id, "name": $0.name, "description": $0.description] }
             if asJSON { try printJSON(entries) } else { for pack in BuiltInPacks.all { print("\(pack.id)\t\(pack.name)\t\(pack.description)") } }
+        } else if command == "list-themes" {
+            guard options.allSatisfy({ $0 == "--json" }) else { throw PackValidationError("Invalid list-themes arguments") }
+            let entries = PackTheme.all.map { ["id": $0.id.rawValue, "name": $0.name, "chrome": $0.chrome.rawValue, "description": $0.description] }
+            if asJSON { try printJSON(entries) } else { for t in PackTheme.all { print("\(t.id.rawValue)\t\(t.name)\t\(t.chrome.rawValue)\t\(t.description)") } }
         } else if command == "simulate" {
             guard let target = options.first, !target.hasPrefix("--") else {
-                throw PackValidationError("Expected simulate <path|builtin:id> [metric=value ...] [--mode full|compact]")
+                throw PackValidationError("Expected simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]")
             }
             let data: Data
             if target.hasPrefix("builtin:") {
@@ -58,8 +63,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
             } else {
                 data = try PackCompiler.loadPackFile(at: URL(fileURLWithPath: target).standardizedFileURL)
             }
-            let pack = try PackCompiler.compile(data: data).get()
             var simMode = PackMode.full
+            var simTheme: PackTheme? = nil
             var overrides: [MetricID: MetricValue] = [
                 .cpuTotal: .number(0.24), .cpuUser: .number(0.18), .cpuSystem: .number(0.06),
                 .cpuCoreCount: .number(16), .cpuBusyCores: .number(3.84),
@@ -111,6 +116,9 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 if tok == "--mode" {
                     guard i < options.count, let m = PackMode(rawValue: options[i]) else { throw PackValidationError("Invalid --mode") }
                     simMode = m; i += 1
+                } else if tok == "--theme" {
+                    guard i < options.count, let tid = PackThemeID.parse(options[i]) else { throw PackValidationError("Invalid --theme") }
+                    simTheme = PackTheme.theme(for: tid); i += 1
                 } else if tok.contains("=") {
                     let kv = tok.split(separator: "=", maxSplits: 1)
                     guard kv.count == 2, let m = MetricID(rawValue: String(kv[0])) else { throw PackValidationError("Invalid override '\(tok)'") }
@@ -123,6 +131,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                     throw PackValidationError("Unknown simulate option '\(tok)'")
                 }
             }
+            let pack = try PackCompiler.compile(data: data, theme: simTheme).get()
             let fixture = PackCompiler.standardDisplayFixtures[0]
             let plan = try PackCompiler.resolveLayout(pack: pack, mode: simMode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
             let eval = RuleEvaluator().evaluate(rules: pack.rules) { overrides[$0] ?? .unavailable }
@@ -144,9 +153,25 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 }
             }
         } else {
-            let paths = options.filter { !$0.hasPrefix("--") }
-            guard paths.count == 1, options.allSatisfy({ !$0.hasPrefix("--") || ["--json", "--all-aspects"].contains($0) }) else { throw PackValidationError("Expected validate-pack <path|builtin:id> [--all-aspects] [--json]") }
-            let path = paths[0], data: Data
+            var targetPath: String? = nil
+            var valTheme: PackTheme? = nil
+            var allAspects = false
+            var idx = 0
+            while idx < options.count {
+                let tok = options[idx]; idx += 1
+                if tok == "--json" { continue }
+                if tok == "--all-aspects" { allAspects = true; continue }
+                if tok == "--theme" {
+                    guard idx < options.count, let tid = PackThemeID.parse(options[idx]) else { throw PackValidationError("Invalid --theme") }
+                    valTheme = PackTheme.theme(for: tid); idx += 1; continue
+                }
+                if tok.hasPrefix("--") || targetPath != nil {
+                    throw PackValidationError("Expected validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]")
+                }
+                targetPath = tok
+            }
+            guard let path = targetPath else { throw PackValidationError("Expected validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]") }
+            let data: Data
             if path.hasPrefix("builtin:") {
                 guard let source = BuiltInPacks.source(id: String(path.dropFirst(8))) else { throw PackValidationError("Unknown built-in pack") }
                 data = Data(source.json5.utf8)
@@ -154,8 +179,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 let url = URL(fileURLWithPath: path).standardizedFileURL
                 data = try PackCompiler.loadPackFile(at: url)
             }
-            let pack = try PackCompiler.compile(data: data).get()
-            let fixtures = options.contains("--all-aspects") ? PackCompiler.standardDisplayFixtures : Array(PackCompiler.standardDisplayFixtures.prefix(1))
+            let pack = try PackCompiler.compile(data: data, theme: valTheme).get()
+            let fixtures = allAspects ? PackCompiler.standardDisplayFixtures : Array(PackCompiler.standardDisplayFixtures.prefix(1))
             var results: [[String: Any]] = []
             for fixture in fixtures { for mode in PackMode.allCases {
                 let plan = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)

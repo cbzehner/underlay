@@ -318,6 +318,29 @@ final class SurfaceSlot {
         index = 1 - index
         layer.contents = surface
     }
+
+    func materializeCGImage() {
+        let presented = surfaces[1 - index]
+        guard IOSurfaceLock(presented, .readOnly, nil) == KERN_SUCCESS else { return }
+        defer { IOSurfaceUnlock(presented, .readOnly, nil) }
+        let bpr = IOSurfaceGetBytesPerRow(presented)
+        let base = IOSurfaceGetBaseAddress(presented)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let copyCtx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: Self.rgbCS, bitmapInfo: bitmapInfo
+        ) else { return }
+        let srcPtr = base.assumingMemoryBound(to: UInt8.self)
+        let dstBpr = copyCtx.bytesPerRow
+        if let dstPtr = copyCtx.data?.assumingMemoryBound(to: UInt8.self) {
+            for y in 0..<height {
+                memcpy(dstPtr.advanced(by: y * dstBpr), srcPtr.advanced(by: y * bpr), width * 4)
+            }
+        }
+        if let img = copyCtx.makeImage() {
+            layer.contents = img
+        }
+    }
 }
 
 final class DesktopWindow: NSWindow {
@@ -721,6 +744,75 @@ final class DisplaySurfaceController {
         panelNodes.removeAll()
     }
 
+    func exportPNG(to url: URL) throws {
+        for node in panelNodes {
+            for w in node.widgets {
+                switch w {
+                case .text(_, let slot), .table(_, let slot), .matrix(_, let slot), .atlas(_, let slot):
+                    slot.materializeCGImage()
+                case .plot(_, let slot, let axis, _):
+                    slot.materializeCGImage()
+                    axis?.materializeCGImage()
+                case .arc, .segments, .hazard:
+                    break
+                }
+            }
+        }
+        guard let root = window.contentView?.layer else {
+            throw NSError(domain: "UnderlayScreenshot", code: 1)
+        }
+        let wPt = max(1, Int(plan.windowBounds.width.rounded()))
+        let hPt = max(1, Int(plan.windowBounds.height.rounded()))
+        let outScale: CGFloat = 1.0
+        let pxW = Int(CGFloat(wPt) * outScale)
+        let pxH = Int(CGFloat(hPt) * outScale)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: pxW * 4,
+            space: cs, bitmapInfo: bitmapInfo
+        ) else {
+            throw NSError(domain: "UnderlayScreenshot", code: 2)
+        }
+        // Subtle twilight gradient backdrop simulating a dark macOS desktop wallpaper.
+        let colors = [
+            CGColor(red: 0.08, green: 0.11, blue: 0.17, alpha: 1.0),
+            CGColor(red: 0.15, green: 0.13, blue: 0.19, alpha: 1.0),
+            CGColor(red: 0.06, green: 0.08, blue: 0.12, alpha: 1.0),
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 0.52, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: 0, y: CGFloat(pxH)),
+                end: CGPoint(x: CGFloat(pxW), y: 0),
+                options: []
+            )
+        }
+        if let glow = CGGradient(
+            colorsSpace: cs,
+            colors: [
+                CGColor(red: 0.36, green: 0.24, blue: 0.18, alpha: 0.38),
+                CGColor(red: 0.08, green: 0.14, blue: 0.22, alpha: 0.0),
+            ] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            let center = CGPoint(x: CGFloat(pxW) * 0.72, y: CGFloat(pxH) * 0.36)
+            ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: CGFloat(pxW) * 0.55, options: [])
+        }
+        ctx.saveGState()
+        root.render(in: ctx)
+        ctx.restoreGState()
+        guard let cgImg = ctx.makeImage() else {
+            throw NSError(domain: "UnderlayScreenshot", code: 3)
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImg)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "UnderlayScreenshot", code: 4)
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try png.write(to: url, options: .atomic)
+    }
+
     func render(frame: RenderFrame, force: Bool = false) -> Double? {
         guard !plan.panels.isEmpty else { return nil }
         let evaluated = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) { frame.resolveMetric($0) }
@@ -783,7 +875,7 @@ final class DisplaySurfaceController {
                 return "\(p.id):\(p.name):\(p.window):\(p.status.rawValue):\(used):\(elap):\(wk):\(rstMin):\(remCents):\(p.resetLabel ?? "")"
             }.joined(separator: ",")
             return "\($0.status.freshness.rawValue)-\($0.burnState.rawValue)-\($0.errorReason ?? "")-\(costCents)-\(tokK)-\(cachePct)-\(ageMin)-\(rows)"
-        } ?? "none") : ""
+        }.map { "\(frame.aiQuotasDisplay.rawValue)-\($0)" } ?? "\(frame.aiQuotasDisplay.rawValue)-none") : ""
         let routeSig = requiredGroups.contains(.networkRoute) ? (frame.snapshot.networkRoute.map {
             let rttTenth = $0.rttMs.map { ($0.isFinite && $0 >= 0 && $0 < 1e7) ? Int(($0 * 10).rounded()) : -1 } ?? -1
             let jitTenth = $0.jitterMs.map { ($0.isFinite && $0 >= 0 && $0 < 1e7) ? Int(($0 * 10).rounded()) : -1 } ?? -1

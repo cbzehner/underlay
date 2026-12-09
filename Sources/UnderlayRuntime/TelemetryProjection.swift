@@ -30,6 +30,7 @@ public struct TelemetryFrame: Sendable {
     public let netRttHistory: [Double]
     public let packError: String?
     public let ignoredProcessKeys: Set<ProcessKey>
+    public let aiQuotasDisplay: AIQuotasDisplayMode
 
     public init(
         snapshot: TelemetrySnapshot,
@@ -37,7 +38,8 @@ public struct TelemetryFrame: Sendable {
         powerWattsHistory: [Double] = [], powerSystemWattsHistory: [Double] = [],
         diskReadHistory: [Double] = [], diskWriteHistory: [Double] = [],
         netRttHistory: [Double] = [],
-        packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
+        packError: String?, ignoredProcessKeys: Set<ProcessKey> = [],
+        aiQuotasDisplay: AIQuotasDisplayMode = .used
     ) {
         self.snapshot = snapshot
         self.cpuHistory = cpuHistory; self.memoryHistory = memoryHistory
@@ -46,6 +48,7 @@ public struct TelemetryFrame: Sendable {
         self.diskReadHistory = diskReadHistory; self.diskWriteHistory = diskWriteHistory
         self.netRttHistory = netRttHistory
         self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
+        self.aiQuotasDisplay = aiQuotasDisplay
     }
 
     public var activeRunaways: [ProcessRow] {
@@ -1025,18 +1028,29 @@ public enum TableProjector {
     private static func projectAIQuotas(
         widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
     ) -> ProjectedTable {
+        let showRemaining = frame.aiQuotasDisplay == .remaining
+        let displayColumns: [TableColumnSpec] = showRemaining ? columns.map { col in
+            if col.field == .usedPct && col.label == "USED" {
+                return TableColumnSpec(field: col.field, label: "LEFT", kind: col.kind, align: col.align, width: col.width)
+            }
+            if col.field == .quotaBar && col.label == "USAGE" {
+                return TableColumnSpec(field: col.field, label: "REMAINING", kind: col.kind, align: col.align, width: col.width)
+            }
+            return col
+        } : columns
+
         guard let quotas = frame.snapshot.aiQuotas else {
-            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for AI quota feed...", statusTone: .muted)
+            return ProjectedTable(columns: displayColumns, rows: [], statusMessage: "\(prefix)Waiting for AI quota feed...", statusTone: .muted)
         }
         if quotas.status.freshness == .permissionDenied {
             let reason = quotas.errorReason ?? "chmod 700 feeds/"
-            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)FEED BLOCKED · \(reason)", statusTone: .warning)
+            return ProjectedTable(columns: displayColumns, rows: [], statusMessage: "\(prefix)FEED BLOCKED · \(reason)", statusTone: .warning)
         }
         if quotas.status.freshness == .unavailable {
             if let reason = quotas.errorReason, !reason.isEmpty {
-                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)FEED INVALID · \(reason)", statusTone: .warning)
+                return ProjectedTable(columns: displayColumns, rows: [], statusMessage: "\(prefix)FEED INVALID · \(reason)", statusTone: .warning)
             }
-            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)NO FEED · ai-quotas.json not found", statusTone: .muted)
+            return ProjectedTable(columns: displayColumns, rows: [], statusMessage: "\(prefix)NO FEED · ai-quotas.json not found", statusTone: .muted)
         }
 
         let isStale = quotas.status.freshness == .stale
@@ -1055,7 +1069,7 @@ public enum TableProjector {
         let items = Array(quotas.providers.prefix(rowBudget))
         if items.isEmpty {
             return ProjectedTable(
-                columns: columns, rows: [],
+                columns: displayColumns, rows: [],
                 statusMessage: footer ?? "\(prefix)No providers in ai-quotas.json",
                 statusTone: isStale ? .warning : .muted
             )
@@ -1119,7 +1133,7 @@ public enum TableProjector {
 
             let resetText: String
             if let sec = row.resetInSeconds {
-                resetText = formatDuration(sec)
+                resetText = formatResetDuration(sec)
             } else if let lbl = row.resetLabel, !lbl.isEmpty {
                 resetText = lbl
             } else if let rem = row.remainingUsd {
@@ -1128,22 +1142,26 @@ public enum TableProjector {
                 resetText = "--"
             }
 
-            let cells = columns.map { col -> ProjectedTableCell in
+            let displayFrac = showRemaining ? max(0.0, 1.0 - row.usedFraction) : row.usedFraction
+            let displayMarker = row.elapsedFraction.map { showRemaining ? max(0.0, 1.0 - $0) : $0 }
+            let displaySub = row.weeklyUsedFraction.map { showRemaining ? max(0.0, 1.0 - $0) : $0 }
+
+            let cells = displayColumns.map { col -> ProjectedTableCell in
                 switch col.field {
                 case .name:
                     return ProjectedTableCell(text: "\(prefix)\(row.name)", kind: col.kind, align: col.align, tone: .neutral)
                 case .window:
                     return ProjectedTableCell(text: row.window.isEmpty ? "--" : row.window, kind: col.kind, align: col.align, tone: .muted)
                 case .quotaBar:
-                    let pct = "\(Int((row.usedFraction * 100).rounded()))%"
+                    let pct = "\(Int((displayFrac * 100).rounded()))%"
                     return ProjectedTableCell(
                         text: pct, kind: col.kind, align: col.align, tone: isStale ? .muted : barTone,
-                        meterValue: row.usedFraction,
-                        meterMarker: row.elapsedFraction,
-                        meterSubValue: row.weeklyUsedFraction
+                        meterValue: displayFrac,
+                        meterMarker: displayMarker,
+                        meterSubValue: displaySub
                     )
                 case .usedPct:
-                    let pct = "\(Int((row.usedFraction * 100).rounded()))%"
+                    let pct = "\(Int((displayFrac * 100).rounded()))%"
                     let tone: TableTone = row.usedFraction >= 0.95 ? .critical : (row.usedFraction >= 0.82 ? .warning : .neutral)
                     return ProjectedTableCell(text: pct, kind: col.kind, align: col.align, tone: tone)
                 case .pace:
@@ -1157,7 +1175,7 @@ public enum TableProjector {
             return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
         }
 
-        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: footer, statusTone: footerTone)
+        return ProjectedTable(columns: displayColumns, rows: projectedRows, statusMessage: footer, statusTone: footerTone)
     }
 
     private static func projectCodingAgents(

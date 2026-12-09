@@ -17,8 +17,8 @@ public enum DisplayAssignment: Equatable, Codable, Sendable {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch value {
         case "off": return .off
-        case "horizon": return .pack(id: "ricer", mode: .compact)
-        case "canvas": return .pack(id: "ricer", mode: .full)
+        case "horizon": return .pack(id: "overview", mode: .compact)
+        case "canvas": return .pack(id: "overview", mode: .full)
         default:
             let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
@@ -31,11 +31,26 @@ public enum DisplayAssignment: Equatable, Codable, Sendable {
     }
 }
 
+public enum AIQuotasDisplayMode: String, CaseIterable, Equatable, Codable, Sendable {
+    case used
+    case remaining
+
+    public static func parse(_ raw: String) -> AIQuotasDisplayMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "used": return .used
+        case "remaining", "left": return .remaining
+        default: return nil
+        }
+    }
+}
+
 public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var intervalAcMs: Int
     public var intervalBatteryMs: Int
     public var pauseOnLowPower: Bool
     public var hideInScreenCapture: Bool
+    public var aiQuotasDisplay: AIQuotasDisplayMode
+    public var theme: PackThemeID
     public var builtInAssignment: DisplayAssignment
     public var externalAssignment: DisplayAssignment
     public var displayAssignments: [String: DisplayAssignment]
@@ -45,14 +60,18 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         intervalBatteryMs: Int = 3_000,
         pauseOnLowPower: Bool = true,
         hideInScreenCapture: Bool = false,
-        builtInAssignment: DisplayAssignment = .pack(id: "ricer", mode: .full),
-        externalAssignment: DisplayAssignment = .pack(id: "ricer", mode: .full),
+        aiQuotasDisplay: AIQuotasDisplayMode = .used,
+        theme: PackThemeID = .terminal,
+        builtInAssignment: DisplayAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full),
+        externalAssignment: DisplayAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full),
         displayAssignments: [String: DisplayAssignment] = [:]
     ) {
         self.intervalAcMs = min(60_000, max(500, intervalAcMs))
         self.intervalBatteryMs = min(120_000, max(2_000, intervalBatteryMs))
         self.pauseOnLowPower = pauseOnLowPower
         self.hideInScreenCapture = hideInScreenCapture
+        self.aiQuotasDisplay = aiQuotasDisplay
+        self.theme = theme
         self.builtInAssignment = builtInAssignment
         self.externalAssignment = externalAssignment
         self.displayAssignments = [:]
@@ -115,6 +134,10 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
                 if let boolean = parseBool(value) { config.pauseOnLowPower = boolean }
             case "hide_in_screen_capture":
                 if let boolean = parseBool(value) { config.hideInScreenCapture = boolean }
+            case "ai_quotas_display":
+                if let mode = AIQuotasDisplayMode.parse(value) { config.aiQuotasDisplay = mode }
+            case "theme":
+                if let parsedTheme = PackThemeID.parse(value) { config.theme = parsedTheme }
             case "display.built-in", "layout.built-in":
                 if let assignment = DisplayAssignment.parse(value) { config.builtInAssignment = assignment }
             case "display.external", "layout.external":
@@ -147,6 +170,8 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             "interval_battery_ms = \(intervalBatteryMs)",
             "pause_on_low_power = \(pauseOnLowPower)",
             "hide_in_screen_capture = \(hideInScreenCapture)",
+            "ai_quotas_display = \(aiQuotasDisplay.rawValue)",
+            "theme = \(theme.rawValue)",
             "display.built-in = \(builtInAssignment.serialized)",
             "display.external = \(externalAssignment.serialized)",
         ]
