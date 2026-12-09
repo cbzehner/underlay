@@ -769,6 +769,20 @@ import Testing
         let futureSnap = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(feed), monotonicNs: 1_600, wallUnixSeconds: 1_699_999_000)
         #expect(futureSnap.burnState == .stale && futureSnap.feedAgeSeconds == nil)
 
+        // Duplicate display names carry exact topProviderUsedFraction; past resetAt clears derived pace.
+        let dupFeed = RawAIQuotaFeed(
+            generatedAtUnixSeconds: 1_700_000_000,
+            ttlSeconds: 300,
+            providers: [
+                RawAIQuotaProvider(id: "c1", name: "Claude Max", window: "7d", usedFraction: 0.20, elapsedFraction: nil, windowSeconds: 18_000, resetAtUnixSeconds: 1_699_999_000),
+                RawAIQuotaProvider(id: "c2", name: "Claude Max", window: "5h", usedFraction: 0.96, elapsedFraction: 0.50),
+            ]
+        )
+        let dupSnap = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(dupFeed), monotonicNs: 1_700, wallUnixSeconds: 1_700_000_010)
+        #expect(dupSnap.topProviderName == "Claude Max")
+        #expect(dupSnap.topProviderUsedFraction == 0.96)
+        #expect(dupSnap.providers[0].elapsedFraction == nil && dupSnap.providers[0].paceDelta == nil)
+
         // Stale snapshot at generatedAt + 200s (> ttl 120s) -> .stale
         let stale = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(feed), monotonicNs: 2_000, wallUnixSeconds: 1_700_000_200)
         #expect(stale.status.freshness == .stale)
@@ -787,5 +801,70 @@ import Testing
         engine.resetAIQuotasBaselines()
         let t2 = engine.sample(at: 20_000_000_000, wallUnixSeconds: 1_700_000_205, capabilities: [.coreFast])
         #expect(t2.aiQuotas == nil)
+    }
+
+    @Test func networkRouteClassificationSessionVolumeAndOptionalRTT() throws {
+        let rttJSON = """
+        {"schemaVersion":1,"generatedAt":1700000000,"ttlSeconds":60,"target":"1.1.1.1","rttMs":14.2,"jitterMs":1.8,"lossFraction":0.0}
+        """
+        let rttFeed = try NetworkRouteProbeLogic.parseRTTFeed(data: Data(rttJSON.utf8)).get()
+        #expect(rttFeed.target == "1.1.1.1" && abs(rttFeed.rttMs - 14.2) < 0.001)
+
+        // Reject oversized RTT timestamp and out-of-range rttMs
+        if case .failure = NetworkRouteProbeLogic.parseRTTFeed(data: Data("{\"schemaVersion\":1,\"generatedAt\":1e30,\"rttMs\":10}".utf8)) {} else {
+            Issue.record("Expected oversized RTT generatedAt rejection")
+        }
+        if case .failure = NetworkRouteProbeLogic.parseRTTFeed(data: Data("{\"schemaVersion\":1,\"generatedAt\":1700000000,\"rttMs\":99999}".utf8)) {} else {
+            Issue.record("Expected out-of-range rttMs rejection")
+        }
+
+        // Tunnel classification: direct, tunnel, full, offline
+        #expect(NetworkRouteProbeLogic.classifyTunnel(primaryName: nil, tunnels: []).mode == .offline)
+        #expect(NetworkRouteProbeLogic.classifyTunnel(primaryName: "en0", tunnels: []).mode == .direct)
+        let splitTunnel = RawNetworkTunnel(interfaceName: "utun4", serviceName: "Tailscale", hasIPv4: true, isPrimary: false)
+        let splitRes = NetworkRouteProbeLogic.classifyTunnel(primaryName: "en0", tunnels: [splitTunnel])
+        #expect(splitRes.mode == .tunnel && splitRes.active?.interfaceName == "utun4")
+        let fullTunnel = RawNetworkTunnel(interfaceName: "utun5", serviceName: "WireGuard", hasIPv4: true, isPrimary: true)
+        #expect(NetworkRouteProbeLogic.classifyTunnel(primaryName: "utun5", tunnels: [fullTunnel]).mode == .full)
+
+        // Engine tracks session Rx/Tx volume, error rates, link degradation, and optional RTT history.
+        let s0 = RawSystemSample(
+            cpuTicks: [tick(1, 0, 9)], perfLevels: [], memory: memory(), network: net("en0", 1_000, 500),
+            networkRoute: RawNetworkRouteStats(
+                primary: RawNetworkInterfaceMeta(name: "en0", hardwareKind: "Wi-Fi", mtu: 1500, baudrateBitsPerSec: 1_000_000_000, rxBytes: 1_000, txBytes: 500, rxErrors: 0, txErrors: 0, rxDrops: 0),
+                gateway: "192.168.1.1", dnsServers: ["1.1.1.1", "8.8.8.8"], hasProxy: false,
+                tunnels: [splitTunnel], rttFeed: .loaded(rttFeed)
+            )
+        )
+        let s1 = RawSystemSample(
+            cpuTicks: [tick(2, 0, 18)], perfLevels: [], memory: memory(), network: net("en0", 6_000, 2_500),
+            networkRoute: RawNetworkRouteStats(
+                primary: RawNetworkInterfaceMeta(name: "en0", hardwareKind: "Wi-Fi", mtu: 1500, baudrateBitsPerSec: 1_000_000_000, rxBytes: 6_000, txBytes: 2_500, rxErrors: 5, txErrors: 0, rxDrops: 0),
+                gateway: "192.168.1.1", dnsServers: ["1.1.1.1"], hasProxy: false,
+                tunnels: [splitTunnel], rttFeed: .loaded(rttFeed)
+            )
+        )
+        let s2 = RawSystemSample(
+            cpuTicks: [tick(3, 0, 27)], perfLevels: [], memory: memory(), network: nil,
+            networkRoute: RawNetworkRouteStats(primary: nil, gateway: nil, dnsServers: [], tunnels: [], rttFeed: .missing)
+        )
+        let engine = TelemetryEngine(probe: Trace([s0, s1, s2]), maxSampleGapSeconds: 60)
+        let r0 = engine.sample(at: 1_000_000_000, wallUnixSeconds: 1_700_000_010, capabilities: [.coreFast, .network, .networkRoute])
+        #expect(r0.networkRoute?.linkState == .online)
+        #expect(r0.networkRoute?.tunnelMode == .tunnel)
+        #expect(r0.networkRoute?.isErrorBaseline == true)
+        #expect(r0.networkRoute?.rttFreshness == .live && r0.networkRoute?.rttMs == 14.2)
+        #expect(engine.netRttHistory.count == 1)
+
+        let r1 = engine.sample(at: 2_000_000_000, wallUnixSeconds: 1_700_000_120, capabilities: [.coreFast, .network, .networkRoute])
+        #expect(r1.networkRoute?.isErrorBaseline == false)
+        #expect(abs((r1.networkRoute?.errorsPerSec ?? 0) - 5.0) < 0.01)
+        #expect(r1.networkRoute?.linkState == .degraded)
+        #expect(r1.networkRoute?.sessionRxBytes == 5_000 && r1.networkRoute?.sessionTxBytes == 2_000)
+        #expect(r1.networkRoute?.rttFreshness == .stale)
+
+        let r2 = engine.sample(at: 3_000_000_000, wallUnixSeconds: 1_700_000_121, capabilities: [.coreFast, .network, .networkRoute])
+        #expect(r2.networkRoute?.linkState == .offline)
+        #expect(r2.networkRoute?.tunnelMode == .offline)
     }
 }

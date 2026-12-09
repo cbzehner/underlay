@@ -329,6 +329,7 @@ final class SteppedRateScale {
     static let networkSteps: [Double] = [16_384, 65_536, 262_144, 1_048_576, 5_242_880, 26_214_400, 104_857_600, 524_288_000]
     static let diskSteps: [Double] = [65_536, 262_144, 1_048_576, 10_485_760, 52_428_800, 262_144_000, 1_073_741_824, 4_294_967_296, 8_589_934_592]
     static let wattSteps: [Double] = [15, 30, 60, 100, 150, 240]
+    static let msSteps: [Double] = [10, 25, 50, 100, 250, 500, 1_000, 2_500]
     private let steps: [Double]
     private(set) var ceiling: Double
     private var belowSinceNs: UInt64?
@@ -384,12 +385,16 @@ final class SteppedRateScale {
     static func shortWattLabel(_ watts: Double) -> String {
         "\(Int(watts.rounded()))W"
     }
+
+    static func shortMsLabel(_ ms: Double) -> String {
+        "\(Int(ms.rounded()))ms"
+    }
 }
 
 typealias RenderFrame = TelemetryFrame
 
 private final class PlotAxisState {
-    enum ScaleKind { case network, disk, watts }
+    enum ScaleKind { case network, disk, watts, milliseconds }
     let scale: SteppedRateScale
     var lastAxisKey: String?
     init(kind: ScaleKind = .network) {
@@ -398,6 +403,8 @@ private final class PlotAxisState {
             self.scale = SteppedRateScale(steps: SteppedRateScale.wattSteps, initialCeiling: 30)
         case .disk:
             self.scale = SteppedRateScale(steps: SteppedRateScale.diskSteps, initialCeiling: 1_048_576)
+        case .milliseconds:
+            self.scale = SteppedRateScale(steps: SteppedRateScale.msSteps, initialCeiling: 50)
         case .network:
             self.scale = SteppedRateScale(steps: SteppedRateScale.networkSteps, initialCeiling: 65_536)
         }
@@ -607,6 +614,8 @@ final class DisplaySurfaceController {
                                 scaleKind = .watts
                             } else if w.bind.contains(.diskReadHistory) || w.bind.contains(.diskWriteHistory) {
                                 scaleKind = .disk
+                            } else if w.bind.contains(.netRttHistory) {
+                                scaleKind = .milliseconds
                             } else {
                                 scaleKind = .network
                             }
@@ -750,11 +759,20 @@ final class DisplaySurfaceController {
             }.joined(separator: ",")
             return "\($0.status.freshness.rawValue)-\($0.burnState.rawValue)-\($0.errorReason ?? "")-\(costCents)-\(tokK)-\(cachePct)-\(ageMin)-\(rows)"
         } ?? "none") : ""
+        let routeSig = requiredGroups.contains(.networkRoute) ? (frame.snapshot.networkRoute.map {
+            let rttTenth = $0.rttMs.map { ($0.isFinite && $0 >= 0 && $0 < 1e7) ? Int(($0 * 10).rounded()) : -1 } ?? -1
+            let jitTenth = $0.jitterMs.map { ($0.isFinite && $0 >= 0 && $0 < 1e7) ? Int(($0 * 10).rounded()) : -1 } ?? -1
+            let lossPct = $0.lossFraction.map { Int(($0 * 100).rounded()) } ?? -1
+            let errRate = $0.isErrorBaseline ? -1 : Int(($0.errorsPerSec * 10).rounded())
+            let sRx = $0.sessionRxBytes / 1_048_576
+            let sTx = $0.sessionTxBytes / 1_048_576
+            return "\($0.status.freshness.rawValue)-\($0.linkState.rawValue)-\($0.interfaceName)-\($0.hardwareKind)-\($0.mtu ?? 0)-\(Int(($0.linkSpeedMbps ?? 0).rounded()))-\($0.gateway ?? "")-\($0.primaryDns ?? "")-\($0.dnsCount)-\($0.hasProxy)-\($0.tunnelMode.rawValue)-\($0.vpnInterface ?? "")-\($0.vpnServiceName ?? "")-\($0.vpnCount)-\(errRate)-\(sRx)-\(sTx)-\($0.rttFreshness.rawValue)-\(rttTenth)-\(jitTenth)-\(lossPct)-\($0.rttTarget ?? "")"
+        } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
-        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(seriesSig)"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -898,6 +916,9 @@ final class DisplaySurfaceController {
                         case .aiQuotaState:
                             let state = frame.aiQuotaStateLabel
                             layer.isHidden = (state != "HOT" && state != "CRITICAL")
+                        case .netLinkState:
+                            let state = frame.netLinkStateLabel
+                            layer.isHidden = (state != "DEGRADED" && state != "OFFLINE")
                         case .memoryPressure, nil:
                             let p = frame.snapshot.memory.pressure
                             layer.isHidden = (p != .warning && p != .critical)
@@ -925,6 +946,7 @@ final class DisplaySurfaceController {
         let isSignedWatts = (w.bind.count == 1 && w.bind[0] == .powerWattsHistory)
         let isSystemWatts = !isSignedWatts && w.bind.contains(.powerSystemWattsHistory)
         let isWatts = isSignedWatts || isSystemWatts
+        let isMs = w.bind.contains { $0.seriesUnit == .milliseconds }
         let isMirror = (style == .mirror && w.bind.count == 2) || isSignedWatts
         let isRate = w.bind.contains { $0.seriesUnit == .bytesPerSec }
         let deadband = isRate ? 128.0 : 0.0
@@ -940,7 +962,7 @@ final class DisplaySurfaceController {
             txSeries = w.bind.count > 1 ? Array(frame.resolveSeries(w.bind[1]).suffix(maxSamples)) : []
         }
         let maxV: Double
-        if isRate || isWatts {
+        if isRate || isWatts || isMs {
             let peak = max(rxSeries.max() ?? 0, txSeries.max() ?? 0)
             maxV = axisState.scale.update(visiblePeak: peak, nowNs: frame.snapshot.monotonicNs)
         } else {
@@ -1004,7 +1026,7 @@ final class DisplaySurfaceController {
                 }
             }
             let bindTag = w.bind.map(\.rawValue).joined(separator: ",")
-            let modeKey = isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isRate ? (isMirror ? "rm-\(bindTag)-\(Int(maxV))" : "rs-\(bindTag)-\(Int(maxV))") : (isMirror ? "pm" : "ps")))
+            let modeKey = isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isMs ? (isMirror ? "msm-\(Int(maxV))" : "ms-\(Int(maxV))") : (isRate ? (isMirror ? "rm-\(bindTag)-\(Int(maxV))" : "rs-\(bindTag)-\(Int(maxV))") : (isMirror ? "pm" : "ps"))))
             if axisState.lastAxisKey != modeKey {
                 axisState.lastAxisKey = modeKey
                 let atlas = GlyphAtlasCache.shared.atlas(size: 9.5, scale: axisSlot.scale)
@@ -1033,11 +1055,19 @@ final class DisplaySurfaceController {
                         topLabel = "\(p0)\(SteppedRateScale.shortLabel(maxV))"
                         midLabel = "0"
                         botLabel = "\(p1)\(SteppedRateScale.shortLabel(maxV))"
+                    } else if isMs {
+                        topLabel = SteppedRateScale.shortMsLabel(maxV)
+                        midLabel = "0ms"
+                        botLabel = SteppedRateScale.shortMsLabel(maxV)
                     } else {
                         topLabel = "100%"
                         midLabel = "0"
                         botLabel = "100%"
                     }
+                } else if isMs {
+                    topLabel = SteppedRateScale.shortMsLabel(maxV)
+                    midLabel = SteppedRateScale.shortMsLabel(maxV * 0.5)
+                    botLabel = "0ms"
                 } else if isRate {
                     topLabel = SteppedRateScale.shortLabel(maxV)
                     midLabel = SteppedRateScale.shortLabel(maxV * 0.5)

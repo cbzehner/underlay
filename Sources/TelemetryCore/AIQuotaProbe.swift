@@ -118,6 +118,7 @@ public struct AIQuotaSnapshot: Equatable, Codable, Sendable {
     public var maxPaceDelta: Double?
     public var hotProviderCount: Int
     public var topProviderName: String?
+    public var topProviderUsedFraction: Double?
     public var todayCostUsd: Double?
     public var todayTokens: Double?
     public var cacheHitFraction: Double?
@@ -134,6 +135,7 @@ public struct AIQuotaSnapshot: Equatable, Codable, Sendable {
         maxPaceDelta: Double? = nil,
         hotProviderCount: Int = 0,
         topProviderName: String? = nil,
+        topProviderUsedFraction: Double? = nil,
         todayCostUsd: Double? = nil,
         todayTokens: Double? = nil,
         cacheHitFraction: Double? = nil,
@@ -146,6 +148,7 @@ public struct AIQuotaSnapshot: Equatable, Codable, Sendable {
         self.providers = providers; self.burnState = burnState
         self.maxUsedFraction = maxUsedFraction; self.maxPaceDelta = maxPaceDelta
         self.hotProviderCount = hotProviderCount; self.topProviderName = topProviderName
+        self.topProviderUsedFraction = topProviderUsedFraction
         self.todayCostUsd = todayCostUsd; self.todayTokens = todayTokens
         self.cacheHitFraction = cacheHitFraction
         self.generatedAtUnixSeconds = generatedAtUnixSeconds; self.ttlSeconds = ttlSeconds
@@ -334,7 +337,7 @@ public enum AIQuotaProbeLogic {
                 if let explicit = p.elapsedFraction {
                     derivedElapsed = clampFraction(explicit)
                 } else if let resetAt = p.resetAtUnixSeconds, let winSec = p.windowSeconds, winSec > 0,
-                          let wall = wallUnixSeconds, wall.isFinite {
+                          let wall = wallUnixSeconds, wall.isFinite, wall < resetAt {
                     let windowStart = resetAt - winSec
                     derivedElapsed = clampFraction((wall - windowStart) / winSec)
                 } else {
@@ -388,6 +391,7 @@ public enum AIQuotaProbeLogic {
                 maxPaceDelta: maxPace,
                 hotProviderCount: hotCount,
                 topProviderName: topRow?.name,
+                topProviderUsedFraction: topRow?.usedFraction,
                 todayCostUsd: feed.todayCostUsd,
                 todayTokens: feed.todayTokens,
                 cacheHitFraction: feed.cacheHitFraction,

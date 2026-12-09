@@ -201,6 +201,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetPowerBaselines()
             self?.engine.resetStorageBaselines()
             self?.engine.resetAIQuotasBaselines()
+            self?.engine.resetNetworkRouteBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
@@ -216,6 +217,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetPowerBaselines()
             self?.engine.resetStorageBaselines()
             self?.engine.resetAIQuotasBaselines()
+            self?.engine.resetNetworkRouteBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
@@ -269,6 +271,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.storage) { caps.insert(.storage) }
             if g.contains(.storagePurgeable) { caps.insert(.storage); caps.insert(.storagePurgeable) }
             if g.contains(.aiQuotas) { caps.insert(.aiQuotas) }
+            if g.contains(.networkRoute) { caps.insert(.networkRoute) }
         }
         let prev = setActiveCapabilities(caps)
         if prev.contains(.processes) && !caps.contains(.processes) {
@@ -310,6 +313,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.aiQuotasNextDueNs = 0
             }
         }
+        if prev.contains(.networkRoute) && !caps.contains(.networkRoute) {
+            clearStaleNetworkRouteSnapshot()
+            tickQueue.async { [weak self] in self?.engine.resetNetworkRouteBaselines() }
+        }
     }
 
     private func clearStaleProcessSnapshot() {
@@ -322,6 +329,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -338,6 +346,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -353,6 +362,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -368,6 +378,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+    }
+
+    private func clearStaleNetworkRouteSnapshot() {
+        if let existing = lastFrame, existing.snapshot.networkRoute != nil {
+            var snap = existing.snapshot
+            snap.networkRoute = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -464,6 +491,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
                 powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
                 diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                netRttHistory: existing.netRttHistory,
                 packError: existing.packError, ignoredProcessKeys: ignoredRunaways
             )
         }
@@ -505,6 +533,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             netRxHistory: frame.netRxHistory, netTxHistory: frame.netTxHistory,
             powerWattsHistory: frame.powerWattsHistory, powerSystemWattsHistory: frame.powerSystemWattsHistory,
             diskReadHistory: frame.diskReadHistory, diskWriteHistory: frame.diskWriteHistory,
+            netRttHistory: frame.netRttHistory,
             packError: frame.packError, ignoredProcessKeys: ignoredRunaways
         )
     }
@@ -563,6 +592,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             powerSystemWattsHistory: engine.powerSystemWattsHistory.orderedElements(),
             diskReadHistory: engine.diskReadHistory.orderedElements(),
             diskWriteHistory: engine.diskWriteHistory.orderedElements(),
+            netRttHistory: engine.netRttHistory.orderedElements(),
             packError: packStore.lastErrorSummary()
         )
         DispatchQueue.main.async { [weak self] in
@@ -591,6 +621,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStalePowerSnapshot()
             clearStaleStorageSnapshot()
             clearStaleAIQuotasSnapshot()
+            clearStaleNetworkRouteSnapshot()
             return
         }
         let gen = generation

@@ -11,6 +11,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let storage = Self(rawValue: 1 << 5)
     public static let storagePurgeable = Self(rawValue: 1 << 6)
     public static let aiQuotas = Self(rawValue: 1 << 7)
+    public static let networkRoute = Self(rawValue: 1 << 8)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -50,13 +51,20 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case aiTopProvider = "ai.topProvider"
     case aiTodayCostUsd = "ai.todayCostUsd", aiTodayTokens = "ai.todayTokens", aiCacheHitFraction = "ai.cacheHitFraction"
     case aiFeedAgeSec = "ai.feedAgeSec"
+    case netLinkState = "net.linkState", netTunnelMode = "net.tunnelMode"
+    case netHardwareKind = "net.hardwareKind", netVpnInterface = "net.vpnInterface", netVpnCount = "net.vpnCount"
+    case netDnsPrimary = "net.dnsPrimary", netDnsCount = "net.dnsCount", netGateway = "net.gateway"
+    case netMtu = "net.mtu", netLinkSpeedMbps = "net.linkSpeedMbps", netErrorsPerSec = "net.errorsPerSec"
+    case netSessionRxBytes = "net.sessionRxBytes", netSessionTxBytes = "net.sessionTxBytes"
+    case netRttMs = "net.rttMs", netJitterMs = "net.jitterMs", netLossFraction = "net.lossFraction", netRttTarget = "net.rttTarget"
+    case netRttHistory = "net.rttHistory"
 
     public var kind: MetricKind {
         switch self {
-        case .networkInterface, .diskVolumeName, .aiTopProvider: return .string
-        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory: return .series
+        case .networkInterface, .diskVolumeName, .aiTopProvider, .netHardwareKind, .netVpnInterface, .netDnsPrimary, .netGateway, .netRttTarget: return .string
+        case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory, .netRttHistory: return .series
         case .cpuCores, .memorySegments, .diskSegments: return .vector
-        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState: return .state
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode: return .state
         case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas: return .table
         default: return .scalar
         }
@@ -84,6 +92,11 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
              .aiHotCount, .aiProviderCount, .aiTopProvider,
              .aiTodayCostUsd, .aiTodayTokens, .aiCacheHitFraction, .aiFeedAgeSec:
             return .aiQuotas
+        case .netLinkState, .netTunnelMode, .netHardwareKind, .netVpnInterface, .netVpnCount,
+             .netDnsPrimary, .netDnsCount, .netGateway, .netMtu, .netLinkSpeedMbps, .netErrorsPerSec,
+             .netSessionRxBytes, .netSessionTxBytes, .netRttMs, .netJitterMs, .netLossFraction,
+             .netRttTarget, .netRttHistory:
+            return .networkRoute
         default: return .coreFast
         }
     }
@@ -98,12 +111,14 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .powerLowPowerMode: return ["on", "off", "unavailable"]
         case .diskHeadroomState: return ["nominal", "tight", "low", "critical", "unavailable"]
         case .aiQuotaState: return ["nominal", "hot", "critical", "stale", "unavailable"]
+        case .netLinkState: return ["online", "degraded", "offline", "unavailable"]
+        case .netTunnelMode: return ["direct", "tunnel", "full", "offline", "unavailable"]
         default: return nil
         }
     }
 
     public enum SeriesUnit: Equatable, Sendable {
-        case fraction, bytesPerSec, watts, signedWatts
+        case fraction, bytesPerSec, watts, signedWatts, milliseconds
     }
 
     public var seriesUnit: SeriesUnit? {
@@ -112,6 +127,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .networkRxHistory, .networkTxHistory, .diskReadHistory, .diskWriteHistory: return .bytesPerSec
         case .powerSystemWattsHistory: return .watts
         case .powerWattsHistory: return .signedWatts
+        case .netRttHistory: return .milliseconds
         default: return nil
         }
     }
@@ -211,12 +227,30 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .aiTodayTokens: return "Today's reported AI token count from local feed"
         case .aiCacheHitFraction: return "Reported prompt cache hit fraction (0..1) from local feed"
         case .aiFeedAgeSec: return "Age of local AI quota feed in seconds"
+        case .netLinkState: return "Primary network link state (online|degraded|offline|unavailable)"
+        case .netTunnelMode: return "Active VPN/tunnel routing mode (direct|tunnel|full|offline|unavailable)"
+        case .netHardwareKind: return "Primary interface hardware type (Wi-Fi, Ethernet, Thunderbolt, Tunnel)"
+        case .netVpnInterface: return "Active VPN/tunnel interface name (e.g. utun4)"
+        case .netVpnCount: return "Count of active routed VPN/tunnel interfaces"
+        case .netDnsPrimary: return "Primary configured DNS resolver address"
+        case .netDnsCount: return "Count of configured DNS resolvers"
+        case .netGateway: return "Default router IP address"
+        case .netMtu: return "Primary interface MTU in bytes"
+        case .netLinkSpeedMbps: return "Reported primary interface link speed in Mbps"
+        case .netErrorsPerSec: return "Primary interface packet errors and drops per second"
+        case .netSessionRxBytes: return "Cumulative primary interface received bytes observed while route sampling is active"
+        case .netSessionTxBytes: return "Cumulative primary interface transmitted bytes observed while route sampling is active"
+        case .netRttMs: return "Optional round-trip latency in milliseconds from local net-rtt.json feed"
+        case .netJitterMs: return "Optional latency jitter in milliseconds from local net-rtt.json feed"
+        case .netLossFraction: return "Optional packet loss fraction (0..1) from local net-rtt.json feed"
+        case .netRttTarget: return "Optional RTT probe target label from local net-rtt.json feed"
+        case .netRttHistory: return "Recent optional RTT latency series in milliseconds"
         }
     }
 }
 
 public enum ValueFormat: String, CaseIterable, Codable, Sendable {
-    case pct0, pct1, signedPct0, gib1, bytes, rate, perSec, watts, signedWatts, duration, usd, count, int, float1, float2, str, state, uptime
+    case pct0, pct1, signedPct0, gib1, bytes, rate, perSec, watts, signedWatts, duration, usd, count, ms, mbps, int, float1, float2, str, state, uptime
 }
 
 public enum MetricValue: Equatable, Sendable {
@@ -318,6 +352,8 @@ public struct TextTemplate: Equatable, Sendable {
                     case .duration: return formatDuration(value)
                     case .usd: return formatUSD(value)
                     case .count: return formatCompactCount(value)
+                    case .ms: return formatMilliseconds(value)
+                    case .mbps: return formatMbps(value)
                     case .int: return formatFixed(value, digits: 0)
                     case .float2: return formatFixed(value, digits: 2)
                     case .uptime: return formatUptime(value)
@@ -410,6 +446,19 @@ public func formatSignedPct0(_ value: Double) -> String {
     let pct = Int((value * 100).rounded())
     if pct > 0 { return "+\(pct)%" }
     return "\(pct)%"
+}
+
+public func formatMilliseconds(_ value: Double) -> String {
+    guard value.isFinite, value >= 0, value < 1e9 else { return "--" }
+    if value > 0 && value < 0.5 { return "<1ms" }
+    if value < 100 { return formatFixed(value, digits: 1) + "ms" }
+    return formatFixed(value, digits: 0) + "ms"
+}
+
+public func formatMbps(_ value: Double) -> String {
+    guard value.isFinite, value > 0, value < 1e9 else { return "--" }
+    if value >= 1_000 { return formatFixed(value / 1_000, digits: value >= 10_000 ? 0 : 1) + "G" }
+    return formatFixed(value, digits: 0) + "M"
 }
 
 public struct RGBA8: Equatable, Hashable, Codable, Sendable {

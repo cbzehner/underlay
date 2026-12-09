@@ -9,10 +9,13 @@ public final class DarwinSystemProbe: SystemProbe {
     private let dynamicStore: SCDynamicStore?
     private let storageProbe = DarwinStorageProbe()
     private let aiQuotaProbe: DarwinAIQuotaProbe
+    private let networkRouteProbe: DarwinNetworkRouteProbe
     public init(feedsDirectory: URL? = nil) {
         hostPort = mach_host_self()
         dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.underlay" as CFString, nil, nil)
-        aiQuotaProbe = DarwinAIQuotaProbe(directoryURL: feedsDirectory ?? HardenedFeedReader.defaultFeedsDirectory())
+        let resolvedFeeds = feedsDirectory ?? HardenedFeedReader.defaultFeedsDirectory()
+        aiQuotaProbe = DarwinAIQuotaProbe(directoryURL: resolvedFeeds)
+        networkRouteProbe = DarwinNetworkRouteProbe(feedsDirectoryURL: resolvedFeeds)
         totalMemory = Self.integerSysctl("hw.memsize", as: UInt64.self) ?? 0
         let count = Self.integerSysctl("hw.nperflevels", as: UInt32.self) ?? 0
         perfLevels = (0..<count).map { index in
@@ -52,6 +55,9 @@ public final class DarwinSystemProbe: SystemProbe {
         let aiQuotas = capabilities.contains(.aiQuotas)
             ? aiQuotaProbe.readRawAIQuotas()
             : nil
+        let networkRoute = capabilities.contains(.networkRoute)
+            ? networkRouteProbe.readRawRoute(includeRTTFeed: true)
+            : nil
         return RawSystemSample(
             cpuTicks: needsCPU ? readCPU() : [],
             perfLevels: perfLevels,
@@ -60,7 +66,8 @@ public final class DarwinSystemProbe: SystemProbe {
             host: HostSnapshot(load1m: load, uptimeSeconds: readUptimeSeconds()),
             power: power,
             storage: storage,
-            aiQuotas: aiQuotas
+            aiQuotas: aiQuotas,
+            networkRoute: networkRoute
         )
     }
     private func readUptimeSeconds() -> Double {

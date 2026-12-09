@@ -28,6 +28,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.storage) { names.append("storage") }
     if group.contains(.storagePurgeable) { names.append("storagePurgeable") }
     if group.contains(.aiQuotas) { names.append("aiQuotas") }
+    if group.contains(.networkRoute) { names.append("networkRoute") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
@@ -82,6 +83,13 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .aiHotCount: .number(1), .aiProviderCount: .number(4), .aiTopProvider: .string("Claude Max"),
                 .aiTodayCostUsd: .number(7.85), .aiTodayTokens: .number(4_100_000), .aiCacheHitFraction: .number(0.82),
                 .aiFeedAgeSec: .number(24),
+                .netLinkState: .state("ONLINE"), .netTunnelMode: .state("TUNNEL"),
+                .netHardwareKind: .string("Wi-Fi"), .netVpnInterface: .string("utun4 Tailscale"),
+                .netVpnCount: .number(1), .netDnsPrimary: .string("1.1.1.1"), .netDnsCount: .number(2),
+                .netGateway: .string("192.168.1.1"), .netMtu: .number(1500), .netLinkSpeedMbps: .number(1000),
+                .netErrorsPerSec: .number(0), .netSessionRxBytes: .number(1_450_000_000), .netSessionTxBytes: .number(280_000_000),
+                .netRttMs: .number(14.2), .netJitterMs: .number(1.8), .netLossFraction: .number(0),
+                .netRttTarget: .string("1.1.1.1"),
             ]
             var i = 1
             while i < options.count {
@@ -219,8 +227,8 @@ func output(_ snapshot: TelemetrySnapshot) {
         if let ai = snapshot.aiQuotas, ai.status.freshness == .live || ai.status.freshness == .stale {
             var bits: [String] = [ai.burnState.label]
             if let top = ai.topProviderName {
-                if let topRow = ai.providers.first(where: { $0.name == top }) {
-                    bits.append("\(top) \(Int((topRow.usedFraction * 100).rounded()))%")
+                if let used = ai.topProviderUsedFraction {
+                    bits.append("\(top) \(Int((used * 100).rounded()))%")
                 } else {
                     bits.append(top)
                 }
@@ -228,12 +236,19 @@ func output(_ snapshot: TelemetrySnapshot) {
             if let cost = ai.todayCostUsd { bits.append(formatUSD(cost)) }
             line += "  AI \(bits.joined(separator: " "))"
         }
+        if let nr = snapshot.networkRoute, nr.status.freshness != .unavailable {
+            var bits: [String] = [nr.hardwareKind, nr.linkState.label, nr.tunnelMode.label]
+            if let vpn = nr.vpnInterface { bits.append(vpn) }
+            if let dns = nr.primaryDns { bits.append("DNS \(dns)") }
+            if nr.rttFreshness == .live, let ms = nr.rttMs { bits.append("RTT \(formatMilliseconds(ms))") }
+            line += "  Route \(bits.joined(separator: " · "))"
+        }
         print(line)
     }
     fflush(stdout)
 }
-let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage]
-let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas]
+let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute]
 switch mode {
 case .once:
     _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFastCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))

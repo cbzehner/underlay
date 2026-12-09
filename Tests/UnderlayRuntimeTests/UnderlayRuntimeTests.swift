@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 11)
+        #expect(BuiltInPacks.all.count == 12)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -848,5 +848,82 @@ import Testing
         let eval = RuleEvaluator()
         let res = eval.evaluate(rules: quota.rules, sampleMonotonicNs: 3_000) { liveFrame.resolveMetric($0) }
         #expect(res.perPanel["aiQuotas"]?.chrome == .hazard)
+
+        // Degraded provider at >=95% usage carries critical pill tone matching meter & highlight
+        let degCrit = AIQuotaProviderRow(id: "claude", name: "Claude", window: "5h", usedFraction: 0.96, paceLevel: .critical, status: .degraded)
+        let degAI = AIQuotaSnapshot(providers: [degCrit], burnState: .critical, hotProviderCount: 1, status: DomainStatus(freshness: .live, updatedMonotonicNs: 5_000))
+        let degFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 5_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: degAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        let degProj = TableProjector.project(widget: aiTableWidget, availableWidthPt: 520, frame: degFrame)
+        #expect(degProj.rows[0].cells[4].text == "DEGRADED" && degProj.rows[0].cells[4].tone == .critical)
+    }
+
+    @Test func linkPackRouteMetricsFormatsAndHazardRules() throws {
+        #expect(formatMilliseconds(0.2) == "<1ms")
+        #expect(formatMilliseconds(14.2) == "14.2ms")
+        #expect(formatMilliseconds(185.4) == "185ms")
+        #expect(formatMbps(1000) == "1.0G")
+        #expect(formatMbps(10_000) == "10G")
+        #expect(formatMbps(300) == "300M")
+
+        let linkSrc = try #require(BuiltInPacks.source(id: "link"))
+        let link = try PackCompiler.compile(data: Data(linkSrc.json5.utf8)).get()
+        #expect(link.requiredGroups.contains(.networkRoute))
+        #expect(link.requiredGroups.contains(.network))
+
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: link, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                #expect(plan.requiredGroups.contains(.networkRoute))
+            }
+        }
+
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'net-hz', name: 'Net Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'net.linkState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 120_000, txBytesPerSec: 40_000, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 117, txKBPerSec: 39)
+
+        let offlineRoute = NetworkRouteSnapshot(
+            linkState: .offline, interfaceName: "none", hardwareKind: "Offline",
+            tunnelMode: .offline, rttMs: 14.2, jitterMs: 1.8, rttTarget: "1.1.1.1", rttFreshness: .live,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let offlineFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, networkRoute: offlineRoute),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], netRttHistory: [14.2], packError: nil
+        )
+        #expect(offlineFrame.resolveMetric(.netLinkState) == .state("OFFLINE"))
+        #expect(offlineFrame.resolveMetric(.netTunnelMode) == .state("OFFLINE"))
+        // Offline host suppresses RTT even if local feed is still within TTL
+        #expect(offlineFrame.resolveMetric(.netRttMs) == .unavailable)
+        #expect(offlineFrame.resolveMetric(.netJitterMs) == .unavailable)
+        #expect(offlineFrame.resolveSeries(.netRttHistory) == [14.2])
+
+        // Expired (stale) RTT feed returns .unavailable so stale latency does not linger forever
+        let staleRttRoute = NetworkRouteSnapshot(
+            linkState: .online, interfaceName: "en0", hardwareKind: "Wi-Fi",
+            tunnelMode: .direct, rttMs: 14.2, jitterMs: 1.8, rttTarget: "1.1.1.1", rttFreshness: .stale,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 2_000)
+        )
+        let staleRttFrame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 2_000, cpu: cpu, memory: mem, network: net, quantized: quant, networkRoute: staleRttRoute),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(staleRttFrame.resolveMetric(.netRttMs) == .unavailable)
+        #expect(staleRttFrame.resolveMetric(.netRttTarget) == .unavailable)
+
+        let eval = RuleEvaluator()
+        let res = eval.evaluate(rules: link.rules, sampleMonotonicNs: 1_000) { offlineFrame.resolveMetric($0) }
+        #expect(res.perPanel["route"]?.chrome == .hazard)
     }
 }

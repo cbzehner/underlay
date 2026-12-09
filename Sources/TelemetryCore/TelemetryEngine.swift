@@ -8,6 +8,11 @@ public final class TelemetryEngine {
     private var lastStorage: StorageSnapshot?
     private var lastRawAIQuotas: (raw: RawAIQuotaSample, updatedNs: UInt64)?
     private var lastAIQuotas: AIQuotaSnapshot?
+    private var lastNetworkRoute: NetworkRouteSnapshot?
+    private var previousRouteCounters: (iface: String, rx: UInt64, tx: UInt64, errs: UInt64, timeNs: UInt64)?
+    private var lastRttGeneratedAt: Double?
+    private var sessionRxBytes: UInt64 = 0
+    private var sessionTxBytes: UInt64 = 0
     private let maxGap: Double
     private let idleFloor: Double
     private var previousCPU: [CoreCPUTicks]?
@@ -23,6 +28,7 @@ public final class TelemetryEngine {
     public private(set) var powerSystemWattsHistory: RingBuffer<Double>
     public private(set) var diskReadHistory: RingBuffer<Double>
     public private(set) var diskWriteHistory: RingBuffer<Double>
+    public private(set) var netRttHistory: RingBuffer<Double>
     public private(set) var lastSnapshot: TelemetrySnapshot?
     public init(probe: SystemProbe, historyCapacity: Int = 120, maxSampleGapSeconds: Double = 60, networkIdleFloorBytesPerSec: Double = 1024, processSampler: ProcessSampler? = nil) {
         precondition(maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && networkIdleFloorBytesPerSec.isFinite && networkIdleFloorBytesPerSec >= 0)
@@ -30,6 +36,7 @@ public final class TelemetryEngine {
         cpuHistory = RingBuffer(capacity: historyCapacity); memoryHistory = RingBuffer(capacity: historyCapacity); netRxHistory = RingBuffer(capacity: historyCapacity); netTxHistory = RingBuffer(capacity: historyCapacity)
         powerWattsHistory = RingBuffer(capacity: historyCapacity); powerSystemWattsHistory = RingBuffer(capacity: historyCapacity)
         diskReadHistory = RingBuffer(capacity: historyCapacity); diskWriteHistory = RingBuffer(capacity: historyCapacity)
+        netRttHistory = RingBuffer(capacity: historyCapacity)
     }
     public func sample(at monotonicNs: UInt64, wallUnixSeconds: Double? = nil) -> TelemetrySnapshot {
         sample(at: monotonicNs, wallUnixSeconds: wallUnixSeconds, capabilities: [.coreFast, .perCore, .network])
@@ -45,6 +52,11 @@ public final class TelemetryEngine {
     public func resetAIQuotasBaselines() {
         lastRawAIQuotas = nil
         lastAIQuotas = nil
+    }
+    public func resetNetworkRouteBaselines() {
+        lastNetworkRoute = nil
+        previousRouteCounters = nil
+        lastRttGeneratedAt = nil
     }
     public func clearPurgeableCache() {
         cachedPurgeable = nil
@@ -291,6 +303,96 @@ public final class TelemetryEngine {
             }
             aiQuotas = rebuilt
         }
+        if capabilities.contains(.networkRoute) {
+            if let rawRoute = raw.networkRoute {
+                var errorsPerSec = 0.0
+                var isErrorBaseline = true
+                if let primary = rawRoute.primary {
+                    let totalErrs = primary.rxErrors &+ primary.txErrors &+ primary.rxDrops
+                    if let prev = previousRouteCounters, prev.iface == primary.name, monotonicNs > prev.timeNs {
+                        let dt = Double(monotonicNs - prev.timeNs) / 1e9
+                        if dt <= maxGap {
+                            if primary.rxBytes >= prev.rx { sessionRxBytes &+= (primary.rxBytes - prev.rx) }
+                            if primary.txBytes >= prev.tx { sessionTxBytes &+= (primary.txBytes - prev.tx) }
+                            if totalErrs >= prev.errs {
+                                errorsPerSec = Double(totalErrs - prev.errs) / dt
+                                isErrorBaseline = false
+                            }
+                        }
+                    }
+                    previousRouteCounters = (primary.name, primary.rxBytes, primary.txBytes, totalErrs, monotonicNs)
+                } else {
+                    previousRouteCounters = nil
+                }
+
+                let rtt = NetworkRouteProbeLogic.evaluateRTT(sample: rawRoute.rttFeed, wallUnixSeconds: wallUnixSeconds)
+                let tunnelInfo = NetworkRouteProbeLogic.classifyTunnel(primaryName: rawRoute.primary?.name, tunnels: rawRoute.tunnels)
+                let linkState = NetworkRouteProbeLogic.classifyLinkState(
+                    primary: rawRoute.primary,
+                    dnsCount: rawRoute.dnsServers.count,
+                    errorsPerSec: errorsPerSec,
+                    isErrorBaseline: isErrorBaseline,
+                    rttMs: rtt.rttMs,
+                    lossFraction: rtt.lossFraction,
+                    rttFreshness: rtt.freshness
+                )
+                if linkState != .offline, rtt.freshness == .live, let ms = rtt.rttMs,
+                   case .loaded(let feed) = rawRoute.rttFeed {
+                    if lastRttGeneratedAt != feed.generatedAtUnixSeconds {
+                        lastRttGeneratedAt = feed.generatedAtUnixSeconds
+                        netRttHistory.append(ms)
+                    }
+                } else if rtt.freshness != .live || linkState == .offline {
+                    lastRttGeneratedAt = nil
+                }
+                let speedMbps: Double? = (rawRoute.primary?.baudrateBitsPerSec ?? 0) > 0
+                    ? Double(rawRoute.primary!.baudrateBitsPerSec) / 1_000_000.0
+                    : nil
+                let mtu: UInt32? = (rawRoute.primary?.mtu ?? 0) > 0 ? rawRoute.primary?.mtu : nil
+
+                lastNetworkRoute = NetworkRouteSnapshot(
+                    linkState: linkState,
+                    interfaceName: rawRoute.primary?.name ?? "none",
+                    hardwareKind: rawRoute.primary?.hardwareKind ?? "Offline",
+                    mtu: mtu,
+                    linkSpeedMbps: speedMbps,
+                    gateway: rawRoute.gateway,
+                    primaryDns: rawRoute.dnsServers.first,
+                    dnsCount: rawRoute.dnsServers.count,
+                    dnsServers: rawRoute.dnsServers,
+                    hasProxy: rawRoute.hasProxy,
+                    tunnelMode: tunnelInfo.mode,
+                    vpnInterface: tunnelInfo.active?.interfaceName,
+                    vpnServiceName: tunnelInfo.active?.serviceName,
+                    vpnCount: rawRoute.tunnels.count,
+                    errorsPerSec: errorsPerSec,
+                    isErrorBaseline: isErrorBaseline,
+                    sessionRxBytes: sessionRxBytes,
+                    sessionTxBytes: sessionTxBytes,
+                    rttMs: rtt.rttMs,
+                    jitterMs: rtt.jitterMs,
+                    lossFraction: rtt.lossFraction,
+                    rttTarget: rtt.target,
+                    rttFreshness: rtt.freshness,
+                    status: DomainStatus(freshness: .live, updatedMonotonicNs: monotonicNs)
+                )
+            } else {
+                previousRouteCounters = nil
+                lastNetworkRoute = NetworkRouteSnapshot(
+                    linkState: .unavailable,
+                    status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: monotonicNs)
+                )
+            }
+        }
+        var networkRoute = lastNetworkRoute
+        if !capabilities.contains(.networkRoute), var cached = networkRoute,
+           cached.status.freshness == .live,
+           let updated = cached.status.updatedMonotonicNs,
+           monotonicNs > updated,
+           Double(monotonicNs - updated) / 1e9 > maxGap {
+            cached.status.freshness = .stale
+            networkRoute = cached
+        }
         let sampleCPU = capabilities.contains(.coreFast) || capabilities.contains(.perCore)
         let cpu: CPUSnapshot
         if sampleCPU {
@@ -355,7 +457,8 @@ public final class TelemetryEngine {
         let snapshot = TelemetrySnapshot(
             monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds,
             cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host,
-            processes: processes, power: power, storage: storage, aiQuotas: aiQuotas
+            processes: processes, power: power, storage: storage, aiQuotas: aiQuotas,
+            networkRoute: networkRoute
         )
         lastSnapshot = snapshot
         return snapshot

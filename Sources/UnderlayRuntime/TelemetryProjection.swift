@@ -27,6 +27,7 @@ public struct TelemetryFrame: Sendable {
     public let cpuHistory, memoryHistory, netRxHistory, netTxHistory: [Double]
     public let powerWattsHistory, powerSystemWattsHistory: [Double]
     public let diskReadHistory, diskWriteHistory: [Double]
+    public let netRttHistory: [Double]
     public let packError: String?
     public let ignoredProcessKeys: Set<ProcessKey>
 
@@ -35,6 +36,7 @@ public struct TelemetryFrame: Sendable {
         cpuHistory: [Double], memoryHistory: [Double], netRxHistory: [Double], netTxHistory: [Double],
         powerWattsHistory: [Double] = [], powerSystemWattsHistory: [Double] = [],
         diskReadHistory: [Double] = [], diskWriteHistory: [Double] = [],
+        netRttHistory: [Double] = [],
         packError: String?, ignoredProcessKeys: Set<ProcessKey> = []
     ) {
         self.snapshot = snapshot
@@ -42,6 +44,7 @@ public struct TelemetryFrame: Sendable {
         self.netRxHistory = netRxHistory; self.netTxHistory = netTxHistory
         self.powerWattsHistory = powerWattsHistory; self.powerSystemWattsHistory = powerSystemWattsHistory
         self.diskReadHistory = diskReadHistory; self.diskWriteHistory = diskWriteHistory
+        self.netRttHistory = netRttHistory
         self.packError = packError; self.ignoredProcessKeys = ignoredProcessKeys
     }
 
@@ -106,6 +109,16 @@ public struct TelemetryFrame: Sendable {
     public var aiQuotaStateLabel: String {
         guard let q = snapshot.aiQuotas else { return "UNAVAILABLE" }
         return q.burnState.label.uppercased()
+    }
+
+    public var netLinkStateLabel: String {
+        guard let r = snapshot.networkRoute, r.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return r.linkState.label.uppercased()
+    }
+
+    public var netTunnelModeLabel: String {
+        guard let r = snapshot.networkRoute, r.status.freshness != .unavailable else { return "UNAVAILABLE" }
+        return r.tunnelMode.rawValue.uppercased()
     }
 
     public func resolveMetric(_ id: MetricID) -> MetricValue {
@@ -255,6 +268,61 @@ public struct TelemetryFrame: Sendable {
             guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
                   let v = q.feedAgeSeconds else { return .unavailable }
             return .number(v)
+        case .netLinkState:
+            return .state(netLinkStateLabel)
+        case .netTunnelMode:
+            return .state(netTunnelModeLabel)
+        case .netHardwareKind:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable else { return .unavailable }
+            return .string(r.hardwareKind)
+        case .netVpnInterface:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable else { return .unavailable }
+            if let svc = r.vpnServiceName, let iface = r.vpnInterface { return .string("\(iface) \(svc)") }
+            if let iface = r.vpnInterface { return .string(iface) }
+            return .string("none")
+        case .netVpnCount:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable else { return .unavailable }
+            return .number(Double(r.vpnCount))
+        case .netDnsPrimary:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, let dns = r.primaryDns else { return .unavailable }
+            return .string(dns)
+        case .netDnsCount:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable else { return .unavailable }
+            return .number(Double(r.dnsCount))
+        case .netGateway:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, let gw = r.gateway else { return .unavailable }
+            return .string(gw)
+        case .netMtu:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, let mtu = r.mtu else { return .unavailable }
+            return .number(Double(mtu))
+        case .netLinkSpeedMbps:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, let spd = r.linkSpeedMbps else { return .unavailable }
+            return .number(spd)
+        case .netErrorsPerSec:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, !r.isErrorBaseline else { return .unavailable }
+            return .number(r.errorsPerSec)
+        case .netSessionRxBytes:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable else { return .unavailable }
+            return .number(Double(r.sessionRxBytes))
+        case .netSessionTxBytes:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable else { return .unavailable }
+            return .number(Double(r.sessionTxBytes))
+        case .netRttMs:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, r.linkState != .offline,
+                  r.rttFreshness == .live, let v = r.rttMs else { return .unavailable }
+            return .number(v)
+        case .netJitterMs:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, r.linkState != .offline,
+                  r.rttFreshness == .live, let v = r.jitterMs else { return .unavailable }
+            return .number(v)
+        case .netLossFraction:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, r.linkState != .offline,
+                  r.rttFreshness == .live, let v = r.lossFraction else { return .unavailable }
+            return .number(v)
+        case .netRttTarget:
+            guard let r = s.networkRoute, r.status.freshness != .unavailable, r.linkState != .offline,
+                  r.rttFreshness == .live, let t = r.rttTarget else { return .unavailable }
+            return .string(t)
         default:
             return .unavailable
         }
@@ -270,6 +338,7 @@ public struct TelemetryFrame: Sendable {
         case .powerSystemWattsHistory: return powerSystemWattsHistory
         case .diskReadHistory: return diskReadHistory
         case .diskWriteHistory: return diskWriteHistory
+        case .netRttHistory: return netRttHistory
         default: return []
         }
     }
@@ -774,7 +843,7 @@ public enum TableProjector {
             case .error:
                 paceText = "ERROR"; paceTone = .critical
             case .degraded:
-                paceText = "DEGRADED"; paceTone = .warning
+                paceText = "DEGRADED"; paceTone = row.paceLevel == .critical ? .critical : .warning
             case .ok:
                 if let delta = row.paceDelta {
                     switch row.paceLevel {

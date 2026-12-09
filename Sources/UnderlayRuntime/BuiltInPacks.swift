@@ -1134,5 +1134,118 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "link",
+            name: "Link & Route",
+            description: "Zero-TCC primary interface, VPN tunnel mode, DNS resolvers, mirrored throughput, and optional RTT",
+            json5: """
+            {
+              // Link & Route: Primary interface, VPN tunnel state, DNS resolvers, session volume, and optional local-feed RTT
+              schemaVersion: 1,
+              id: 'link',
+              name: 'Link & Route',
+              description: 'Zero-TCC primary interface, VPN tunnel mode, DNS resolvers, mirrored throughput, and optional RTT',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                route: {
+                  title: 'LINK · VPN · DNS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: '{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\\tTUNNEL {net.tunnelMode:state} ({net.vpnInterface:str}) · MTU {net.mtu:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'DNS {net.dnsPrimary:str} ({net.dnsCount:int}) · GW {net.gateway:str} · RTT {net.rttMs:ms} (±{net.jitterMs:ms}) · ERR {net.errorsPerSec:perSec}', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'text', text: 'DN {network.rxRate:rate} · UP {network.txRate:rate}\\tSESSION DN {net.sessionRxBytes:bytes} UP {net.sessionTxBytes:bytes}', color: '$sky', fontSize: 12, size: '18pt' },
+                    { kind: 'trace', bind: ['network.rxHistory', 'network.txHistory'], style: 'mirror', columns: 120, rows: 36, color: '$sky', secondaryColor: '$violet', size: '1fr' },
+                  ],
+                },
+                cpu: {
+                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · LOAD {host.load1m:float2}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 120, rows: 36, color: '$green', secondaryColor: '$amber', size: '2fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
+                  ],
+                },
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.sentinel', rows: 8, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                mem: {
+                  title: 'MEM', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'MEMORY {memory.usedFraction:pct0}\\t{memory.pressure:state}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'APP {memory.appBytes:gib1} · WIR {memory.wiredBytes:gib1} · CMP {memory.compressedBytes:gib1} · SWP {memory.swapUsedBytes:gib1}', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'segments', bind: 'memory.segments', columns: 24, color: '$slate', secondaryColor: '$sky', size: '12pt' },
+                    { kind: 'trace', bind: 'memory.history', style: 'line', columns: 120, rows: 28, color: '$slate', size: '1fr' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$sky',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: '{network.interface:str} {net.linkState:state} · {net.tunnelMode:state}', color: '$sky', fontSize: 11.5, size: '205pt' },
+                    { kind: 'text', text: 'DN {network.rxRate:rate} UP {network.txRate:rate}', color: '$ink', fontSize: 11.5, size: '195pt' },
+                    { kind: 'text', text: 'DNS {net.dnsPrimary:str} · RTT {net.rttMs:ms}', color: '$muted', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.3fr', '1fr'], rows: ['1.1fr', '1fr'],
+                    cells: [
+                      { panel: 'route', cell: [0, 0, 1, 1] },
+                      { panel: 'cpu', cell: [1, 0, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 1, 1, 1] },
+                      { panel: 'mem', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.15fr', '1fr', '1fr', '1fr'],
+                    cells: [
+                      { panel: 'route', cell: [0, 0, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 1, 1, 1] },
+                      { panel: 'cpu', cell: [0, 2, 1, 1] },
+                      { panel: 'mem', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 580, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'route', metric: 'net.linkState', op: 'eq', value: 'degraded', holdTicks: 1, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'route', metric: 'net.linkState', op: 'eq', value: 'offline', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
+                { scope: 'mem', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

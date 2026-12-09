@@ -11,7 +11,8 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let storage = Self(rawValue: 1 << 5)
     public static let storagePurgeable = Self(rawValue: 1 << 6)
     public static let aiQuotas = Self(rawValue: 1 << 7)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas]
+    public static let networkRoute = Self(rawValue: 1 << 8)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -433,14 +434,16 @@ public struct RawSystemSample: Equatable, Codable, Sendable {
     public var power: RawPowerStats?
     public var storage: RawStorageStats?
     public var aiQuotas: RawAIQuotaSample?
+    public var networkRoute: RawNetworkRouteStats?
     public init(
         cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats,
         network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0),
-        power: RawPowerStats? = nil, storage: RawStorageStats? = nil, aiQuotas: RawAIQuotaSample? = nil
+        power: RawPowerStats? = nil, storage: RawStorageStats? = nil, aiQuotas: RawAIQuotaSample? = nil,
+        networkRoute: RawNetworkRouteStats? = nil
     ) {
         self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory
         self.network = network; self.host = host; self.power = power; self.storage = storage
-        self.aiQuotas = aiQuotas
+        self.aiQuotas = aiQuotas; self.networkRoute = networkRoute
     }
 }
 public protocol SystemProbe {
@@ -495,16 +498,18 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var power: PowerSnapshot?
     public var storage: StorageSnapshot?
     public var aiQuotas: AIQuotaSnapshot?
+    public var networkRoute: NetworkRouteSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
         host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
-        power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil, aiQuotas: AIQuotaSnapshot? = nil
+        power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil, aiQuotas: AIQuotaSnapshot? = nil,
+        networkRoute: NetworkRouteSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
         self.host = host; self.processes = processes; self.power = power; self.storage = storage
-        self.aiQuotas = aiQuotas
+        self.aiQuotas = aiQuotas; self.networkRoute = networkRoute
     }
 }
 public struct RingBuffer<Element> {
