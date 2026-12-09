@@ -13,7 +13,8 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let aiQuotas = Self(rawValue: 1 << 7)
     public static let networkRoute = Self(rawValue: 1 << 8)
     public static let codingAgents = Self(rawValue: 1 << 9)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents]
+    public static let devPulse = Self(rawValue: 1 << 10)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -442,15 +443,16 @@ public struct RawSystemSample: Equatable, Codable, Sendable {
     public var storage: RawStorageStats?
     public var aiQuotas: RawAIQuotaSample?
     public var networkRoute: RawNetworkRouteStats?
+    public var devPulseFeed: RawDevPulseFeedSample?
     public init(
         cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats,
         network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0),
         power: RawPowerStats? = nil, storage: RawStorageStats? = nil, aiQuotas: RawAIQuotaSample? = nil,
-        networkRoute: RawNetworkRouteStats? = nil
+        networkRoute: RawNetworkRouteStats? = nil, devPulseFeed: RawDevPulseFeedSample? = nil
     ) {
         self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory
         self.network = network; self.host = host; self.power = power; self.storage = storage
-        self.aiQuotas = aiQuotas; self.networkRoute = networkRoute
+        self.aiQuotas = aiQuotas; self.networkRoute = networkRoute; self.devPulseFeed = devPulseFeed
     }
 }
 public protocol SystemProbe {
@@ -507,17 +509,20 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var aiQuotas: AIQuotaSnapshot?
     public var networkRoute: NetworkRouteSnapshot?
     public var codingAgents: CodingAgentSnapshot?
+    public var devPulse: DevPulseSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
         host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
         power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil, aiQuotas: AIQuotaSnapshot? = nil,
-        networkRoute: NetworkRouteSnapshot? = nil, codingAgents: CodingAgentSnapshot? = nil
+        networkRoute: NetworkRouteSnapshot? = nil, codingAgents: CodingAgentSnapshot? = nil,
+        devPulse: DevPulseSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
         self.host = host; self.processes = processes; self.power = power; self.storage = storage
         self.aiQuotas = aiQuotas; self.networkRoute = networkRoute; self.codingAgents = codingAgents
+        self.devPulse = devPulse
     }
 }
 public struct RingBuffer<Element> {

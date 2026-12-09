@@ -1365,5 +1365,113 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "dev",
+            name: "Dev Pulse",
+            description: "Active local build toolchains, core matrix, optional container/worktree feed, and coding agents",
+            json5: """
+            {
+              // Dev Pulse: Active builds/toolchains, core matrix, optional container/worktree feed, and coding agents
+              schemaVersion: 1,
+              id: 'dev',
+              name: 'Dev Pulse',
+              description: 'Active local build toolchains, core matrix, optional container/worktree feed, and coding agents',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                devPulse: {
+                  title: 'DEV PULSE & CORES', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$amber',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'DEV PULSE · {dev.buildState:state}\\t{dev.buildCount:int} JOBS · {dev.buildBusyCores:float1}c · LOAD {host.load1m:float2}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'CTR {dev.containerRuntime:str} {dev.containerCount:int} ({dev.containerMemBytes:bytes}) · WT {dev.worktreeCount:int} ({dev.dirtyWorktreeCount:int} DIRTY)', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'table', bind: 'dev.builds', rows: 6, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
+                  ],
+                },
+                agents: {
+                  title: 'CODING AGENTS', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CODING AGENTS · {proc.agentState:state}\\t{proc.agentCount:int} AGENTS · {proc.agentBusyCores:float1}c · {proc.agentMemBytes:bytes}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.agents', rows: 7, color: '$ink', secondaryColor: '$sky', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                diskIo: {
+                  title: 'STORAGE & IO', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$sky',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'R {disk.readRate:rate} · W {disk.writeRate:rate}\\t{disk.iops:perSec} · FREE {disk.freeBytes:bytes}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'trace', bind: ['disk.readHistory', 'disk.writeHistory'], style: 'mirror', columns: 120, rows: 36, color: '$sky', secondaryColor: '$violet', size: '1fr' },
+                  ],
+                },
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.sentinel', rows: 7, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$amber',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'DEV {dev.buildState:state} · {dev.buildCount:int} JOBS ({dev.buildBusyCores:float1}c)', color: '$amber', fontSize: 11.5, size: '215pt' },
+                    { kind: 'text', text: 'CTR {dev.containerCount:int} · WT {dev.worktreeCount:int}', color: '$ink', fontSize: 11.5, size: '140pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0} · MEM {memory.usedFraction:pct0}', color: '$green', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.25fr', '1fr'], rows: ['1.15fr', '1fr'],
+                    cells: [
+                      { panel: 'devPulse', cell: [0, 0, 1, 1] },
+                      { panel: 'agents', cell: [1, 0, 1, 1] },
+                      { panel: 'diskIo', cell: [0, 1, 1, 1] },
+                      { panel: 'sentinel', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.2fr', '1fr', '0.95fr', '1fr'],
+                    cells: [
+                      { panel: 'devPulse', cell: [0, 0, 1, 1] },
+                      { panel: 'agents', cell: [0, 1, 1, 1] },
+                      { panel: 'diskIo', cell: [0, 2, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 540, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'devPulse', metric: 'dev.buildState', op: 'eq', value: 'hot', holdTicks: 0, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'agents', metric: 'proc.agentState', op: 'eq', value: 'stalled', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

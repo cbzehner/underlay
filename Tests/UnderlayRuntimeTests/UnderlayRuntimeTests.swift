@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 13)
+        #expect(BuiltInPacks.all.count == 14)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -984,5 +984,58 @@ import Testing
         let eval = RuleEvaluator()
         let res = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 1_000) { frame.resolveMetric($0) }
         #expect(res.perPanel["agents"]?.chrome == .hazard)
+    }
+
+    @Test func devPackBuildsTableAndFeedMetrics() throws {
+        let src = try #require(BuiltInPacks.source(id: "dev"))
+        let pack = try PackCompiler.compile(data: Data(src.json5.utf8)).get()
+        #expect(pack.requiredGroups.contains(.devPulse))
+        #expect(pack.requiredGroups.contains(.codingAgents))
+
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                #expect(plan.requiredGroups.contains(.devPulse))
+            }
+        }
+
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'dev-hz', name: 'Dev Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'dev.buildState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.45, user: 0.35, system: 0.1, idle: 0.55, perCoreBusy: Array(repeating: 0.45, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 45, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let devTable = try #require(pack.panels["devPulse"]?.widgets.first { $0.kind == .table })
+        let row = DevBuildRow(toolchain: "swift-frontend", repo: "underlay", workerCount: 4, state: .hot, cpuPercent: 320, footprintBytes: 800 * 1_048_576, elapsedSeconds: 95)
+        let pulse = DevPulseSnapshot(
+            builds: [row], totalBuildJobs: 4, buildState: .hot, totalBuildBusyCores: 3.2,
+            containerRuntime: "OrbStack", runningContainers: 3, containerMemBytes: 1_181_116_006,
+            worktreeCount: 4, dirtyWorktreeCount: 2, feedFreshness: .live,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000)
+        )
+        let frame = TelemetryFrame(
+            snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, devPulse: pulse),
+            cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil
+        )
+        #expect(frame.resolveMetric(.devBuildState) == .state("HOT"))
+        #expect(frame.resolveMetric(.devBuildCount) == .number(4))
+        #expect(frame.resolveMetric(.devContainerRuntime) == .string("OrbStack"))
+        #expect(frame.resolveMetric(.devDirtyWorktreeCount) == .number(2))
+
+        let proj = TableProjector.project(widget: devTable, availableWidthPt: 520, frame: frame)
+        #expect(proj.rows.count == 1)
+        #expect(proj.rows[0].cells[0].text == "swift-frontend x4")
+        #expect(proj.rows[0].cells[2].text == "HOT" && proj.rows[0].cells[2].tone == .critical)
+        #expect(proj.rows[0].cells[4].text == "01:35")
     }
 }

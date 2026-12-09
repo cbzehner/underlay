@@ -10,12 +10,14 @@ public final class DarwinSystemProbe: SystemProbe {
     private let storageProbe = DarwinStorageProbe()
     private let aiQuotaProbe: DarwinAIQuotaProbe
     private let networkRouteProbe: DarwinNetworkRouteProbe
+    private let devPulseFeedProbe: DarwinDevPulseFeedProbe
     public init(feedsDirectory: URL? = nil) {
         hostPort = mach_host_self()
         dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.underlay" as CFString, nil, nil)
         let resolvedFeeds = feedsDirectory ?? HardenedFeedReader.defaultFeedsDirectory()
         aiQuotaProbe = DarwinAIQuotaProbe(directoryURL: resolvedFeeds)
         networkRouteProbe = DarwinNetworkRouteProbe(feedsDirectoryURL: resolvedFeeds)
+        devPulseFeedProbe = DarwinDevPulseFeedProbe(directoryURL: resolvedFeeds)
         totalMemory = Self.integerSysctl("hw.memsize", as: UInt64.self) ?? 0
         let count = Self.integerSysctl("hw.nperflevels", as: UInt32.self) ?? 0
         perfLevels = (0..<count).map { index in
@@ -46,7 +48,7 @@ public final class DarwinSystemProbe: SystemProbe {
     public func readSample(capabilities: SampleCapabilities) -> RawSystemSample {
         var load = 0.0
         if getloadavg(&load, 1) != 1 { load = 0 }
-        let needsCPU = !capabilities.intersection([.coreFast, .perCore, .processes, .codingAgents]).isEmpty
+        let needsCPU = !capabilities.intersection([.coreFast, .perCore, .processes, .codingAgents, .devPulse]).isEmpty
         let memory = capabilities.contains(.coreFast) ? readMemory() : RawMemoryStats(totalBytes: totalMemory, pageSize: UInt64(vm_kernel_page_size), activePages: 0, inactivePages: 0, wiredPages: 0, freePages: 0, speculativePages: 0, internalPages: 0, purgeablePages: 0, externalPages: 0, compressorPages: 0, swapUsedBytes: 0, swapTotalBytes: 0, pressure: .unknown)
         let power = capabilities.contains(.power) ? DarwinPowerProbe.readRawPower() : nil
         let storage = capabilities.contains(.storage)
@@ -58,6 +60,9 @@ public final class DarwinSystemProbe: SystemProbe {
         let networkRoute = capabilities.contains(.networkRoute)
             ? networkRouteProbe.readRawRoute(includeRTTFeed: true)
             : nil
+        let devPulseFeed = capabilities.contains(.devPulse)
+            ? devPulseFeedProbe.readRawDevPulseFeed()
+            : nil
         return RawSystemSample(
             cpuTicks: needsCPU ? readCPU() : [],
             perfLevels: perfLevels,
@@ -67,7 +72,8 @@ public final class DarwinSystemProbe: SystemProbe {
             power: power,
             storage: storage,
             aiQuotas: aiQuotas,
-            networkRoute: networkRoute
+            networkRoute: networkRoute,
+            devPulseFeed: devPulseFeed
         )
     }
     private func readUptimeSeconds() -> Double {

@@ -13,6 +13,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let aiQuotas = Self(rawValue: 1 << 7)
     public static let networkRoute = Self(rawValue: 1 << 8)
     public static let codingAgents = Self(rawValue: 1 << 9)
+    public static let devPulse = Self(rawValue: 1 << 10)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -63,14 +64,18 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case procAgentCount = "proc.agentCount", procAgentActiveCount = "proc.agentActiveCount"
     case procAgentWaitingCount = "proc.agentWaitingCount", procAgentStalledCount = "proc.agentStalledCount"
     case procAgentBusyCores = "proc.agentBusyCores", procAgentMemBytes = "proc.agentMemBytes"
+    case devBuilds = "dev.builds", devBuildState = "dev.buildState"
+    case devBuildCount = "dev.buildCount", devBuildBusyCores = "dev.buildBusyCores"
+    case devContainerRuntime = "dev.containerRuntime", devContainerCount = "dev.containerCount", devContainerMemBytes = "dev.containerMemBytes"
+    case devWorktreeCount = "dev.worktreeCount", devDirtyWorktreeCount = "dev.dirtyWorktreeCount"
 
     public var kind: MetricKind {
         switch self {
-        case .networkInterface, .diskVolumeName, .aiTopProvider, .netHardwareKind, .netVpnInterface, .netDnsPrimary, .netGateway, .netRttTarget: return .string
+        case .networkInterface, .diskVolumeName, .aiTopProvider, .netHardwareKind, .netVpnInterface, .netDnsPrimary, .netGateway, .netRttTarget, .devContainerRuntime: return .string
         case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory, .netRttHistory: return .series
         case .cpuCores, .memorySegments, .diskSegments: return .vector
-        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode, .procAgentState: return .state
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas, .procAgents: return .table
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState, .netLinkState, .netTunnelMode, .procAgentState, .devBuildState: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds: return .table
         default: return .scalar
         }
     }
@@ -105,6 +110,10 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procAgents, .procAgentState, .procAgentCount, .procAgentActiveCount,
              .procAgentWaitingCount, .procAgentStalledCount, .procAgentBusyCores, .procAgentMemBytes:
             return .codingAgents
+        case .devBuilds, .devBuildState, .devBuildCount, .devBuildBusyCores,
+             .devContainerRuntime, .devContainerCount, .devContainerMemBytes,
+             .devWorktreeCount, .devDirtyWorktreeCount:
+            return .devPulse
         default: return .coreFast
         }
     }
@@ -122,6 +131,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .netLinkState: return ["online", "degraded", "offline", "unavailable"]
         case .netTunnelMode: return ["direct", "tunnel", "full", "offline", "unavailable"]
         case .procAgentState: return ["clear", "idle", "waiting", "active", "stalled", "sampling", "unavailable"]
+        case .devBuildState: return ["idle", "building", "hot", "sampling", "unavailable"]
         default: return nil
         }
     }
@@ -152,6 +162,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .powerSleepAssertions: return .powerSleepAssertions
         case .aiQuotas: return .aiQuotas
         case .procAgents: return .procAgents
+        case .devBuilds: return .devBuilds
         default: return nil
         }
     }
@@ -263,6 +274,15 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procAgentStalledCount: return "Count of coding agents flagged as stalled/runaway"
         case .procAgentBusyCores: return "Aggregate core-equivalents consumed by detected coding agents"
         case .procAgentMemBytes: return "Aggregate physical memory footprint of detected coding agents"
+        case .devBuilds: return "Active user-owned build/compiler/test toolchains grouped by toolchain and repo"
+        case .devBuildState: return "Active local build toolchain state (idle|building|hot|sampling|unavailable)"
+        case .devBuildCount: return "Count of detected local build/compiler/watcher worker processes"
+        case .devBuildBusyCores: return "Aggregate core-equivalents consumed by active build toolchains"
+        case .devContainerRuntime: return "Optional container runtime name from local dev-pulse.json feed"
+        case .devContainerCount: return "Optional running container count from local dev-pulse.json feed"
+        case .devContainerMemBytes: return "Optional container memory bytes from local dev-pulse.json feed"
+        case .devWorktreeCount: return "Optional total git worktree count from local dev-pulse.json feed"
+        case .devDirtyWorktreeCount: return "Optional dirty git worktree count from local dev-pulse.json feed"
         }
     }
 }
@@ -532,6 +552,7 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
     case powerSleepAssertions = "power.sleepAssertions"
     case aiQuotas = "ai.quotas"
     case procAgents = "proc.agents"
+    case devBuilds = "dev.builds"
 
     public var supportedFields: [TableField] {
         switch self {
@@ -543,6 +564,8 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
             return [.name, .window, .quotaBar, .usedPct, .pace, .reset]
         case .procAgents:
             return [.agent, .worktree, .agentState, .pid, .cpuPct, .cores, .mem]
+        case .devBuilds:
+            return [.toolchain, .repo, .buildState, .elapsed, .cpuPct, .mem]
         }
     }
 }
@@ -560,6 +583,7 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
     case assertionType, reason, age
     case window, quotaBar, usedPct, pace, reset
     case agent, worktree, agentState
+    case toolchain, repo, buildState, elapsed
 
     public var defaultLabel: String {
         switch self {
@@ -584,12 +608,16 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .agent: return "AGENT"
         case .worktree: return "WORKTREE"
         case .agentState: return "STATE"
+        case .toolchain: return "TOOLCHAIN"
+        case .repo: return "REPO"
+        case .buildState: return "STATE"
+        case .elapsed: return "ELAPSED"
         }
     }
 
     public var defaultKind: TableColumnKind {
         if self == .quotaBar { return .meter }
-        if self == .flag || self == .assertionType || self == .pace || self == .agentState { return .pill }
+        if self == .flag || self == .assertionType || self == .pace || self == .agentState || self == .buildState { return .pill }
         return .text
     }
 
@@ -599,8 +627,8 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
 
     public var defaultAlign: TextAlign {
         switch self {
-        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace, .agent, .worktree, .agentState: return .leading
-        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age, .usedPct, .reset: return .trailing
+        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace, .agent, .worktree, .agentState, .toolchain, .repo, .buildState: return .leading
+        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age, .usedPct, .reset, .elapsed: return .trailing
         }
     }
 
@@ -627,6 +655,10 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .agent: return .pt(82)
         case .worktree: return .fr(1.1)
         case .agentState: return .pt(80)
+        case .toolchain: return .fr(1)
+        case .repo: return .fr(0.95)
+        case .buildState: return .pt(56)
+        case .elapsed: return .pt(56)
         }
     }
 }

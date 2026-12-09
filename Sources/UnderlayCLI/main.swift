@@ -30,6 +30,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.aiQuotas) { names.append("aiQuotas") }
     if group.contains(.networkRoute) { names.append("networkRoute") }
     if group.contains(.codingAgents) { names.append("codingAgents") }
+    if group.contains(.devPulse) { names.append("devPulse") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
@@ -94,6 +95,9 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .procAgentState: .state("ACTIVE"), .procAgentCount: .number(3), .procAgentActiveCount: .number(2),
                 .procAgentWaitingCount: .number(1), .procAgentStalledCount: .number(0),
                 .procAgentBusyCores: .number(1.4), .procAgentMemBytes: .number(1_280_000_000),
+                .devBuildState: .state("BUILDING"), .devBuildCount: .number(4), .devBuildBusyCores: .number(2.8),
+                .devContainerRuntime: .string("OrbStack"), .devContainerCount: .number(3),
+                .devContainerMemBytes: .number(1_181_116_006), .devWorktreeCount: .number(4), .devDirtyWorktreeCount: .number(2),
             ]
             var i = 1
             while i < options.count {
@@ -253,18 +257,21 @@ func output(_ snapshot: TelemetrySnapshot) {
         if let ag = snapshot.codingAgents, ag.status.freshness == .live || ag.status.freshness == .stale {
             line += "  Agents \(ag.totalAgentCount) (\(ag.fleetState.label))"
         }
+        if let dp = snapshot.devPulse, dp.status.freshness == .live || dp.status.freshness == .stale {
+            line += "  Dev \(dp.buildState.label) (\(dp.totalBuildJobs) jobs)"
+        }
         print(line)
     }
     fflush(stdout)
 }
 let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute]
-let cliOnceWarmCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents]
-let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents]
+let cliWatchCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute, .codingAgents, .devPulse]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas, .networkRoute, .codingAgents, .devPulse]
 switch mode {
 case .once:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliOnceWarmCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliWatchCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))
 case .watch:
-    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliOnceWarmCaps)
+    _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliWatchCaps)
     var emitted = 0
     var lastPurgeNs: UInt64 = 0
     while count == 0 || emitted < count {
@@ -272,7 +279,7 @@ case .watch:
         let t = now()
         let needPurge = (lastPurgeNs == 0 || (t > lastPurgeNs && t - lastPurgeNs >= 30_000_000_000))
         if needPurge { lastPurgeNs = t }
-        output(engine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? cliFullCaps : cliOnceWarmCaps))
+        output(engine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? cliFullCaps : cliWatchCaps))
         emitted += 1
     }
 case .bench:

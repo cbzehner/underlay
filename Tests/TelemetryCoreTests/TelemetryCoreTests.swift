@@ -91,7 +91,7 @@ import Testing
         #expect(procProbe.executablePath(pid: me) != nil)
         #expect(procProbe.parentPid(pid: me) != nil)
         #expect(procProbe.workingDirectoryPath(pid: me) != nil)
-        #expect(!procProbe.argvPrefix(pid: me, maxArgs: 4).isEmpty)
+        #expect(procProbe.argvPrefix(pid: me, maxArgs: 4) == Array(CommandLine.arguments.prefix(4)))
         #expect(procProbe.currentAbsoluteTime() > 0)
         #expect(DarwinProcessProbe.ownerUID(pid: me) == getuid())
     }
@@ -922,6 +922,10 @@ import Testing
         #expect(!parsedZeroed.joined(separator: " ").contains("SECRET_ENV"))
 
         #expect(CodingAgentProbeLogic.classifyDirect(processName: "claude") == .claude)
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: "Claude", executablePath: "/usr/local/bin/Claude") == .claude)
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: ".claude-wrapped") == .claude)
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: "Claude", executablePath: "/Applications/Claude.app/Contents/MacOS/Claude") == nil)
+        #expect(CodingAgentProbeLogic.classifyDirect(processName: "codex", executablePath: "/Applications/Codex.app/Contents/Resources/codex") == nil)
         #expect(CodingAgentProbeLogic.classifyDirect(processName: "agy") == .agy)
         #expect(CodingAgentProbeLogic.classifyDirect(processName: "codex") == .codex)
 
@@ -1010,5 +1014,95 @@ import Testing
         #expect(s2.codingAgents?.waitingCount == 2)
         // UID lookup cached across all 3 ticks for every process (including non-agent & foreign-UID).
         #expect(probe.uidCalls[400] == 1 && probe.uidCalls[300] == 1 && probe.uidCalls[301] == 1)
+
+        // Native-to-native same-kind spawn keeps both rows; script-runtime late process.title rewrite detected on retry
+        final class FollowupTrace: ProcessProbe {
+            var argvs: [Int32: [String]] = [500: ["node", "launcher.js"]]
+            func listPIDs() -> [Int32] { [10, 11, 500] }
+            func readUsage(pid: Int32) -> ProcessReadResult { .usage(RawProcessUsage(startAbstime: 1, userTime: 0, systemTime: 0, footprintBytes: 50_000_000)) }
+            func name(pid: Int32) -> String? { pid == 500 ? "node" : "codex" }
+            func argvPrefix(pid: Int32, maxArgs: Int) -> [String] { Array((argvs[pid] ?? []).prefix(maxArgs)) }
+            func parentPid(pid: Int32) -> Int32? { pid == 11 ? 10 : 1 }
+            func ownerUID(pid: Int32) -> uid_t? { 501 }
+            func currentAbsoluteTime() -> UInt64 { 10_000_000_000 }
+        }
+        let fProbe = FollowupTrace()
+        let fSampler = ProcessSampler(probe: fProbe, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 120, topLimit: 16, selfPid: 999_999, effectiveUID: 501)
+        _ = fSampler.sampleWithAgents(at: 1 * sec, hostTicks: [], includeCodingAgents: true)
+        let n1 = fSampler.sampleWithAgents(at: 5 * sec, hostTicks: [], includeCodingAgents: true)
+        #expect(n1.codingAgents?.totalAgentCount == 2) // native codex parent 10 + child 11 BOTH kept!
+        fProbe.argvs[500] = ["claude"]
+        let n2 = fSampler.sampleWithAgents(at: 40 * sec, hostTicks: [], includeCodingAgents: true)
+        #expect(n2.codingAgents?.totalAgentCount == 3) // PID 500 detected after 30s bounded retry!
+    }
+
+    @Test func devPulseGroupingAndOptionalFeedParsing() throws {
+        #expect(DevPulseProbeLogic.classifyDirectToolchain(processName: "swift-frontend") == "swift-frontend")
+        #expect(DevPulseProbeLogic.classifyDirectToolchain(processName: ".cargo-wrapped") == "cargo")
+        #expect(DevPulseProbeLogic.classifyWrappedToolchain(argvPrefix: ["node", "/repo/node_modules/typescript/bin/tsc", "--watch"]) == "tsc")
+        #expect(DevPulseProbeLogic.classifyWrappedToolchain(argvPrefix: ["node", "server.js"]) == nil)
+
+        let feedJSON = """
+        {"schemaVersion":1,"generatedAt":1700000000,"ttlSeconds":120,"containerRuntime":"OrbStack","runningContainers":3,"containerMemBytes":1181116006,"worktreeCount":4,"dirtyWorktreeCount":2}
+        """
+        let feed = try DevPulseProbeLogic.parseFeed(data: Data(feedJSON.utf8)).get()
+        #expect(feed.containerRuntime == "OrbStack" && feed.runningContainers == 3 && feed.dirtyWorktreeCount == 2)
+
+        final class BuildTrace: ProcessProbe {
+            var idx = 0
+            func listPIDs() -> [Int32] { [10, 11, 12, 13] }
+            func readUsage(pid: Int32) -> ProcessReadResult {
+                let cpuNs: UInt64 = idx == 0 ? 0 : ((pid == 12 || pid == 13) ? 200_000_000 : 1_800_000_000)
+                return .usage(RawProcessUsage(startAbstime: 100, userTime: cpuNs, systemTime: 0, footprintBytes: 100_000_000))
+            }
+            func name(pid: Int32) -> String? { (pid == 12 || pid == 13) ? "node" : "swift-frontend" }
+            func argvPrefix(pid: Int32, maxArgs: Int) -> [String] { (pid == 12 || pid == 13) ? ["node", "/repo/node_modules/typescript/bin/tsc"] : [] }
+            func workingDirectoryPath(pid: Int32) -> String? {
+                if pid == 12 { return "/work/client-a/web" }
+                if pid == 13 { return "/work/client-b/web" }
+                return "/Users/alice/Developer/cbzehner/underlay"
+            }
+            func ownerUID(pid: Int32) -> uid_t? { 501 }
+            func currentAbsoluteTime() -> UInt64 { 60_000_000_100 }
+        }
+        let sec: UInt64 = 1_000_000_000
+        let bProbe = BuildTrace()
+        let sampler = ProcessSampler(probe: bProbe, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 60, topLimit: 16, selfPid: 999_999, effectiveUID: 501)
+        _ = sampler.sampleWithExtras(at: 1 * sec, hostTicks: [], includeCodingAgents: false, includeDevBuilds: true)
+        bProbe.idx = 1
+        let res = sampler.sampleWithExtras(at: 3 * sec, hostTicks: [], includeCodingAgents: false, includeDevBuilds: true)
+        let builds = try #require(res.groupedBuilds)
+        // Two swift-frontend workers in same cwd merge into 1 row; two tsc processes in /work/client-a/web vs /work/client-b/web stay separate!
+        #expect(builds.count == 3)
+        #expect(builds[0].toolchain == "swift-frontend" && builds[0].workerCount == 2 && builds[0].displayToolchain == "swift-frontend x2" && builds[0].state == .hot)
+        #expect(builds[1].toolchain == "tsc" && builds[1].workerCount == 1 && builds[1].repo == "web" && builds[1].state == .running)
+        #expect(builds[2].toolchain == "tsc" && builds[2].workerCount == 1 && builds[2].repo == "web" && builds[2].state == .running)
+
+        let snap = DevPulseProbeLogic.summarize(
+            groupedBuilds: builds, displayLimit: 16, processStatus: res.processes.status, isBaseline: false,
+            feedSample: .loaded(feed), wallUnixSeconds: 1_700_000_030
+        )
+        #expect(snap.buildState == .hot && snap.totalBuildJobs == 4)
+        #expect(snap.feedFreshness == .live && snap.runningContainers == 3 && snap.dirtyWorktreeCount == 2)
+
+        // Expired dev-pulse.json suppresses stale container/worktree counts while keeping live builds
+        let staleFeedSnap = DevPulseProbeLogic.summarize(
+            groupedBuilds: builds, displayLimit: 16, processStatus: res.processes.status, isBaseline: false,
+            feedSample: .loaded(feed), wallUnixSeconds: 1_700_000_300
+        )
+        #expect(staleFeedSnap.feedFreshness == .stale && staleFeedSnap.runningContainers == nil && staleFeedSnap.buildState == .hot)
+
+        // TelemetryEngine re-checks dev-pulse.json expiry on intervening core-only ticks
+        let eProbe = Trace([
+            RawSystemSample(cpuTicks: [tick(1, 0, 9)], perfLevels: [], memory: memory(), network: nil, devPulseFeed: .loaded(feed)),
+            RawSystemSample(cpuTicks: [tick(2, 0, 18)], perfLevels: [], memory: memory(), network: nil, devPulseFeed: .loaded(feed)),
+            RawSystemSample(cpuTicks: [tick(3, 0, 27)], perfLevels: [], memory: memory(), network: nil, devPulseFeed: nil),
+        ])
+        let eng = TelemetryEngine(probe: eProbe, maxSampleGapSeconds: 600, processSampler: ProcessSampler(probe: bProbe, timebaseNumer: 1, timebaseDenom: 1, maxSampleGapSeconds: 600, topLimit: 16, selfPid: 999_999, effectiveUID: 501))
+        _ = eng.sample(at: 1 * sec, wallUnixSeconds: 1_700_000_005, capabilities: [.coreFast, .devPulse])
+        let liveTick = eng.sample(at: 3 * sec, wallUnixSeconds: 1_700_000_115, capabilities: [.coreFast, .devPulse])
+        #expect(liveTick.devPulse?.feedFreshness == .live && liveTick.devPulse?.runningContainers == 3)
+        let expiredTick = eng.sample(at: 10 * sec, wallUnixSeconds: 1_700_000_125, capabilities: [.coreFast])
+        #expect(expiredTick.devPulse?.feedFreshness == .stale && expiredTick.devPulse?.runningContainers == nil)
     }
 }

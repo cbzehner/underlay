@@ -141,9 +141,18 @@ public final class ProcessSampler {
 
     private enum CachedAgentClassification {
         case foreignUID
-        case nonAgent(processName: String)
-        case agent(CodingAgentKind, processName: String)
+        case nonAgent(processName: String, retryAfterNs: UInt64?, retriesRemaining: Int)
+        case agent(CodingAgentKind, processName: String, isWrapper: Bool)
     }
+
+    private enum CachedToolchainClassification {
+        case foreignUID
+        case nonToolchain(processName: String)
+        case toolchain(String, processName: String)
+    }
+
+    private static let runtimeRetryDelayNs: UInt64 = 30_000_000_000
+    private static let maxRuntimeRetries = 3
 
     private let probe: ProcessProbe
     private let scale: Double
@@ -157,6 +166,7 @@ public final class ProcessSampler {
     private var pathCache: [ProcessKey: String?] = [:]
     private var agentClassificationCache: [ProcessKey: CachedAgentClassification] = [:]
     private var agentLastActiveNs: [ProcessKey: UInt64] = [:]
+    private var toolchainClassificationCache: [ProcessKey: CachedToolchainClassification] = [:]
     private var lastTime: UInt64?
     private var lastHostTicks: [CoreCPUTicks]?
 
@@ -167,11 +177,15 @@ public final class ProcessSampler {
     public func reset() {
         previous.removeAll(); names.removeAll(); trackers.removeAll(); pathCache.removeAll()
         agentClassificationCache.removeAll(); agentLastActiveNs.removeAll()
+        toolchainClassificationCache.removeAll()
         lastTime = nil; lastHostTicks = nil
     }
     public func resetCodingAgents() {
         agentClassificationCache.removeAll()
         agentLastActiveNs.removeAll()
+    }
+    public func resetDevBuilds() {
+        toolchainClassificationCache.removeAll()
     }
 
     private static func isOrphanExecutable(_ path: String?) -> Bool {
@@ -196,6 +210,20 @@ public final class ProcessSampler {
         isOnBattery: Bool = false,
         includeCodingAgents: Bool
     ) -> (processes: ProcessSnapshot, codingAgents: CodingAgentSnapshot?) {
+        let res = sampleWithExtras(
+            at: monotonicNs, hostTicks: hostTicks, isOnBattery: isOnBattery,
+            includeCodingAgents: includeCodingAgents, includeDevBuilds: false
+        )
+        return (res.processes, res.codingAgents)
+    }
+
+    public func sampleWithExtras(
+        at monotonicNs: UInt64,
+        hostTicks: [CoreCPUTicks],
+        isOnBattery: Bool = false,
+        includeCodingAgents: Bool,
+        includeDevBuilds: Bool
+    ) -> (processes: ProcessSnapshot, codingAgents: CodingAgentSnapshot?, groupedBuilds: [DevBuildRow]?) {
         let dt: Double? = lastTime.flatMap { monotonicNs > $0 ? Double(monotonicNs - $0) / 1e9 : nil }
         let baseline = dt == nil || dt! > maxGap
         if baseline {
@@ -335,6 +363,7 @@ public final class ProcessSampler {
         pathCache = pathCache.filter { current[$0.key] != nil }
         agentClassificationCache = agentClassificationCache.filter { current[$0.key] != nil }
         agentLastActiveNs = agentLastActiveNs.filter { current[$0.key] != nil }
+        toolchainClassificationCache = toolchainClassificationCache.filter { current[$0.key] != nil }
 
         let sum = rows.reduce(0.0) { $0 + $1.cpuPercent }
         let totalWakeups = baseline ? 0.0 : rows.reduce(0.0) { $0 + $1.pkgWakeupsPerSec }
@@ -409,6 +438,7 @@ public final class ProcessSampler {
         if rows.isEmpty {
             previous.removeAll(); names.removeAll(); trackers.removeAll(); pathCache.removeAll()
             agentClassificationCache.removeAll(); agentLastActiveNs.removeAll()
+            toolchainClassificationCache.removeAll()
             lastTime = nil; lastHostTicks = nil
         } else {
             previous = current; lastTime = monotonicNs; lastHostTicks = hostTicks
@@ -421,21 +451,31 @@ public final class ProcessSampler {
 
         var agentSnapshot: CodingAgentSnapshot?
         if includeCodingAgents {
-            var matched: [(row: ProcessRow, kind: CodingAgentKind, parentPid: Int32?)] = []
-            var matchedByPid: [Int32: CodingAgentKind] = [:]
+            var matched: [(row: ProcessRow, kind: CodingAgentKind, isWrapper: Bool, parentPid: Int32?)] = []
+            var matchedByPid: [Int32: (kind: CodingAgentKind, isWrapper: Bool)] = [:]
             for row in rows where row.key.pid != selfPid && row.key.pid > 1 {
                 let classification: CachedAgentClassification
                 if let cached = agentClassificationCache[row.key] {
                     switch cached {
                     case .foreignUID:
                         classification = .foreignUID
-                    case .nonAgent(let prevName), .agent(_, let prevName):
-                        // Re-check process name (fast proc_name) so a shell that `exec`s into an agent is detected.
+                    case .nonAgent(let prevName, let retryAfterNs, let retriesRemaining):
+                        let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
+                        if currentName != prevName {
+                            classification = classifyOwnedProcess(row: row, procName: currentName, nowNs: monotonicNs, retriesRemaining: Self.maxRuntimeRetries)
+                            agentClassificationCache[row.key] = classification
+                        } else if let retryAt = retryAfterNs, monotonicNs >= retryAt {
+                            classification = classifyOwnedProcess(row: row, procName: currentName, nowNs: monotonicNs, retriesRemaining: max(0, retriesRemaining - 1))
+                            agentClassificationCache[row.key] = classification
+                        } else {
+                            classification = cached
+                        }
+                    case .agent(_, let prevName, _):
                         let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
                         if currentName == prevName {
                             classification = cached
                         } else {
-                            classification = classifyOwnedProcess(row: row, procName: currentName)
+                            classification = classifyOwnedProcess(row: row, procName: currentName, nowNs: monotonicNs, retriesRemaining: Self.maxRuntimeRetries)
                             agentClassificationCache[row.key] = classification
                         }
                     }
@@ -450,21 +490,22 @@ public final class ProcessSampler {
                         classification = .foreignUID
                     } else {
                         let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
-                        classification = classifyOwnedProcess(row: row, procName: currentName)
+                        classification = classifyOwnedProcess(row: row, procName: currentName, nowNs: monotonicNs, retriesRemaining: Self.maxRuntimeRetries)
                     }
                     agentClassificationCache[row.key] = classification
                 }
-                guard case .agent(let agentKind, _) = classification else { continue }
+                guard case .agent(let agentKind, _, let isWrapper) = classification else { continue }
                 let ppid = row.parentPid ?? probe.parentPid(pid: row.key.pid)
-                matched.append((row, agentKind, ppid))
-                matchedByPid[row.key.pid] = agentKind
+                matched.append((row, agentKind, isWrapper, ppid))
+                matchedByPid[row.key.pid] = (agentKind, isWrapper)
             }
 
-            // Collapse wrapper launcher parents when a child of the same agent kind is already present
-            // (e.g. npm `node .../codex.js` launching native `codex`).
+            // Collapse ONLY script-wrapper launcher parents when a child of the same agent kind is present
+            // (e.g. npm `node .../codex.js` launching native `codex`), keeping native-to-native spawns intact.
             var suppressedWrapperPids = Set<Int32>()
             for item in matched {
-                if let ppid = item.parentPid, matchedByPid[ppid] == item.kind {
+                if let ppid = item.parentPid, let parentInfo = matchedByPid[ppid],
+                   parentInfo.kind == item.kind, parentInfo.isWrapper {
                     suppressedWrapperPids.insert(ppid)
                 }
             }
@@ -527,19 +568,121 @@ public final class ProcessSampler {
                 isBaseline: baseline
             )
         }
-        return (procSnapshot, agentSnapshot)
+
+        var groupedBuilds: [DevBuildRow]?
+        if includeDevBuilds {
+            struct GroupKey: Hashable { let toolchain: String; let fullCwd: String }
+            struct GroupAccum {
+                var repo: String
+                var workers = 0
+                var cpu = 0.0
+                var mem: UInt64 = 0
+                var maxElapsed = 0.0
+                var anyHot = false
+            }
+            var groups: [GroupKey: GroupAccum] = [:]
+            for row in rows where row.key.pid != selfPid && row.key.pid > 1 {
+                let tc: CachedToolchainClassification
+                if let cached = toolchainClassificationCache[row.key] {
+                    switch cached {
+                    case .foreignUID:
+                        tc = .foreignUID
+                    case .nonToolchain(let prevName), .toolchain(_, let prevName):
+                        let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
+                        if currentName == prevName {
+                            tc = cached
+                        } else {
+                            tc = classifyOwnedToolchain(row: row, procName: currentName)
+                            toolchainClassificationCache[row.key] = tc
+                        }
+                    }
+                } else {
+                    let uidAllowed: Bool
+                    if let expected = effectiveUID {
+                        uidAllowed = (probe.ownerUID(pid: row.key.pid) == expected)
+                    } else {
+                        uidAllowed = true
+                    }
+                    if !uidAllowed {
+                        tc = .foreignUID
+                    } else {
+                        let currentName = probe.name(pid: row.key.pid).map(Self.sanitize) ?? ""
+                        tc = classifyOwnedToolchain(row: row, procName: currentName)
+                    }
+                    toolchainClassificationCache[row.key] = tc
+                }
+                guard case .toolchain(let toolName, _) = tc else { continue }
+                let rawCwd = probe.workingDirectoryPath(pid: row.key.pid)
+                let normalizedCwd = rawCwd.map { CodingAgentProbeLogic.sanitize($0, maxLength: 512) } ?? ""
+                let repo = CodingAgentProbeLogic.worktreeLabel(from: rawCwd)
+                let gk = GroupKey(toolchain: toolName, fullCwd: normalizedCwd)
+                var acc = groups[gk] ?? GroupAccum(repo: repo)
+                acc.workers += 1
+                acc.cpu += row.cpuPercent
+                acc.mem &+= row.footprintBytes
+                acc.maxElapsed = max(acc.maxElapsed, row.awakeAgeSeconds)
+                if row.flag == .highCpu || row.flag == .orphanCpu || row.cpuPercent >= 150.0 {
+                    acc.anyHot = true
+                }
+                groups[gk] = acc
+            }
+            var buildRows: [DevBuildRow] = groups.map { key, acc in
+                let st: DevBuildActivityState
+                if acc.anyHot || acc.cpu >= 150.0 {
+                    st = .hot
+                } else if acc.cpu >= 3.0 {
+                    st = .running
+                } else {
+                    st = .idle
+                }
+                return DevBuildRow(
+                    toolchain: key.toolchain, repo: acc.repo, workerCount: acc.workers,
+                    state: st, cpuPercent: acc.cpu, footprintBytes: acc.mem, elapsedSeconds: acc.maxElapsed
+                )
+            }
+            buildRows.sort { a, b in
+                if a.state.severity != b.state.severity { return a.state.severity > b.state.severity }
+                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+                if a.elapsedSeconds != b.elapsedSeconds { return a.elapsedSeconds > b.elapsedSeconds }
+                if a.toolchain != b.toolchain { return a.toolchain < b.toolchain }
+                return a.repo < b.repo
+            }
+            groupedBuilds = buildRows
+        }
+
+        return (procSnapshot, agentSnapshot, groupedBuilds)
     }
 
-    private func classifyOwnedProcess(row: ProcessRow, procName: String) -> CachedAgentClassification {
-        if let direct = CodingAgentProbeLogic.classifyDirect(processName: procName, executablePath: row.executablePath) {
-            return .agent(direct, processName: procName)
+    private func classifyOwnedProcess(row: ProcessRow, procName: String, nowNs: UInt64, retriesRemaining: Int) -> CachedAgentClassification {
+        if CodingAgentProbeLogic.classifyDirect(processName: procName) != nil {
+            // Check executablePath once on direct-name match to exclude GUI .app bundles (e.g. Claude.app).
+            let execPath = row.executablePath ?? probe.executablePath(pid: row.key.pid).map(Self.sanitize)
+            if let direct = CodingAgentProbeLogic.classifyDirect(processName: procName, executablePath: execPath) {
+                return .agent(direct, processName: procName, isWrapper: false)
+            }
+            return .nonAgent(processName: procName, retryAfterNs: nil, retriesRemaining: 0)
         }
         if CodingAgentProbeLogic.isScriptRuntime(processName: procName) {
             let argv = probe.argvPrefix(pid: row.key.pid, maxArgs: 4)
             if let wrapped = CodingAgentProbeLogic.classifyWrapped(argvPrefix: argv) {
-                return .agent(wrapped, processName: procName)
+                return .agent(wrapped, processName: procName, isWrapper: true)
+            }
+            let nextRetry: UInt64? = retriesRemaining > 0 ? (nowNs &+ Self.runtimeRetryDelayNs) : nil
+            return .nonAgent(processName: procName, retryAfterNs: nextRetry, retriesRemaining: retriesRemaining)
+        }
+        return .nonAgent(processName: procName, retryAfterNs: nil, retriesRemaining: 0)
+    }
+
+    private func classifyOwnedToolchain(row: ProcessRow, procName: String) -> CachedToolchainClassification {
+        if let direct = DevPulseProbeLogic.classifyDirectToolchain(processName: procName) {
+            return .toolchain(direct, processName: procName)
+        }
+        if CodingAgentProbeLogic.isScriptRuntime(processName: procName) {
+            let argv = probe.argvPrefix(pid: row.key.pid, maxArgs: 4)
+            if let wrapped = DevPulseProbeLogic.classifyWrappedToolchain(argvPrefix: argv) {
+                return .toolchain(wrapped, processName: procName)
             }
         }
-        return .nonAgent(processName: procName)
+        return .nonToolchain(processName: procName)
     }
 }

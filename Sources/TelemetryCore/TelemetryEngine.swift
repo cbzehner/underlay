@@ -5,6 +5,8 @@ public final class TelemetryEngine {
     private let processSampler: ProcessSampler?
     private var lastProcesses: ProcessSnapshot?
     private var lastCodingAgents: CodingAgentSnapshot?
+    private var lastDevPulseFeed: RawDevPulseFeedSample?
+    private var lastDevPulse: DevPulseSnapshot?
     private var lastPower: PowerSnapshot?
     private var lastStorage: StorageSnapshot?
     private var lastRawAIQuotas: (raw: RawAIQuotaSample, updatedNs: UInt64)?
@@ -42,9 +44,10 @@ public final class TelemetryEngine {
     public func sample(at monotonicNs: UInt64, wallUnixSeconds: Double? = nil) -> TelemetrySnapshot {
         sample(at: monotonicNs, wallUnixSeconds: wallUnixSeconds, capabilities: [.coreFast, .perCore, .network])
     }
-    public func resetProcessBaselines() { processSampler?.reset(); lastProcesses = nil; lastCodingAgents = nil }
+    public func resetProcessBaselines() { processSampler?.reset(); lastProcesses = nil; lastCodingAgents = nil; lastDevPulse = nil; lastDevPulseFeed = nil }
     public func clearLastProcessSnapshot() { lastProcesses = nil }
     public func resetCodingAgentsBaselines() { processSampler?.resetCodingAgents(); lastCodingAgents = nil }
+    public func resetDevPulseBaselines() { processSampler?.resetDevBuilds(); lastDevPulse = nil; lastDevPulseFeed = nil }
     public func resetPowerBaselines() { lastPower = nil }
     public func resetStorageBaselines() {
         lastStorage = nil
@@ -77,18 +80,30 @@ public final class TelemetryEngine {
         capabilities: SampleCapabilities, isOnBattery: Bool = false
     ) -> TelemetrySnapshot {
         let raw = probe.readSample(capabilities: capabilities)
-        if (capabilities.contains(.processes) || capabilities.contains(.codingAgents)), let processSampler {
-            let result = processSampler.sampleWithAgents(
+        if (capabilities.contains(.processes) || capabilities.contains(.codingAgents) || capabilities.contains(.devPulse)), let processSampler {
+            let result = processSampler.sampleWithExtras(
                 at: monotonicNs,
                 hostTicks: raw.cpuTicks,
                 isOnBattery: isOnBattery,
-                includeCodingAgents: capabilities.contains(.codingAgents)
+                includeCodingAgents: capabilities.contains(.codingAgents),
+                includeDevBuilds: capabilities.contains(.devPulse)
             )
             if capabilities.contains(.processes) {
                 lastProcesses = result.processes
             }
             if capabilities.contains(.codingAgents) {
                 lastCodingAgents = result.codingAgents
+            }
+            if capabilities.contains(.devPulse) {
+                lastDevPulseFeed = raw.devPulseFeed
+                lastDevPulse = DevPulseProbeLogic.summarize(
+                    groupedBuilds: result.groupedBuilds ?? [],
+                    displayLimit: 16,
+                    processStatus: result.processes.status,
+                    isBaseline: result.processes.isBaseline,
+                    feedSample: raw.devPulseFeed,
+                    wallUnixSeconds: wallUnixSeconds
+                )
             }
         }
         var processes = lastProcesses
@@ -108,6 +123,25 @@ public final class TelemetryEngine {
            Double(monotonicNs - updated) / 1e9 > maxGap {
             cached.status.freshness = .stale
             codingAgents = cached
+        }
+        var devPulse = lastDevPulse
+        if !capabilities.contains(.devPulse), var cached = devPulse {
+            if let feedSample = lastDevPulseFeed {
+                let evalFeed = DevPulseProbeLogic.evaluateFeed(sample: feedSample, wallUnixSeconds: wallUnixSeconds)
+                cached.feedFreshness = evalFeed.freshness
+                cached.containerRuntime = evalFeed.feed?.containerRuntime
+                cached.runningContainers = evalFeed.feed?.runningContainers
+                cached.containerMemBytes = evalFeed.feed?.containerMemBytes
+                cached.worktreeCount = evalFeed.feed?.worktreeCount
+                cached.dirtyWorktreeCount = evalFeed.feed?.dirtyWorktreeCount
+            }
+            if cached.status.freshness == .live,
+               let updated = cached.status.updatedMonotonicNs,
+               monotonicNs > updated,
+               Double(monotonicNs - updated) / 1e9 > maxGap {
+                cached.status.freshness = .stale
+            }
+            devPulse = cached
         }
         if capabilities.contains(.power) {
             if let rawPower = raw.power {
@@ -480,7 +514,7 @@ public final class TelemetryEngine {
             monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds,
             cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host,
             processes: processes, power: power, storage: storage, aiQuotas: aiQuotas,
-            networkRoute: networkRoute, codingAgents: codingAgents
+            networkRoute: networkRoute, codingAgents: codingAgents, devPulse: devPulse
         )
         lastSnapshot = snapshot
         return snapshot

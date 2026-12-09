@@ -126,6 +126,11 @@ public struct TelemetryFrame: Sendable {
         return a.fleetState.label.uppercased()
     }
 
+    public var devBuildStateLabel: String {
+        guard let d = snapshot.devPulse else { return "UNAVAILABLE" }
+        return d.buildState.label.uppercased()
+    }
+
     public func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
         let cores = logicalCoreCount
@@ -348,6 +353,29 @@ public struct TelemetryFrame: Sendable {
         case .procAgentMemBytes:
             guard let a = s.codingAgents, a.status.freshness == .live || a.status.freshness == .stale else { return .unavailable }
             return .number(Double(a.totalFootprintBytes))
+        case .devBuildState:
+            return .state(devBuildStateLabel)
+        case .devBuildCount:
+            guard let d = s.devPulse, d.status.freshness == .live || d.status.freshness == .stale else { return .unavailable }
+            return .number(Double(d.totalBuildJobs))
+        case .devBuildBusyCores:
+            guard let d = s.devPulse, d.status.freshness == .live || d.status.freshness == .stale else { return .unavailable }
+            return .number(d.totalBuildBusyCores)
+        case .devContainerRuntime:
+            guard let d = s.devPulse, d.feedFreshness == .live, let rt = d.containerRuntime else { return .unavailable }
+            return .string(rt)
+        case .devContainerCount:
+            guard let d = s.devPulse, d.feedFreshness == .live, let c = d.runningContainers else { return .unavailable }
+            return .number(Double(c))
+        case .devContainerMemBytes:
+            guard let d = s.devPulse, d.feedFreshness == .live, let m = d.containerMemBytes else { return .unavailable }
+            return .number(Double(m))
+        case .devWorktreeCount:
+            guard let d = s.devPulse, d.feedFreshness == .live, let w = d.worktreeCount else { return .unavailable }
+            return .number(Double(w))
+        case .devDirtyWorktreeCount:
+            guard let d = s.devPulse, d.feedFreshness == .live, let dw = d.dirtyWorktreeCount else { return .unavailable }
+            return .number(Double(dw))
         default:
             return .unavailable
         }
@@ -536,6 +564,23 @@ public enum TableProjector {
                     TableColumnSpec(field: .mem, label: "MEM", align: .trailing, width: .pt(48)),
                 ]
             }
+        case .devBuilds:
+            if availableWidthPt >= 340 {
+                return [
+                    TableColumnSpec(field: .toolchain, label: "TOOLCHAIN", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .repo, label: "REPO", align: .leading, width: .fr(0.9)),
+                    TableColumnSpec(field: .buildState, label: "STATE", kind: .pill, align: .leading, width: .pt(56)),
+                    TableColumnSpec(field: .cpuPct, label: "CPU", align: .trailing, width: .pt(50)),
+                    TableColumnSpec(field: .elapsed, label: "ELAPSED", align: .trailing, width: .pt(56)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .toolchain, label: "TOOLCHAIN", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .repo, label: "REPO", align: .leading, width: .fr(0.8)),
+                    TableColumnSpec(field: .buildState, label: "STATE", kind: .pill, align: .leading, width: .pt(52)),
+                    TableColumnSpec(field: .elapsed, label: "TIME", align: .trailing, width: .pt(50)),
+                ]
+            }
         }
     }
 
@@ -629,6 +674,9 @@ public enum TableProjector {
         if collection == .procAgents {
             return projectCodingAgents(widget: widget, columns: columns, prefix: prefix, frame: frame)
         }
+        if collection == .devBuilds {
+            return projectDevBuilds(widget: widget, columns: columns, prefix: prefix, frame: frame)
+        }
 
         let coreCount = Double(frame.logicalCoreCount)
 
@@ -674,7 +722,7 @@ public enum TableProjector {
             for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
             for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
             ordered = Array(combined.prefix(rowBudget))
-        case .powerSleepAssertions, .aiQuotas, .procAgents:
+        case .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds:
             ordered = []
         }
 
@@ -725,7 +773,7 @@ public enum TableProjector {
                     let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
                     let text = hot >= 1 ? formatShortDuration(hot) : "--"
                     return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
-                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState:
+                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset, .agent, .worktree, .agentState, .toolchain, .repo, .buildState, .elapsed:
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
@@ -1034,6 +1082,80 @@ public enum TableProjector {
         }
 
         let staleNote: String? = isStale ? "\(prefix)Stale agent snapshot" : nil
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
+    }
+
+    private static func formatBuildElapsed(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < 1e9 else { return "--" }
+        let total = Int(seconds.rounded(.down))
+        if total >= 3_600 { return "\(total / 3_600)h \((total % 3_600) / 60)m" }
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    private static func projectDevBuilds(
+        widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
+    ) -> ProjectedTable {
+        guard let pulse = frame.snapshot.devPulse else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for build telemetry...", statusTone: .muted)
+        }
+        if pulse.status.freshness == .permissionDenied {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Process inspection restricted", statusTone: .warning)
+        }
+        if pulse.status.freshness == .unavailable {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Build telemetry unavailable", statusTone: .warning)
+        }
+        if pulse.status.freshness == .baseline || pulse.buildState == .sampling {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Sampling build toolchains...", statusTone: .muted)
+        }
+
+        let isStale = pulse.status.freshness == .stale
+        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        let items = Array(pulse.builds.prefix(rowBudget))
+        if items.isEmpty {
+            if isStale {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale build snapshot", statusTone: .warning)
+            }
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No active local builds", statusTone: .ok)
+        }
+
+        let coreCount = Double(frame.logicalCoreCount)
+        let projectedRows: [ProjectedTableRow] = items.map { row in
+            let stateTone: TableTone
+            let highlightTone: TableTone?
+            switch row.state {
+            case .hot:
+                stateTone = .critical; highlightTone = isStale ? nil : .warning
+            case .running:
+                stateTone = .ok; highlightTone = nil
+            case .idle:
+                stateTone = .muted; highlightTone = nil
+            }
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .toolchain:
+                    return ProjectedTableCell(text: "\(prefix)\(row.displayToolchain)", kind: col.kind, align: col.align, tone: .neutral)
+                case .repo:
+                    return ProjectedTableCell(text: row.repo, kind: col.kind, align: col.align, tone: .muted)
+                case .buildState:
+                    return ProjectedTableCell(text: row.state.pillLabel, kind: col.kind, align: col.align, tone: isStale ? .muted : stateTone)
+                case .elapsed:
+                    return ProjectedTableCell(text: formatBuildElapsed(row.elapsedSeconds), kind: col.kind, align: col.align, tone: .muted)
+                case .cpuPct:
+                    let macPct = row.cpuPercent / coreCount
+                    let tone: TableTone = macPct >= 25 ? .critical : (macPct >= 10 ? .warning : .neutral)
+                    return ProjectedTableCell(text: formatFixed(macPct, digits: 1) + "%", kind: col.kind, align: col.align, tone: tone)
+                case .mem:
+                    return ProjectedTableCell(text: formatBytes(Double(row.footprintBytes)), kind: col.kind, align: col.align, tone: .neutral)
+                default:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                }
+            }
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
+        }
+
+        let staleNote: String? = isStale ? "\(prefix)Stale build snapshot" : nil
         return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
     }
 }

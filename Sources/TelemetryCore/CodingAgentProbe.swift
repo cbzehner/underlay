@@ -119,19 +119,21 @@ public enum CodingAgentProbeLogic {
     }
 
     public static func isScriptRuntime(processName: String) -> Bool {
-        let lower = processName.lowercased()
-        if ["node", "bun", "deno", "uv", "tsx", "npx", "python", "python3"].contains(lower) {
+        let lower = DevPulseProbeLogic.normalizeBinaryName(processName).lowercased()
+        if ["node", "bun", "deno", "python", "python3"].contains(lower) {
             return true
         }
         return lower.hasPrefix("python3.")
     }
 
     public static func classifyDirect(processName: String, executablePath: String? = nil) -> CodingAgentKind? {
-        let candidates = [
-            processName.lowercased(),
-            executablePath.map { ($0 as NSString).lastPathComponent.lowercased() } ?? "",
-        ]
-        for name in candidates where !name.isEmpty {
+        // Exclude macOS GUI desktop apps (e.g. Claude.app, Codex.app) so only CLI coding agents match.
+        if let path = executablePath, path.contains(".app/Contents/") {
+            return nil
+        }
+        let normName = DevPulseProbeLogic.normalizeBinaryName(processName).lowercased()
+        let normPathBase = executablePath.map { DevPulseProbeLogic.normalizeBinaryName(($0 as NSString).lastPathComponent).lowercased() } ?? ""
+        for name in [normName, normPathBase] where !name.isEmpty {
             switch name {
             case "agy", "antigravity": return .agy
             case "claude": return .claude
