@@ -298,6 +298,9 @@ public enum PackCompiler {
                 let w = try object(rawWidget, path, ["kind", "role", "bind", "text", "color", "secondaryColor", "fontSize", "align", "style", "columns", "rows", "size", "aspect", "prefix", "sweep", "lineWidth", "dash", "radiusScale"])
                 let kind = try enumValue(w["kind"], path + ".kind", WidgetKind.self)
                 let role = try enumValue(w["role"], path + ".role", WidgetRole.self, default: .standard)
+                if role == .header && kind != .text {
+                    throw PackValidationError("Widget role 'header' is only valid on 'text' widgets at \(path).role")
+                }
                 let style = try w["style"].map { try enumValue($0, path + ".style", PlotStyle.self) }
                 var bindings: [MetricID] = []
                 let bindStrings: [String]
@@ -461,6 +464,7 @@ public enum PackCompiler {
                 id: key,
                 title: resolvedTitle,
                 chrome: try enumValue(d["chrome"], p + ".chrome", ChromeStyle.self, default: defaultChrome),
+                hasExplicitChrome: d["chrome"] != nil,
                 scrim: try color(d["scrim"], p + ".scrim", default: defaultScrim),
                 border: try color(d["border"], p + ".border", default: defaultBorder),
                 accent: panelAccent,
@@ -996,6 +1000,13 @@ public enum PackCompiler {
         let isCompact = panel.stack == .h || frame.height < 84 || frame.width < 220
         let serial = stableSerialCode(for: panel.id, index: panelIndex)
         let base = panel.inset
+        if panel.hasExplicitChrome && panel.chrome != .hazard {
+            return ResolvedPanelChrome(
+                isCompact: isCompact, hasHeaderWidget: hasHeader,
+                contentInsets: PackInsets(uniform: base),
+                serialCode: serial, panelIndex: panelIndex
+            )
+        }
 
         switch themeStyle.frameStyle {
         case .lcarsElbow:

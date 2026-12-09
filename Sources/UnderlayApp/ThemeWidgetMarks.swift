@@ -165,17 +165,17 @@ extension DisplaySurfaceController {
         let leftAtlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: slot.scale, fontStyle: leftFontStyle, bold: isHeader)
 
         slot.drawAndPresent { ptr, bpr in
+            // Reserve space on the right for LCARS pill endcap only when full LCARS rail chrome is active
+            let rightInsetPx: Int = (isHeader && style.headerStyle == .lcarsCutout && !chromeLayout.isCompact && chromeLayout.lcarsRailWidth >= 10)
+                ? Int((36.0 * slot.scale).rounded())
+                : 0
+            let usableW = max(8, slot.width - rightInsetPx)
+
             if let tabIdx = rendered.firstIndex(of: "\t") {
                 var leftText = String(rendered[..<tabIdx])
                 let rightText = String(rendered[rendered.index(after: tabIdx)...])
                 let subSize = max(9.5, CGFloat(w.fontSize) - 3.0)
                 let subAtlas = GlyphAtlasCache.shared.atlas(size: subSize, scale: slot.scale, fontStyle: rightFontStyle, bold: false)
-
-                // Reserve space on the right for LCARS pill endcap if full LCARS header
-                let rightInsetPx: Int = (isHeader && style.headerStyle == .lcarsCutout && !chromeLayout.isCompact)
-                    ? Int((36.0 * slot.scale).rounded())
-                    : 0
-                let usableW = max(8, slot.width - rightInsetPx)
 
                 var leftColor = color
                 var startX = 0
@@ -265,10 +265,6 @@ extension DisplaySurfaceController {
                     subAtlas.drawText(clippedRight, x: finalRx, y: ry, color: rightColor, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
                 }
             } else {
-                let rightInsetPx: Int = (isHeader && style.headerStyle == .lcarsCutout && !chromeLayout.isCompact)
-                    ? Int((36.0 * slot.scale).rounded())
-                    : 0
-                let usableW = max(8, slot.width - rightInsetPx)
                 let drawColor = (isHeader && style.headerStyle == .lcarsCutout) ? panelAccent : color
                 let clipped = leftAtlas.truncate(rendered, maxPixelWidth: usableW)
                 let textWidth = leftAtlas.measureWidth(clipped)
@@ -829,8 +825,12 @@ extension DisplaySurfaceController {
                 ctx.setLineDash(phase: 0, lengths: [])
 
                 // Live digital readout centered right inside the Arc Reactor bore in the bound series' native unit!
-                let latestRaw = rxSeries.last ?? 0.0
-                let boreText = formatSeriesReadout(raw: latestRaw, normalized: liveVal, unit: w.bind.first?.seriesUnit, compact: false)
+                let boreText: String
+                if let latestRaw = rxSeries.last {
+                    boreText = formatSeriesReadout(raw: latestRaw, normalized: liveVal, unit: w.bind.first?.seriesUnit, compact: false)
+                } else {
+                    boreText = "--"
+                }
                 let boreFontSize = max(9.5, min(17, radius * (boreText.count > 4 ? 0.42 : 0.56)))
                 drawCenteredCGLabel(ctx: ctx, text: boreText, center: center, fontName: "DINAlternate-Bold", size: boreFontSize, color: pal.ink)
 
@@ -1497,6 +1497,7 @@ extension DisplaySurfaceController {
                 }
 
                 // Plot endpoints by true wrapped geographic bearing from home inside the motion tracker!
+                let trackerDim: Double = isStale ? 0.40 : 1.0
                 for beacon in summaries {
                     var dLonDeg = beacon.longitude - homeLon
                     if dLonDeg > 180.0 { dLonDeg -= 360.0 }
@@ -1508,22 +1509,26 @@ extension DisplaySurfaceController {
                     let bx = cx + CGFloat(cos(angle)) * r * CGFloat(distNorm)
                     let by = cy + CGFloat(sin(angle)) * r * CGFloat(distNorm)
                     let col = beacon.anomalyCount > 0 ? alertColor : pal.sky
-                    ctx.setStrokeColor(renderCGColor(col, alphaScale: 0.36))
+                    ctx.setStrokeColor(renderCGColor(col, alphaScale: 0.36 * trackerDim))
                     ctx.setLineWidth(1.0)
                     ctx.beginPath(); ctx.move(to: CGPoint(x: cx, y: cy)); ctx.addLine(to: CGPoint(x: bx, y: by)); ctx.strokePath()
-                    ctx.setFillColor(renderCGColor(col, alphaScale: 0.28))
+                    ctx.setFillColor(renderCGColor(col, alphaScale: 0.28 * trackerDim))
                     ctx.fillEllipse(in: CGRect(x: bx - 6, y: by - 6, width: 12, height: 12))
-                    ctx.setFillColor(renderCGColor(col))
+                    ctx.setFillColor(renderCGColor(col, alphaScale: trackerDim))
                     ctx.fillEllipse(in: CGRect(x: bx - 2.6, y: by - 2.6, width: 5.2, height: 5.2))
                 }
                 // Center Spartan ownship chevron
-                ctx.setFillColor(renderCGColor(pal.ink))
+                ctx.setFillColor(renderCGColor(pal.ink, alphaScale: isStale ? 0.55 : 1.0))
                 ctx.beginPath()
                 ctx.move(to: CGPoint(x: cx, y: cy + 5))
                 ctx.addLine(to: CGPoint(x: cx + 4, y: cy - 4))
                 ctx.addLine(to: CGPoint(x: cx, y: cy - 1.5))
                 ctx.addLine(to: CGPoint(x: cx - 4, y: cy - 4))
                 ctx.closePath(); ctx.fillPath()
+                if atlasSnap?.truncated == true {
+                    ctx.setFillColor(renderCGColor(pal.warn, alphaScale: 0.85))
+                    ctx.fillEllipse(in: CGRect(x: wF - 10, y: hF - 10, width: 5, height: 5))
+                }
                 return
             }
 
@@ -1668,6 +1673,11 @@ extension DisplaySurfaceController {
                     let coreR: CGFloat = isAnomalous ? 2.6 : 2.1
                     ctx.setFillColor(renderCGColor(strokeCol, alphaScale: isStale ? 0.45 : 0.98))
                     ctx.fillEllipse(in: CGRect(x: endPt.x - coreR, y: endPt.y - coreR, width: coreR * 2, height: coreR * 2))
+                    if isAnomalous && !isStale {
+                        ctx.setStrokeColor(renderCGColor(alertColor, alphaScale: 0.85))
+                        ctx.setLineWidth(1.0)
+                        ctx.strokeEllipse(in: CGRect(x: endPt.x - 5.2, y: endPt.y - 5.2, width: 10.4, height: 10.4))
+                    }
                 }
             }
 
@@ -1702,6 +1712,11 @@ extension DisplaySurfaceController {
                 ctx.fillEllipse(in: CGRect(x: homePt.x - 5.5, y: homePt.y - 5.5, width: 11, height: 11))
                 ctx.setFillColor(renderCGColor(homeColor, alphaScale: isStale ? 0.5 : 1.0))
                 ctx.fillEllipse(in: CGRect(x: homePt.x - 2.3, y: homePt.y - 2.3, width: 4.6, height: 4.6))
+            }
+
+            if atlasSnap?.truncated == true {
+                ctx.setFillColor(renderCGColor(pal.warn, alphaScale: 0.85))
+                ctx.fillEllipse(in: CGRect(x: wF - 10, y: hF - 10, width: 5, height: 5))
             }
 
             if themeStyle.scanlines {

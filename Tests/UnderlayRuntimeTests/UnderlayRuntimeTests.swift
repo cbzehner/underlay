@@ -1714,4 +1714,69 @@ import Testing
         #expect(r1Pct.text == "0%" && r1Pct.tone == .critical)
         #expect(r1Rst.text == "14h 5m")
     }
+
+    @Test func stalePackFallbackAndExplicitChromeInsets() throws {
+        // Retired or missing pack IDs resolve to the built-in fallback descriptor instead of leaking stale IDs.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("underlay-stale-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = PackStore(packsDirectory: tmpDir, theme: PackTheme.theme(for: .terminal))
+        let resolvedUnknown = store.resolveDescriptor(for: "retired-pack")
+        #expect(resolvedUnknown.id == BuiltInPacks.defaultID)
+        #expect(resolvedUnknown.name == "Workstation")
+        let resolvedKnown = store.resolveDescriptor(for: "netwatch")
+        #expect(resolvedKnown.id == "netwatch")
+
+        // role: "header" is only valid on text widgets.
+        let badRoleJSON = """
+        {
+          schemaVersion: 1, id: 'bad-role', name: 'Bad Role',
+          panels: {
+            p: { widgets: [{ kind: 'trace', role: 'header', bind: 'cpu.history' }] }
+          },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """
+        switch PackCompiler.compile(data: Data(badRoleJSON.utf8)) {
+        case .success:
+            Issue.record("Expected role: 'header' on non-text widget to fail compilation")
+        case .failure(let err):
+            #expect(err.message.contains("role"))
+        }
+
+        // Explicit chrome: "none" or "box" override keeps uniform panel insets across themes (including Deck and Flight Deck).
+        let explicitChromeJSON = """
+        {
+          schemaVersion: 1, id: 'explicit-chrome', name: 'Explicit Chrome',
+          panels: {
+            bare: { chrome: 'none', inset: 10, widgets: [{ kind: 'text', role: 'header', text: 'BARE' }] },
+            boxed: { chrome: 'box', inset: 12, cornerRadius: 90, widgets: [{ kind: 'text', role: 'header', text: 'BOX\\tOK' }] }
+          },
+          layouts: {
+            full: { regions: [{ cols: ['1fr', '1fr'], rows: ['1fr'], cells: [{ panel: 'bare', cell: [0,0,1,1] }, { panel: 'boxed', cell: [1,0,1,1] }] }] },
+            compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'bare', cell: [0,0,1,1] }] }] }
+          }
+        }
+        """
+        for themeID in [PackThemeID.deck, .flight, .noir, .terminal] {
+            let themedPack = try PackCompiler.compile(data: Data(explicitChromeJSON.utf8), theme: PackTheme.theme(for: themeID)).get()
+            let themedPlan = try PackCompiler.resolveLayout(
+                pack: themedPack, mode: .full,
+                displaySize: PackSize(width: 1440, height: 900),
+                visibleRect: PackRect(x: 0, y: 0, width: 1440, height: 900),
+                backingScale: 2
+            )
+            let barePanel = try #require(themedPlan.panels.first { $0.panel.id == "bare" })
+            #expect(barePanel.panel.hasExplicitChrome)
+            #expect(barePanel.chromeLayout.lcarsRailWidth == 0)
+            #expect(barePanel.chromeLayout.contentInsets == PackInsets(uniform: 10))
+            let boxedPanel = try #require(themedPlan.panels.first { $0.panel.id == "boxed" })
+            #expect(boxedPanel.panel.hasExplicitChrome)
+            #expect(boxedPanel.chromeLayout.lcarsRailWidth == 0)
+            #expect(boxedPanel.chromeLayout.contentInsets == PackInsets(uniform: 12))
+        }
+    }
 }

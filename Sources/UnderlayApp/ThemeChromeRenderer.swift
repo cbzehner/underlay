@@ -409,6 +409,8 @@ final class PanelChromeView {
 
     private let frameStyle: ThemeFrameStyle
     private let themeDefaultChrome: ChromeStyle
+    private let baseChrome: ChromeStyle
+    private let baseHasExplicitChrome: Bool
     private let palette: ThemePalette
     private let chromeLayout: ResolvedPanelChrome
     private let scale: CGFloat
@@ -425,6 +427,8 @@ final class PanelChromeView {
     ) {
         self.frameStyle = themeStyle.frameStyle
         self.themeDefaultChrome = PackTheme.theme(for: themeStyle.themeID).chrome
+        self.baseChrome = panel.chrome
+        self.baseHasExplicitChrome = panel.hasExplicitChrome
         self.palette = themeStyle.palette
         self.chromeLayout = chromeLayout
         self.scale = scale
@@ -623,36 +627,35 @@ final class PanelChromeView {
 
     func apply(effectivePanel eff: CompiledPanel) {
         let isAlert = (eff.chrome == .hazard)
-        let isExplicitOverride = (eff.chrome != themeDefaultChrome && eff.chrome != .hazard)
-
+        let safeCornerRadius: CGFloat = eff.cornerRadius.isFinite ? CGFloat(max(0.0, eff.cornerRadius)) : 0
+        let explicitChrome: ChromeStyle?
         if eff.chrome == .none {
-            // Honor explicit schema v1 `chrome: "none"` (borderless scrim only)
-            frameLayer.contents = ThemeChromeTemplates.shared.frameImage(
-                frameStyle: .terminalBox,
-                scrim: eff.scrim,
-                border: eff.border,
-                accent: eff.accent,
-                secondary: palette.sky,
-                cornerRadius: eff.cornerRadius,
-                scale: scale,
-                isCompact: chromeLayout.isCompact,
-                borderless: true
-            )
-            frameLayer.borderWidth = 0
-            explicitChromeLayer.isHidden = true
-            elbowFilletLayer.isHidden = true
-            for layer in accentLayers { layer.isHidden = true }
-            hazardBar.isHidden = true
-            return
+            explicitChrome = ChromeStyle.none
+        } else if !isAlert && (baseHasExplicitChrome || eff.chrome != themeDefaultChrome) {
+            explicitChrome = eff.chrome
+        } else if isAlert && baseHasExplicitChrome && baseChrome != .hazard {
+            // Keep explicit uniform-inset chrome under rule alerts so themed accents do not overlap content
+            explicitChrome = baseChrome
+        } else {
+            explicitChrome = nil
         }
 
-        if isExplicitOverride {
-            // Honor explicit custom-pack or rule `chrome` overrides (`box`, `block`, `chamfer`, `brackets`, `elbow`)
+        if let explicit = explicitChrome {
             for layer in accentLayers { layer.isHidden = true }
             elbowFilletLayer.isHidden = true
-            hazardBar.isHidden = true
+            hazardBar.isHidden = !isAlert
 
-            if eff.chrome == .chamfer || eff.chrome == .brackets || eff.chrome == .elbow {
+            switch explicit {
+            case .none:
+                // Honor explicit schema v1 `chrome: "none"` (borderless scrim with arbitrary cornerRadius)
+                frameLayer.contents = nil
+                frameLayer.backgroundColor = themeCGColor(eff.scrim)
+                frameLayer.cornerRadius = safeCornerRadius
+                frameLayer.borderWidth = 0
+                explicitChromeLayer.isHidden = true
+            case .chamfer, .brackets, .elbow:
+                frameLayer.backgroundColor = nil
+                frameLayer.cornerRadius = 0
                 frameLayer.contents = ThemeChromeTemplates.shared.frameImage(
                     frameStyle: .terminalBox,
                     scrim: eff.scrim,
@@ -665,31 +668,23 @@ final class PanelChromeView {
                     borderless: true
                 )
                 frameLayer.borderWidth = 0
-                explicitChromeLayer.contents = ChromeTemplates.shared.image(for: eff.chrome, color: eff.border)
+                explicitChromeLayer.contents = ChromeTemplates.shared.image(for: explicit, color: eff.border)
                 explicitChromeLayer.isHidden = false
-            } else {
-                // Explicit `.box` or `.block`
-                let clampedR = eff.cornerRadius.isFinite ? min(14.0, max(0.0, eff.cornerRadius)) : 0.0
-                frameLayer.contents = ThemeChromeTemplates.shared.frameImage(
-                    frameStyle: .terminalBox,
-                    scrim: eff.scrim,
-                    border: eff.border,
-                    accent: eff.accent,
-                    secondary: palette.sky,
-                    cornerRadius: clampedR,
-                    scale: scale,
-                    isCompact: chromeLayout.isCompact,
-                    borderless: true
-                )
-                frameLayer.cornerRadius = CGFloat(clampedR)
+            case .box, .block, .hazard:
+                // Explicit `.box` or `.block` (backing-free CALayer honors arbitrary cornerRadius)
+                frameLayer.contents = nil
+                frameLayer.backgroundColor = themeCGColor(eff.scrim)
+                frameLayer.cornerRadius = safeCornerRadius
                 frameLayer.borderColor = themeCGColor(eff.border)
-                frameLayer.borderWidth = (eff.chrome == .block ? 2.0 : 1.0) / max(1.0, scale)
+                frameLayer.borderWidth = (explicit == .block ? 2.0 : 1.0) / max(1.0, scale)
                 explicitChromeLayer.isHidden = true
             }
             return
         }
 
         // Active theme architectural chrome (default or `.hazard` alert overlay)
+        frameLayer.backgroundColor = nil
+        frameLayer.cornerRadius = 0
         frameLayer.borderWidth = 0
         explicitChromeLayer.isHidden = true
         for layer in accentLayers { layer.isHidden = false }

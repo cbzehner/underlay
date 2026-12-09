@@ -807,6 +807,7 @@ public struct CompiledPanel: Equatable, Sendable {
     public var id: String
     public var title: String?
     public var chrome: ChromeStyle
+    public var hasExplicitChrome: Bool = false
     public var scrim: RGBA8
     public var border: RGBA8
     public var accent: RGBA8

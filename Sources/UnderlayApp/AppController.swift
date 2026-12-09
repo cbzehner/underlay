@@ -811,8 +811,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let activePackID: String
             let activeMode: PackMode?
             switch current {
-            case .pack(let id, let mode): activePackID = id; activeMode = mode
-            case .off: activePackID = BuiltInPacks.defaultID; activeMode = nil
+            case .pack(let id, let mode):
+                activePackID = packStore.resolveDescriptor(for: id, bootFallback: bootFallbackTriggered).id
+                activeMode = mode
+            case .off:
+                activePackID = BuiltInPacks.defaultID
+                activeMode = nil
             }
             for mode in PackMode.allCases {
                 let item = NSMenuItem(title: mode.label, action: #selector(selectAssignment(_:)), keyEquivalent: "")
@@ -861,7 +865,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 switch current {
                 case .off: summary = "Off"
                 case .pack(let id, let mode):
-                    let packName = descriptors.first { $0.id == id }?.name ?? id
+                    let packName = packStore.resolveDescriptor(for: id, bootFallback: bootFallbackTriggered).name
                     summary = "\(packName) · \(mode == .full ? "Full" : "Compact")"
                 }
                 let item = NSMenuItem(title: "\(identity.name) — \(summary)", action: nil, keyEquivalent: "")

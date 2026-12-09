@@ -61,10 +61,18 @@ public final class PackStore {
         builtIns = next
     }
 
-    public var fallbackPack: CompiledPack {
+    private func fallbackDescriptorLocked() -> PackDescriptor {
+        if let preferred = builtIns[BuiltInPacks.defaultID] { return preferred }
+        return builtIns.values.first!
+    }
+
+    public var fallbackDescriptor: PackDescriptor {
         lock.lock(); defer { lock.unlock() }
-        if let preferred = builtIns[BuiltInPacks.defaultID]?.pack { return preferred }
-        return builtIns.values.first!.pack
+        return fallbackDescriptorLocked()
+    }
+
+    public var fallbackPack: CompiledPack {
+        fallbackDescriptor.pack
     }
 
     public func allDescriptors() -> [PackDescriptor] {
@@ -78,6 +86,15 @@ public final class PackStore {
         lock.lock(); defer { lock.unlock() }
         if let user = userPacks[id] { return user }
         return builtIns[id]
+    }
+
+    public func resolveDescriptor(for id: String, bootFallback: Bool = false) -> PackDescriptor {
+        lock.lock(); defer { lock.unlock() }
+        if !bootFallback {
+            if let user = userPacks[id] { return user }
+            if let builtIn = builtIns[id] { return builtIn }
+        }
+        return fallbackDescriptorLocked()
     }
 
     public func lastErrorSummary() -> String? {
