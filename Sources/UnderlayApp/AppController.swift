@@ -88,6 +88,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var purgeableNextDueNs: UInt64 = 0
     private var lastPurgeableRunNs: UInt64 = 0
     private var lastPurgeableFreeBytes: UInt64?
+    private var aiQuotasNextDueNs: UInt64 = 0
 
     private func getActiveCapabilities() -> SampleCapabilities {
         capLock.lock(); defer { capLock.unlock() }
@@ -116,7 +117,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tb = DarwinProcessProbe.timebase()
         let gap = max(300, Double(max(loaded.intervalAcMs, loaded.intervalBatteryMs)) / 1000 * 2.5)
         let procSampler = ProcessSampler(probe: DarwinProcessProbe(), timebaseNumer: tb.numer, timebaseDenom: tb.denom, maxSampleGapSeconds: gap, topLimit: 16)
-        self.engine = TelemetryEngine(probe: DarwinSystemProbe(), historyCapacity: 256, maxSampleGapSeconds: gap, processSampler: procSampler)
+        let feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: options.configURL)
+        self.engine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: feedsDir), historyCapacity: 256, maxSampleGapSeconds: gap, processSampler: procSampler)
         super.init()
     }
 
@@ -198,9 +200,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetProcessBaselines()
             self?.engine.resetPowerBaselines()
             self?.engine.resetStorageBaselines()
+            self?.engine.resetAIQuotasBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
+            self?.aiQuotasNextDueNs = 0
         }
         reschedule()
     }
@@ -211,9 +215,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine.resetProcessBaselines()
             self?.engine.resetPowerBaselines()
             self?.engine.resetStorageBaselines()
+            self?.engine.resetAIQuotasBaselines()
             self?.purgeableNextDueNs = 0
             self?.lastPurgeableRunNs = 0
             self?.lastPurgeableFreeBytes = nil
+            self?.aiQuotasNextDueNs = 0
         }
         reschedule()
     }
@@ -262,6 +268,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.power) { caps.insert(.power) }
             if g.contains(.storage) { caps.insert(.storage) }
             if g.contains(.storagePurgeable) { caps.insert(.storage); caps.insert(.storagePurgeable) }
+            if g.contains(.aiQuotas) { caps.insert(.aiQuotas) }
         }
         let prev = setActiveCapabilities(caps)
         if prev.contains(.processes) && !caps.contains(.processes) {
@@ -290,6 +297,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !prev.contains(.storagePurgeable) && caps.contains(.storagePurgeable) {
             tickQueue.async { [weak self] in
                 self?.purgeableNextDueNs = 0
+            }
+        }
+        if prev.contains(.aiQuotas) && !caps.contains(.aiQuotas) {
+            clearStaleAIQuotasSnapshot()
+            tickQueue.async { [weak self] in
+                self?.engine.resetAIQuotasBaselines()
+                self?.aiQuotasNextDueNs = 0
+            }
+        } else if !prev.contains(.aiQuotas) && caps.contains(.aiQuotas) {
+            tickQueue.async { [weak self] in
+                self?.aiQuotasNextDueNs = 0
             }
         }
     }
@@ -329,6 +347,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let existing = lastFrame, existing.snapshot.storage != nil {
             var snap = existing.snapshot
             snap.storage = nil
+            lastFrame = RenderFrame(
+                snapshot: snap,
+                cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
+                netRxHistory: existing.netRxHistory, netTxHistory: existing.netTxHistory,
+                powerWattsHistory: existing.powerWattsHistory, powerSystemWattsHistory: existing.powerSystemWattsHistory,
+                diskReadHistory: existing.diskReadHistory, diskWriteHistory: existing.diskWriteHistory,
+                packError: existing.packError, ignoredProcessKeys: ignoredRunaways
+            )
+        }
+    }
+
+    private func clearStaleAIQuotasSnapshot() {
+        if let existing = lastFrame, existing.snapshot.aiQuotas != nil {
+            var snap = existing.snapshot
+            snap.aiQuotas = nil
             lastFrame = RenderFrame(
                 snapshot: snap,
                 cpuHistory: existing.cpuHistory, memoryHistory: existing.memoryHistory,
@@ -488,12 +521,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 caps.remove(.storagePurgeable)
             }
         }
+        var ranAIQuotas = false
+        if caps.contains(.aiQuotas) {
+            if aiQuotasNextDueNs == 0 || nowNs >= aiQuotasNextDueNs {
+                ranAIQuotas = true
+            } else {
+                caps.remove(.aiQuotas)
+            }
+        }
         let snapshot = engine.sample(
             at: nowNs,
             wallUnixSeconds: Date().timeIntervalSince1970,
             capabilities: caps,
             isOnBattery: onBattery
         )
+        if ranAIQuotas {
+            let cadenceNs: UInt64 = onBattery ? 30_000_000_000 : 10_000_000_000
+            aiQuotasNextDueNs = nowNs &+ cadenceNs
+        }
         if ranPurgeable {
             let cadenceNs: UInt64 = onBattery ? 120_000_000_000 : 60_000_000_000
             lastPurgeableRunNs = nowNs
@@ -545,6 +590,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleProcessSnapshot()
             clearStalePowerSnapshot()
             clearStaleStorageSnapshot()
+            clearStaleAIQuotasSnapshot()
             return
         }
         let gen = generation

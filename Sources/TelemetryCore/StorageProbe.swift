@@ -89,7 +89,12 @@ public final class DarwinStorageProbe {
         let isPhysical: Bool
         let name: String
         let isInternal: Bool
+        let retryAfterNs: UInt64?
+        let retriesRemaining: Int
     }
+
+    private static let retryDelayNs: UInt64 = 30_000_000_000
+    private static let maxUnknownRetries = 3
 
     private let cacheLock = NSLock()
     private var driverCache: [UInt64: DriverClassification] = [:]
@@ -178,13 +183,17 @@ public final class DarwinStorageProbe {
         )
     }
 
-    private func classifyDriver(service: io_registry_entry_t, entryID: UInt64) -> DriverClassification? {
+    private func classifyDriver(service: io_registry_entry_t, entryID: UInt64, nowNs: UInt64) -> DriverClassification? {
         cacheLock.lock()
-        if let cached = driverCache[entryID] {
-            cacheLock.unlock()
-            return cached
-        }
+        let cached = driverCache[entryID]
         cacheLock.unlock()
+        if let cached {
+            if let retryAt = cached.retryAfterNs {
+                if nowNs < retryAt { return cached }
+            } else {
+                return cached
+            }
+        }
 
         var parent: io_registry_entry_t = 0
         guard IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 else {
@@ -223,7 +232,12 @@ public final class DarwinStorageProbe {
             protocolCharacteristics: proto,
             deviceCharacteristics: dev
         ) else {
-            let unknown = DriverClassification(isPhysical: false, name: "", isInternal: false)
+            let remaining = cached.map { max(0, $0.retriesRemaining - 1) } ?? Self.maxUnknownRetries
+            let nextRetry: UInt64? = remaining > 0 ? (nowNs &+ Self.retryDelayNs) : nil
+            let unknown = DriverClassification(
+                isPhysical: false, name: "", isInternal: false,
+                retryAfterNs: nextRetry, retriesRemaining: remaining
+            )
             cacheLock.lock()
             if driverCache.count >= 256 { driverCache.removeAll() }
             driverCache[entryID] = unknown
@@ -234,7 +248,10 @@ public final class DarwinStorageProbe {
         let rawName = (dev?["Product Name"] as? String) ?? ""
         let cleanName = StorageProbeLogic.sanitize(rawName)
         let isInternal = (proto?["Physical Interconnect Location"] as? String) == "Internal"
-        let result = DriverClassification(isPhysical: !isVirtual, name: cleanName, isInternal: isInternal)
+        let result = DriverClassification(
+            isPhysical: !isVirtual, name: cleanName, isInternal: isInternal,
+            retryAfterNs: nil, retriesRemaining: 0
+        )
 
         cacheLock.lock()
         if driverCache.count >= 256 { driverCache.removeAll() }
@@ -250,6 +267,7 @@ public final class DarwinStorageProbe {
         }
         defer { IOObjectRelease(iterator) }
 
+        let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
         var devices: [RawBlockDeviceStats] = []
         while true {
             let service = IOIteratorNext(iterator)
@@ -257,7 +275,7 @@ public final class DarwinStorageProbe {
             defer { IOObjectRelease(service) }
             var entryID: UInt64 = 0
             if IORegistryEntryGetRegistryEntryID(service, &entryID) == KERN_SUCCESS,
-               let cls = classifyDriver(service: service, entryID: entryID),
+               let cls = classifyDriver(service: service, entryID: entryID, nowNs: nowNs),
                cls.isPhysical,
                let stats = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
                 let readBytes = (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0

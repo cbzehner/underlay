@@ -1,8 +1,8 @@
 import Foundation
 
 public struct SampleCapabilities: OptionSet, Sendable {
-    public let rawValue: UInt8
-    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
     public static let coreFast = Self(rawValue: 1 << 0)
     public static let perCore = Self(rawValue: 1 << 1)
     public static let network = Self(rawValue: 1 << 2)
@@ -10,7 +10,8 @@ public struct SampleCapabilities: OptionSet, Sendable {
     public static let power = Self(rawValue: 1 << 4)
     public static let storage = Self(rawValue: 1 << 5)
     public static let storagePurgeable = Self(rawValue: 1 << 6)
-    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable]
+    public static let aiQuotas = Self(rawValue: 1 << 7)
+    public static let all: Self = [.coreFast, .perCore, .network, .processes, .power, .storage, .storagePurgeable, .aiQuotas]
 }
 public struct HostSnapshot: Equatable, Codable, Sendable {
     public var load1m, uptimeSeconds: Double
@@ -431,13 +432,15 @@ public struct RawSystemSample: Equatable, Codable, Sendable {
     public var host: HostSnapshot
     public var power: RawPowerStats?
     public var storage: RawStorageStats?
+    public var aiQuotas: RawAIQuotaSample?
     public init(
         cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats,
         network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0),
-        power: RawPowerStats? = nil, storage: RawStorageStats? = nil
+        power: RawPowerStats? = nil, storage: RawStorageStats? = nil, aiQuotas: RawAIQuotaSample? = nil
     ) {
         self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory
         self.network = network; self.host = host; self.power = power; self.storage = storage
+        self.aiQuotas = aiQuotas
     }
 }
 public protocol SystemProbe {
@@ -491,15 +494,17 @@ public struct TelemetrySnapshot: Equatable, Codable, Sendable {
     public var processes: ProcessSnapshot?
     public var power: PowerSnapshot?
     public var storage: StorageSnapshot?
+    public var aiQuotas: AIQuotaSnapshot?
     public init(
         monotonicNs: UInt64, wallUnixSeconds: Double? = nil,
         cpu: CPUSnapshot, memory: MemorySnapshot, network: NetworkSnapshot, quantized: QuantizedTelemetry,
         host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0), processes: ProcessSnapshot? = nil,
-        power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil
+        power: PowerSnapshot? = nil, storage: StorageSnapshot? = nil, aiQuotas: AIQuotaSnapshot? = nil
     ) {
         self.monotonicNs = monotonicNs; self.wallUnixSeconds = wallUnixSeconds
         self.cpu = cpu; self.memory = memory; self.network = network; self.quantized = quantized
         self.host = host; self.processes = processes; self.power = power; self.storage = storage
+        self.aiQuotas = aiQuotas
     }
 }
 public struct RingBuffer<Element> {

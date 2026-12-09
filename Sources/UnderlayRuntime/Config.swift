@@ -84,6 +84,20 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         configURL.deletingLastPathComponent().appendingPathComponent("packs", isDirectory: true)
     }
 
+    public static func defaultFeedsDirectoryURL(
+        configURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let explicit = environment["UNDERLAY_FEEDS_DIR"], !explicit.isEmpty {
+            if explicit.hasPrefix("~/") {
+                return homeDirectory.appendingPathComponent(String(explicit.dropFirst(2)), isDirectory: true)
+            }
+            return URL(fileURLWithPath: explicit, isDirectory: true)
+        }
+        return configURL.deletingLastPathComponent().appendingPathComponent("feeds", isDirectory: true)
+    }
+
     public static func parse(_ text: String) -> UnderlayConfig {
         var config = UnderlayConfig()
         for line in text.components(separatedBy: .newlines) {

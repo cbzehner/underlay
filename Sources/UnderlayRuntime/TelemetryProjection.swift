@@ -103,6 +103,11 @@ public struct TelemetryFrame: Sendable {
         return h.label.uppercased()
     }
 
+    public var aiQuotaStateLabel: String {
+        guard let q = snapshot.aiQuotas else { return "UNAVAILABLE" }
+        return q.burnState.label.uppercased()
+    }
+
     public func resolveMetric(_ id: MetricID) -> MetricValue {
         let s = snapshot
         let cores = logicalCoreCount
@@ -214,6 +219,42 @@ public struct TelemetryFrame: Sendable {
             return .string(d.volumeName)
         case .diskHeadroomState:
             return .state(diskHeadroomStateLabel)
+        case .aiQuotaState:
+            return .state(aiQuotaStateLabel)
+        case .aiMaxUsedFraction:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let v = q.maxUsedFraction else { return .unavailable }
+            return .number(v)
+        case .aiMaxPaceDelta:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let v = q.maxPaceDelta else { return .unavailable }
+            return .number(v)
+        case .aiHotCount:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale else { return .unavailable }
+            return .number(Double(q.hotProviderCount))
+        case .aiProviderCount:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale else { return .unavailable }
+            return .number(Double(q.providers.count))
+        case .aiTopProvider:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let name = q.topProviderName else { return .unavailable }
+            return .string(name)
+        case .aiTodayCostUsd:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let v = q.todayCostUsd else { return .unavailable }
+            return .number(v)
+        case .aiTodayTokens:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let v = q.todayTokens else { return .unavailable }
+            return .number(v)
+        case .aiCacheHitFraction:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let v = q.cacheHitFraction else { return .unavailable }
+            return .number(v)
+        case .aiFeedAgeSec:
+            guard let q = s.aiQuotas, q.status.freshness == .live || q.status.freshness == .stale,
+                  let v = q.feedAgeSeconds else { return .unavailable }
+            return .number(v)
         default:
             return .unavailable
         }
@@ -247,8 +288,15 @@ public struct ProjectedTableCell: Equatable, Sendable {
     public var kind: TableColumnKind
     public var align: TextAlign
     public var tone: TableTone
-    public init(text: String, kind: TableColumnKind, align: TextAlign, tone: TableTone) {
+    public var meterValue: Double?
+    public var meterMarker: Double?
+    public var meterSubValue: Double?
+    public init(
+        text: String, kind: TableColumnKind, align: TextAlign, tone: TableTone,
+        meterValue: Double? = nil, meterMarker: Double? = nil, meterSubValue: Double? = nil
+    ) {
         self.text = text; self.kind = kind; self.align = align; self.tone = tone
+        self.meterValue = meterValue; self.meterMarker = meterMarker; self.meterSubValue = meterSubValue
     }
 }
 
@@ -359,6 +407,24 @@ public enum TableProjector {
                     TableColumnSpec(field: .age, label: "HELD", align: .trailing, width: .pt(46)),
                 ]
             }
+        case .aiQuotas:
+            if availableWidthPt >= 380 {
+                return [
+                    TableColumnSpec(field: .name, label: "PROVIDER", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .window, label: "WIN", align: .leading, width: .pt(34)),
+                    TableColumnSpec(field: .quotaBar, label: "USAGE", kind: .meter, align: .leading, width: .fr(1.1)),
+                    TableColumnSpec(field: .usedPct, label: "USED", align: .trailing, width: .pt(42)),
+                    TableColumnSpec(field: .pace, label: "PACE", kind: .pill, align: .leading, width: .pt(82)),
+                    TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(56)),
+                ]
+            } else {
+                return [
+                    TableColumnSpec(field: .name, label: "PROVIDER", align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .quotaBar, label: "USAGE", kind: .meter, align: .leading, width: .fr(1)),
+                    TableColumnSpec(field: .pace, label: "PACE", kind: .pill, align: .leading, width: .pt(78)),
+                    TableColumnSpec(field: .reset, label: "RESET", align: .trailing, width: .pt(52)),
+                ]
+            }
         }
     }
 
@@ -446,6 +512,9 @@ public enum TableProjector {
         if collection == .powerSleepAssertions {
             return projectSleepAssertions(widget: widget, columns: columns, prefix: prefix, frame: frame)
         }
+        if collection == .aiQuotas {
+            return projectAIQuotas(widget: widget, columns: columns, prefix: prefix, frame: frame)
+        }
 
         let coreCount = Double(frame.logicalCoreCount)
 
@@ -491,7 +560,7 @@ public enum TableProjector {
             for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
             for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
             ordered = Array(combined.prefix(rowBudget))
-        case .powerSleepAssertions:
+        case .powerSleepAssertions, .aiQuotas:
             ordered = []
         }
 
@@ -542,7 +611,7 @@ public enum TableProjector {
                     let hot = max(row.observedHotSeconds, row.flag == .orphanCpu ? row.awakeAgeSeconds : 0)
                     let text = hot >= 1 ? formatShortDuration(hot) : "--"
                     return ProjectedTableCell(text: text, kind: col.kind, align: col.align, tone: hot >= 60 ? .warning : .muted)
-                case .assertionType, .reason, .age:
+                case .assertionType, .reason, .age, .window, .quotaBar, .usedPct, .pace, .reset:
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
                 }
             }
@@ -644,5 +713,143 @@ public enum TableProjector {
 
         let staleNote: String? = isStale ? "\(prefix)Stale power snapshot" : nil
         return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
+    }
+
+    private static func projectAIQuotas(
+        widget: CompiledWidget, columns: [TableColumnSpec], prefix: String, frame: TelemetryFrame
+    ) -> ProjectedTable {
+        guard let quotas = frame.snapshot.aiQuotas else {
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Waiting for AI quota feed...", statusTone: .muted)
+        }
+        if quotas.status.freshness == .permissionDenied {
+            let reason = quotas.errorReason ?? "chmod 700 feeds/"
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)FEED BLOCKED · \(reason)", statusTone: .warning)
+        }
+        if quotas.status.freshness == .unavailable {
+            if let reason = quotas.errorReason, !reason.isEmpty {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)FEED INVALID · \(reason)", statusTone: .warning)
+            }
+            return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)NO FEED · ai-quotas.json not found", statusTone: .muted)
+        }
+
+        let isStale = quotas.status.freshness == .stale
+        var footerParts: [String] = []
+        if isStale {
+            let ageStr = quotas.feedAgeSeconds.map { "\(formatDuration($0)) ago" } ?? "expired"
+            footerParts.append("STALE (\(ageStr))")
+        }
+        if let cost = quotas.todayCostUsd { footerParts.append("TODAY \(formatUSD(cost))") }
+        if let toks = quotas.todayTokens { footerParts.append("\(formatCompactCount(toks)) TOK") }
+        if let cache = quotas.cacheHitFraction { footerParts.append("\(Int((cache * 100).rounded()))% CACHE") }
+        let footer: String? = footerParts.isEmpty ? nil : "\(prefix)\(footerParts.joined(separator: " · "))"
+        let footerTone: TableTone = isStale ? .warning : .muted
+
+        let rowBudget = max(1, widget.rows - (footer != nil ? 1 : 0))
+        let items = Array(quotas.providers.prefix(rowBudget))
+        if items.isEmpty {
+            return ProjectedTable(
+                columns: columns, rows: [],
+                statusMessage: footer ?? "\(prefix)No providers in ai-quotas.json",
+                statusTone: isStale ? .warning : .muted
+            )
+        }
+
+        let projectedRows: [ProjectedTableRow] = items.map { row in
+            let barTone: TableTone
+            switch row.paceLevel {
+            case .critical: barTone = .critical
+            case .hot: barTone = .warning
+            case .elevated: barTone = .warning
+            case .onPace: barTone = .accent
+            case .cool: barTone = .ok
+            }
+
+            let paceText: String
+            let paceTone: TableTone
+            switch row.status {
+            case .exhausted:
+                paceText = "EXHAUSTED"; paceTone = .critical
+            case .relogin:
+                paceText = "RELOGIN"; paceTone = .critical
+            case .error:
+                paceText = "ERROR"; paceTone = .critical
+            case .degraded:
+                paceText = "DEGRADED"; paceTone = .warning
+            case .ok:
+                if let delta = row.paceDelta {
+                    switch row.paceLevel {
+                    case .critical:
+                        paceText = "LIMIT"; paceTone = .critical
+                    case .hot:
+                        paceText = delta > 0.22 ? "\(formatSignedPct0(delta)) HOT" : "HIGH"
+                        paceTone = .warning
+                    case .elevated:
+                        paceText = "\(formatSignedPct0(delta)) AHEAD"; paceTone = .warning
+                    case .cool:
+                        paceText = "\(formatSignedPct0(delta)) COOL"; paceTone = .ok
+                    case .onPace:
+                        paceText = "ON PACE"; paceTone = .ok
+                    }
+                } else if let rem = row.remainingUsd {
+                    paceText = "\(formatUSD(rem)) LEFT"
+                    paceTone = row.paceLevel == .critical ? .critical : (row.paceLevel == .hot ? .warning : .accent)
+                } else {
+                    paceText = row.paceLevel == .critical ? "LIMIT" : (row.paceLevel == .hot ? "HIGH" : "OK")
+                    paceTone = row.paceLevel == .critical ? .critical : (row.paceLevel == .hot ? .warning : .ok)
+                }
+            }
+
+            let highlightTone: TableTone?
+            if isStale {
+                highlightTone = nil
+            } else if row.paceLevel == .critical {
+                highlightTone = .critical
+            } else if row.paceLevel == .hot {
+                highlightTone = .warning
+            } else {
+                highlightTone = nil
+            }
+
+            let resetText: String
+            if let sec = row.resetInSeconds {
+                resetText = formatDuration(sec)
+            } else if let lbl = row.resetLabel, !lbl.isEmpty {
+                resetText = lbl
+            } else if let rem = row.remainingUsd {
+                resetText = formatUSD(rem)
+            } else {
+                resetText = "--"
+            }
+
+            let cells = columns.map { col -> ProjectedTableCell in
+                switch col.field {
+                case .name:
+                    return ProjectedTableCell(text: "\(prefix)\(row.name)", kind: col.kind, align: col.align, tone: .neutral)
+                case .window:
+                    return ProjectedTableCell(text: row.window.isEmpty ? "--" : row.window, kind: col.kind, align: col.align, tone: .muted)
+                case .quotaBar:
+                    let pct = "\(Int((row.usedFraction * 100).rounded()))%"
+                    return ProjectedTableCell(
+                        text: pct, kind: col.kind, align: col.align, tone: isStale ? .muted : barTone,
+                        meterValue: row.usedFraction,
+                        meterMarker: row.elapsedFraction,
+                        meterSubValue: row.weeklyUsedFraction
+                    )
+                case .usedPct:
+                    let pct = "\(Int((row.usedFraction * 100).rounded()))%"
+                    let tone: TableTone = row.usedFraction >= 0.95 ? .critical : (row.usedFraction >= 0.82 ? .warning : .neutral)
+                    return ProjectedTableCell(text: pct, kind: col.kind, align: col.align, tone: tone)
+                case .pace:
+                    return ProjectedTableCell(text: paceText, kind: col.kind, align: col.align, tone: isStale ? .muted : paceTone)
+                case .reset:
+                    return ProjectedTableCell(text: resetText, kind: col.kind, align: col.align, tone: .muted)
+                default:
+                    return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                }
+            }
+            return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
+        }
+
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: footer, statusTone: footerTone)
     }
 }

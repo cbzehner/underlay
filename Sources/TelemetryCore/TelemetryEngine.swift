@@ -6,6 +6,8 @@ public final class TelemetryEngine {
     private var lastProcesses: ProcessSnapshot?
     private var lastPower: PowerSnapshot?
     private var lastStorage: StorageSnapshot?
+    private var lastRawAIQuotas: (raw: RawAIQuotaSample, updatedNs: UInt64)?
+    private var lastAIQuotas: AIQuotaSnapshot?
     private let maxGap: Double
     private let idleFloor: Double
     private var previousCPU: [CoreCPUTicks]?
@@ -39,6 +41,10 @@ public final class TelemetryEngine {
         previousBlockDevices = nil
         cachedPurgeable = nil
         lastHeadroom = nil
+    }
+    public func resetAIQuotasBaselines() {
+        lastRawAIQuotas = nil
+        lastAIQuotas = nil
     }
     public func clearPurgeableCache() {
         cachedPurgeable = nil
@@ -260,6 +266,31 @@ public final class TelemetryEngine {
             cached.status.freshness = .stale
             storage = cached
         }
+        if capabilities.contains(.aiQuotas) {
+            let rawAI = raw.aiQuotas ?? .missing
+            lastRawAIQuotas = (rawAI, monotonicNs)
+            lastAIQuotas = AIQuotaProbeLogic.buildSnapshot(
+                raw: rawAI,
+                monotonicNs: monotonicNs,
+                wallUnixSeconds: wallUnixSeconds
+            )
+        }
+        var aiQuotas = lastAIQuotas
+        if !capabilities.contains(.aiQuotas), let cachedRaw = lastRawAIQuotas {
+            // Re-evaluate wall-time TTL staleness and reset countdowns even between feed polls.
+            var rebuilt = AIQuotaProbeLogic.buildSnapshot(
+                raw: cachedRaw.raw,
+                monotonicNs: cachedRaw.updatedNs,
+                wallUnixSeconds: wallUnixSeconds
+            )
+            if rebuilt.status.freshness == .live,
+               monotonicNs > cachedRaw.updatedNs,
+               Double(monotonicNs - cachedRaw.updatedNs) / 1e9 > maxGap {
+                rebuilt.status.freshness = .stale
+                rebuilt.burnState = .stale
+            }
+            aiQuotas = rebuilt
+        }
         let sampleCPU = capabilities.contains(.coreFast) || capabilities.contains(.perCore)
         let cpu: CPUSnapshot
         if sampleCPU {
@@ -324,7 +355,7 @@ public final class TelemetryEngine {
         let snapshot = TelemetrySnapshot(
             monotonicNs: monotonicNs, wallUnixSeconds: wallUnixSeconds,
             cpu: cpu, memory: memory, network: network, quantized: quantized, host: raw.host,
-            processes: processes, power: power, storage: storage
+            processes: processes, power: power, storage: storage, aiQuotas: aiQuotas
         )
         lastSnapshot = snapshot
         return snapshot

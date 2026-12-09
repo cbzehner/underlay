@@ -8,9 +8,11 @@ public final class DarwinSystemProbe: SystemProbe {
     private let hostPort: mach_port_t
     private let dynamicStore: SCDynamicStore?
     private let storageProbe = DarwinStorageProbe()
-    public init() {
+    private let aiQuotaProbe: DarwinAIQuotaProbe
+    public init(feedsDirectory: URL? = nil) {
         hostPort = mach_host_self()
         dynamicStore = SCDynamicStoreCreate(nil, "com.cbzehner.underlay" as CFString, nil, nil)
+        aiQuotaProbe = DarwinAIQuotaProbe(directoryURL: feedsDirectory ?? HardenedFeedReader.defaultFeedsDirectory())
         totalMemory = Self.integerSysctl("hw.memsize", as: UInt64.self) ?? 0
         let count = Self.integerSysctl("hw.nperflevels", as: UInt32.self) ?? 0
         perfLevels = (0..<count).map { index in
@@ -47,6 +49,9 @@ public final class DarwinSystemProbe: SystemProbe {
         let storage = capabilities.contains(.storage)
             ? storageProbe.readRawStorage(includePurgeable: capabilities.contains(.storagePurgeable))
             : nil
+        let aiQuotas = capabilities.contains(.aiQuotas)
+            ? aiQuotaProbe.readRawAIQuotas()
+            : nil
         return RawSystemSample(
             cpuTicks: needsCPU ? readCPU() : [],
             perfLevels: perfLevels,
@@ -54,7 +59,8 @@ public final class DarwinSystemProbe: SystemProbe {
             network: capabilities.contains(.network) ? readNetwork() : nil,
             host: HostSnapshot(load1m: load, uptimeSeconds: readUptimeSeconds()),
             power: power,
-            storage: storage
+            storage: storage,
+            aiQuotas: aiQuotas
         )
     }
     private func readUptimeSeconds() -> Double {

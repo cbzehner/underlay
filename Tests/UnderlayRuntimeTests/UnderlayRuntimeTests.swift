@@ -107,7 +107,7 @@ import Testing
 
 @Suite struct PackEngineTests {
     @Test func starterPacksResolve() throws {
-        #expect(BuiltInPacks.all.count == 10)
+        #expect(BuiltInPacks.all.count == 11)
         for source in BuiltInPacks.all {
             let pack = try PackCompiler.compile(data: Data(source.json5.utf8)).get()
             for fixture in PackCompiler.standardDisplayFixtures {
@@ -239,7 +239,7 @@ import Testing
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PackStore(packsDirectory: dir.appendingPathComponent("packs"), sentinelDirectory: dir)
-        #expect(store.allDescriptors().count == 10)
+        #expect(store.allDescriptors().count == BuiltInPacks.all.count)
         let (dupID, url) = try store.duplicatePack(id: "ricer")
         #expect(dupID == "my-ricer")
         #expect(store.pack(id: dupID)?.isUserPack == true)
@@ -747,5 +747,106 @@ import Testing
         #expect(!PackCompiler.exceedsAggregateBudget(single))
         let huge = ResourceEstimate(expandedLayers: 500, plotTexels: 100, shapeAreaPx: 100, ownedRasterBytes: PackCompiler.maxAggregateRasterBytes + 1)
         #expect(PackCompiler.exceedsAggregateBudget(huge))
+    }
+
+    @Test func quotaPackFormatsMeterValidationAndProjection() throws {
+        // Additive formats: usd, count, signedPct0
+        #expect(formatUSD(7.85) == "$7.85")
+        #expect(formatUSD(0.4) == "$0.40")
+        #expect(formatCompactCount(4_100_000) == "4.1M")
+        #expect(formatCompactCount(850_000) == "850K")
+        #expect(formatCompactCount(2_500) == "2.5K")
+        #expect(formatCompactCount(950) == "950")
+        #expect(formatSignedPct0(0.27) == "+27%")
+        #expect(formatSignedPct0(-0.12) == "-12%")
+        #expect(formatSignedPct0(0.0) == "0%")
+
+        let quotaSrc = try #require(BuiltInPacks.source(id: "quota"))
+        let quota = try PackCompiler.compile(data: Data(quotaSrc.json5.utf8)).get()
+        #expect(quota.requiredGroups.contains(.aiQuotas))
+        #expect(quota.requiredGroups.contains(.processes))
+
+        for fixture in PackCompiler.standardDisplayFixtures {
+            for mode in PackMode.allCases {
+                let plan = try PackCompiler.resolveLayout(pack: quota, mode: mode, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+                #expect(plan.warnings.isEmpty)
+                #expect(plan.requiredGroups.contains(.aiQuotas))
+            }
+        }
+
+        // Reject kind: 'meter' on non-meter fields
+        let badMeter = quotaSrc.json5.replacingOccurrences(
+            of: "{ field: 'name', label: 'PROVIDER', width: '1fr' }",
+            with: "{ field: 'name', label: 'PROVIDER', kind: 'meter', width: '1fr' }"
+        )
+        if case .failure(let err) = PackCompiler.compile(data: Data(badMeter.utf8)) {
+            #expect(err.message.contains("kind 'meter' is not supported for field 'name'"))
+        } else { Issue.record("Expected meter validation failure on name field") }
+
+        // Allow ai.quotaState on hazard widgets
+        let goodHazard = """
+        {
+          schemaVersion: 1, id: 'ai-hz', name: 'AI Hazard',
+          panels: { p: { widgets: [{ kind: 'hazard', bind: 'ai.quotaState' }] } },
+          layouts: { full: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] }, compact: { regions: [{ cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] } }
+        }
+        """
+        _ = try PackCompiler.compile(data: Data(goodHazard.utf8)).get()
+
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 8 * giB, appBytes: 4 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let quant = QuantizedTelemetry(cpuPercent: 25, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0)
+
+        let aiTableWidget = try #require(quota.panels["aiQuotas"]?.widgets.first { $0.kind == .table })
+
+        // Missing feed
+        let missingAI = AIQuotaSnapshot(burnState: .unavailable, status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: 1_000))
+        let missingFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 1_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: missingAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(missingFrame.resolveMetric(.aiQuotaState) == .state("UNAVAILABLE"))
+        #expect(missingFrame.resolveMetric(.aiTodayCostUsd) == .unavailable)
+        let missingProj = TableProjector.project(widget: aiTableWidget, availableWidthPt: 520, frame: missingFrame)
+        #expect(missingProj.rows.isEmpty && (missingProj.statusMessage?.contains("NO FEED") == true))
+
+        // Permission denied feed
+        let deniedAI = AIQuotaSnapshot(burnState: .unavailable, errorReason: "Feeds directory must be mode 0700", status: DomainStatus(freshness: .permissionDenied, updatedMonotonicNs: 2_000))
+        let deniedFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 2_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: deniedAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        let deniedProj = TableProjector.project(widget: aiTableWidget, availableWidthPt: 520, frame: deniedFrame)
+        #expect(deniedProj.rows.isEmpty && deniedProj.statusTone == .warning && (deniedProj.statusMessage?.contains("FEED BLOCKED") == true))
+
+        // Live hot + critical providers
+        let claude = AIQuotaProviderRow(id: "claude", name: "Claude Max", window: "5h", usedFraction: 0.88, elapsedFraction: 0.45, weeklyUsedFraction: 0.41, paceDelta: 0.43, paceLevel: .hot, resetInSeconds: 7200, status: .ok)
+        let gemini = AIQuotaProviderRow(id: "gemini", name: "Gemini", window: "24h", usedFraction: 0.98, elapsedFraction: 0.60, paceDelta: 0.38, paceLevel: .critical, resetLabel: "1h", status: .exhausted)
+        let liveAI = AIQuotaSnapshot(
+            providers: [claude, gemini], burnState: .critical, maxUsedFraction: 0.98, maxPaceDelta: 0.43,
+            hotProviderCount: 2, topProviderName: "Gemini", todayCostUsd: 11.40, todayTokens: 5_200_000,
+            cacheHitFraction: 0.84, feedAgeSeconds: 18, status: DomainStatus(freshness: .live, updatedMonotonicNs: 3_000)
+        )
+        let liveFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 3_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: liveAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        #expect(liveFrame.resolveMetric(.aiQuotaState) == .state("CRITICAL"))
+        #expect(liveFrame.resolveMetric(.aiTopProvider) == .string("Gemini"))
+        #expect(liveFrame.resolveMetric(.aiTodayCostUsd) == .number(11.40))
+
+        let liveProj = TableProjector.project(widget: aiTableWidget, availableWidthPt: 520, frame: liveFrame)
+        #expect(liveProj.rows.count == 2)
+        #expect(liveProj.rows[0].cells[2].kind == .meter)
+        #expect(liveProj.rows[0].cells[2].meterValue == 0.88)
+        #expect(liveProj.rows[0].cells[2].meterMarker == 0.45)
+        #expect(liveProj.rows[0].cells[2].meterSubValue == 0.41)
+        #expect(liveProj.rows[0].cells[4].text == "+43% HOT" && liveProj.rows[0].cells[4].tone == .warning)
+        #expect(liveProj.rows[1].cells[4].text == "EXHAUSTED" && liveProj.rows[1].cells[4].tone == .critical)
+        #expect(liveProj.statusMessage == "TODAY $11.40 · 5.2M TOK · 84% CACHE")
+
+        // Elevated (0.10 < delta <= 0.22) renders AHEAD pill rather than contradicting 0 HOT header
+        let elevatedRow = AIQuotaProviderRow(id: "codex", name: "Codex", window: "5h", usedFraction: 0.55, elapsedFraction: 0.40, paceDelta: 0.15, paceLevel: .elevated, status: .ok)
+        let elevAI = AIQuotaSnapshot(providers: [elevatedRow], burnState: .nominal, hotProviderCount: 0, status: DomainStatus(freshness: .live, updatedMonotonicNs: 4_000))
+        let elevFrame = TelemetryFrame(snapshot: TelemetrySnapshot(monotonicNs: 4_000, cpu: cpu, memory: mem, network: net, quantized: quant, aiQuotas: elevAI), cpuHistory: [], memoryHistory: [], netRxHistory: [], netTxHistory: [], packError: nil)
+        let elevProj = TableProjector.project(widget: aiTableWidget, availableWidthPt: 520, frame: elevFrame)
+        #expect(elevProj.rows[0].cells[4].text == "+15% AHEAD" && elevProj.rows[0].cells[4].tone == .warning)
+
+        let eval = RuleEvaluator()
+        let res = eval.evaluate(rules: quota.rules, sampleMonotonicNs: 3_000) { liveFrame.resolveMetric($0) }
+        #expect(res.perPanel["aiQuotas"]?.chrome == .hazard)
     }
 }

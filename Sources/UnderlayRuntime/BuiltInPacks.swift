@@ -1011,5 +1011,128 @@ public enum BuiltInPacks {
             }
             """
         ),
+        Source(
+            id: "quota",
+            name: "AI Quota Deck",
+            description: "Local-feed AI quota meters, burn pace vs elapsed window, spend/cache vitals, and sentinel",
+            json5: """
+            {
+              // AI Quota Deck: Hardened local-feed AI quotas & burn pace paired with sentinel and CPU/RAM vitals
+              schemaVersion: 1,
+              id: 'quota',
+              name: 'AI Quota Deck',
+              description: 'Local-feed AI quota meters, burn pace vs elapsed window, spend/cache vitals, and sentinel',
+              tokens: {
+                bg: '#0b0d12cc',
+                ink: '#f2f4f8ff',
+                muted: '#9aa4b5ff',
+                green: '#4ade80ff',
+                sky: '#38bdf8ff',
+                violet: '#a78bfaff',
+                slate: '#7aa2f7ff',
+                amber: '#f59e0bff',
+                coral: '#fb7185ff',
+                hairline: '#ffffff22',
+              },
+              panels: {
+                aiQuotas: {
+                  title: 'AI QUOTAS & PACE', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$violet',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'AI QUOTAS · {ai.quotaState:state}\\tPEAK {ai.maxUsedFraction:pct0} · PACE {ai.maxPaceDelta:signedPct0} · {ai.hotCount:int} HOT', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'TODAY {ai.todayCostUsd:usd} · {ai.todayTokens:count} TOK · {ai.cacheHitFraction:pct0} CACHE · TICK = WINDOW ELAPSED', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    {
+                      kind: 'table', bind: 'ai.quotas', rows: 8, color: '$ink', secondaryColor: '$violet', fontSize: 11.5, size: '1fr',
+                      columns: [
+                        { field: 'name', label: 'PROVIDER', width: '1fr' },
+                        { field: 'window', label: 'WIN', align: 'leading', width: '36pt' },
+                        { field: 'quotaBar', label: 'USAGE', kind: 'meter', align: 'leading', width: '1.15fr' },
+                        { field: 'usedPct', label: 'USED', align: 'trailing', width: '42pt' },
+                        { field: 'pace', label: 'PACE', kind: 'pill', align: 'leading', width: '82pt' },
+                        { field: 'reset', label: 'RESET', align: 'trailing', width: '56pt' },
+                      ],
+                    },
+                  ],
+                },
+                sentinel: {
+                  title: 'SENTINEL', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'SENTINEL · {proc.sentinelState:state}\\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'table', bind: 'proc.sentinel', rows: 8, color: '$ink', secondaryColor: '$amber', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+                cpu: {
+                  title: 'CPU', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$green',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'CPU {cpu.total:pct0}\\t{cpu.busyCores:float1} of {cpu.coreCount:int} cores · LOAD {host.load1m:float2}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'dotPlot', bind: 'cpu.history', style: 'braille', columns: 120, rows: 36, color: '$green', secondaryColor: '$amber', size: '2fr' },
+                    { kind: 'matrix', bind: 'cpu.cores', columns: 8, rows: 2, color: '$green', secondaryColor: '$coral', size: '48pt' },
+                  ],
+                },
+                mem: {
+                  title: 'MEM', chrome: 'box', scrim: '$bg', border: '$hairline', accent: '$slate',
+                  cornerRadius: 6, inset: 14, gap: 8, stack: 'v',
+                  widgets: [
+                    { kind: 'text', text: 'MEMORY {memory.usedFraction:pct0}\\t{memory.pressure:state}', color: '$ink', fontSize: 14, size: '22pt' },
+                    { kind: 'text', text: 'APP {memory.appBytes:gib1} · WIR {memory.wiredBytes:gib1} · CMP {memory.compressedBytes:gib1} · SWP {memory.swapUsedBytes:gib1}', color: '$muted', fontSize: 10.5, size: '16pt' },
+                    { kind: 'segments', bind: 'memory.segments', columns: 24, color: '$slate', secondaryColor: '$sky', size: '12pt' },
+                    { kind: 'trace', bind: 'memory.history', style: 'line', columns: 120, rows: 28, color: '$slate', size: '1fr' },
+                  ],
+                },
+                strip: {
+                  chrome: 'box', scrim: '#0b0d12dc', border: '$hairline', accent: '$violet',
+                  cornerRadius: 8, inset: 8, gap: 12, stack: 'h',
+                  widgets: [
+                    { kind: 'text', text: 'AI {ai.quotaState:state} · {ai.topProvider:str} · PEAK {ai.maxUsedFraction:pct0}', color: '$violet', fontSize: 11.5, size: '250pt' },
+                    { kind: 'text', text: 'TODAY {ai.todayCostUsd:usd} · {ai.todayTokens:count}', color: '$ink', fontSize: 11.5, size: '160pt' },
+                    { kind: 'text', text: 'CPU {cpu.total:pct0} · MEM {memory.usedFraction:pct0}', color: '$green', fontSize: 11.5, size: '1fr' },
+                  ],
+                },
+              },
+              layouts: {
+                full: {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1.3fr', '1fr'], rows: ['1.15fr', '1fr'],
+                    cells: [
+                      { panel: 'aiQuotas', cell: [0, 0, 1, 1] },
+                      { panel: 'cpu', cell: [1, 0, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 1, 1, 1] },
+                      { panel: 'mem', cell: [1, 1, 1, 1] },
+                    ],
+                  }],
+                },
+                'full@portrait': {
+                  regions: [{
+                    anchor: 'fill', inset: 14, gap: 10,
+                    cols: ['1fr'], rows: ['1.2fr', '1fr', '1fr', '1fr'],
+                    cells: [
+                      { panel: 'aiQuotas', cell: [0, 0, 1, 1] },
+                      { panel: 'sentinel', cell: [0, 1, 1, 1] },
+                      { panel: 'cpu', cell: [0, 2, 1, 1] },
+                      { panel: 'mem', cell: [0, 3, 1, 1] },
+                    ],
+                  }],
+                },
+                compact: {
+                  regions: [{
+                    anchor: 'bottomLeft', inset: 12, gap: 0, width: 580, height: 64,
+                    cols: ['1fr'], rows: ['1fr'],
+                    cells: [{ panel: 'strip', cell: [0, 0, 1, 1] }],
+                  }],
+                },
+              },
+              rules: [
+                { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'hot', holdTicks: 0, set: { border: '$amber', accent: '$amber' } },
+                { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'critical', holdTicks: 0, set: { border: '$coral', accent: '$coral', chrome: 'hazard' } },
+                { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'stale', holdTicks: 0, set: { border: '$amber' } },
+                { scope: 'sentinel', metric: 'proc.sentinelState', op: 'eq', value: 'runaway', holdTicks: 0, set: { border: '$coral', accent: '$coral' } },
+                { scope: 'mem', metric: 'memory.pressure', op: 'eq', value: 'critical', holdTicks: 2, set: { border: '$coral', accent: '$coral' } },
+              ],
+            }
+            """
+        ),
     ]
 }

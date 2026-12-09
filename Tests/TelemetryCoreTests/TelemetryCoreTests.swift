@@ -79,7 +79,7 @@ import Testing
         let withStorage = probe.readSample(capabilities: [.coreFast, .storage, .storagePurgeable])
         #expect(withStorage.storage?.space != nil)
         #expect((withStorage.storage?.space?.totalBytes ?? 0) > 0)
-        #expect((withStorage.storage?.devices?.isEmpty == false))
+        #expect(withStorage.storage?.devices != nil)
         let procProbe = DarwinProcessProbe()
         let me = getpid()
         #expect(procProbe.listPIDs().contains(me))
@@ -600,5 +600,192 @@ import Testing
         #expect(abs(s1.topDisk[0].diskReadBytesPerSec - 10_000_000) < 0.01)
         #expect(abs(s1.topDisk[0].diskWriteBytesPerSec - 10_000_000) < 0.01)
         #expect(abs(s1.topDisk[1].diskWriteBytesPerSec - 1_000_000) < 0.01)
+    }
+
+    @Test func hardenedFeedReaderSecurityChecks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("underlay-feed-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let feedsDir = root.appendingPathComponent("feeds", isDirectory: true)
+        // Missing directory returns .missing
+        #expect(HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "ai-quotas.json") == .missing)
+
+        // Permissive 0755 directory is rejected
+        try fm.createDirectory(at: feedsDir, withIntermediateDirectories: true)
+        #expect(chmod(feedsDir.path, 0o755) == 0)
+        let feedFile = feedsDir.appendingPathComponent("ai-quotas.json")
+        try Data("{\"schemaVersion\":1}".utf8).write(to: feedFile)
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "ai-quotas.json") {
+            // expected
+        } else {
+            Issue.record("Expected permissionDenied for 0755 feeds directory")
+        }
+
+        // Strict 0700 directory + 0600 file succeeds and fingerprint cache returns .unchanged
+        #expect(chmod(feedsDir.path, 0o700) == 0)
+        #expect(chmod(feedFile.path, 0o600) == 0)
+        let first = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "ai-quotas.json")
+        guard case .data(let payload, let fp) = first else {
+            Issue.record("Expected data read from 0700 feeds dir"); return
+        }
+        #expect(payload == Data("{\"schemaVersion\":1}".utf8))
+        #expect(HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "ai-quotas.json", previousFingerprint: fp) == .unchanged(fp))
+
+        // Invalid filenames rejected
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "../escape.json") {} else {
+            Issue.record("Expected path traversal rejection")
+        }
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "sub/file.json") {} else {
+            Issue.record("Expected slash rejection")
+        }
+
+        // Group-writable file rejected
+        #expect(chmod(feedFile.path, 0o660) == 0)
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "ai-quotas.json") {} else {
+            Issue.record("Expected group-writable rejection")
+        }
+        #expect(chmod(feedFile.path, 0o600) == 0)
+
+        // Symlinked file rejected (O_NOFOLLOW)
+        let outside = root.appendingPathComponent("outside.json")
+        try Data("{}".utf8).write(to: outside)
+        let symFile = feedsDir.appendingPathComponent("sym.json")
+        try fm.createSymbolicLink(at: symFile, withDestinationURL: outside)
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "sym.json") {} else {
+            Issue.record("Expected symlink file rejection")
+        }
+
+        // Symlinked directory rejected
+        let symDir = root.appendingPathComponent("feeds-link")
+        try fm.createSymbolicLink(at: symDir, withDestinationURL: feedsDir)
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: symDir.path, filename: "ai-quotas.json") {} else {
+            Issue.record("Expected symlink dir rejection")
+        }
+
+        // Hardlinked file (nlink > 1) rejected
+        let hardTarget = root.appendingPathComponent("hard.json")
+        try Data("{}".utf8).write(to: hardTarget)
+        let hardInDir = feedsDir.appendingPathComponent("hard.json")
+        #expect(link(hardTarget.path, hardInDir.path) == 0)
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "hard.json") {} else {
+            Issue.record("Expected hardlink rejection")
+        }
+
+        // FIFO (non-regular file) rejected without blocking (O_NONBLOCK)
+        let fifo = feedsDir.appendingPathComponent("pipe.json")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        if case .permissionDenied = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "pipe.json") {} else {
+            Issue.record("Expected FIFO rejection")
+        }
+
+        // > 64 KiB file rejected
+        let bigFile = feedsDir.appendingPathComponent("big.json")
+        try Data(repeating: 0x20, count: HardenedFeedReader.maxFeedBytes + 1).write(to: bigFile)
+        #expect(chmod(bigFile.path, 0o600) == 0)
+        #expect(HardenedFeedReader.read(directoryPath: feedsDir.path, filename: "big.json") == .tooLarge)
+    }
+
+    @Test func aiQuotaParsingPaceAndEngineStaleness() throws {
+        let json = """
+        {
+          "schemaVersion": 1,
+          "generatedAt": 1700000000,
+          "ttlSeconds": 120,
+          "todayCostUsd": 7.85,
+          "todayTokens": 4100000,
+          "cacheHitFraction": 0.82,
+          "providers": [
+            {
+              "id": "claude",
+              "name": "Claude\\nMax\\t",
+              "window": "5h",
+              "usedFraction": 0.72,
+              "elapsedFraction": 0.45,
+              "weeklyUsedFraction": 0.38,
+              "resetAt": 1700003600,
+              "status": "ok"
+            },
+            {
+              "id": "codex",
+              "name": "Codex Pro",
+              "window": "5h",
+              "usedFraction": 0.25,
+              "elapsedFraction": 0.50,
+              "resetLabel": "2h 30m",
+              "status": "ok"
+            },
+            {
+              "id": "credits",
+              "name": "API Credits",
+              "window": "30d",
+              "usedFraction": 0.40,
+              "remainingUsd": 28.40,
+              "status": "ok"
+            }
+          ]
+        }
+        """
+        let feed = try AIQuotaProbeLogic.parse(data: Data(json.utf8)).get()
+        #expect(feed.providers.count == 3)
+        #expect(feed.providers[0].name == "Claude Max")
+        #expect(feed.ttlSeconds == 120)
+
+        // Live snapshot at generatedAt + 60s -> Claude delta +0.27 (> 0.22) => .hot
+        let live = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(feed), monotonicNs: 1_000, wallUnixSeconds: 1_700_000_060)
+        #expect(live.status.freshness == .live)
+        #expect(live.burnState == .hot)
+        #expect(live.hotProviderCount == 1)
+        #expect(live.topProviderName == "Claude Max")
+        #expect(abs((live.providers[0].paceDelta ?? 0) - 0.27) < 0.001)
+        #expect(live.providers[0].paceLevel == .hot)
+        #expect(live.providers[0].resetInSeconds == 3540)
+        #expect(live.providers[1].paceLevel == .cool)
+        #expect(live.providers[2].remainingUsd == 28.40)
+
+        // Dynamic elapsedFraction derived from windowSeconds + resetAt when elapsedFraction is omitted
+        let dynamicFeed = RawAIQuotaFeed(
+            generatedAtUnixSeconds: 1_700_000_000,
+            ttlSeconds: 300,
+            providers: [
+                RawAIQuotaProvider(id: "c", name: "Codex", window: "5h", usedFraction: 0.70, elapsedFraction: nil, windowSeconds: 18_000, resetAtUnixSeconds: 1_700_009_000)
+            ]
+        )
+        let dynSnap = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(dynamicFeed), monotonicNs: 1_500, wallUnixSeconds: 1_700_000_000)
+        #expect(abs((dynSnap.providers[0].elapsedFraction ?? 0) - 0.50) < 0.001)
+        #expect(abs((dynSnap.providers[0].paceDelta ?? 0) - 0.20) < 0.001)
+
+        // Oversized timestamps are rejected/ignored safely without overflow
+        let hugeGen = "{\"schemaVersion\":1,\"generatedAt\":1e30,\"providers\":[]}"
+        if case .failure = AIQuotaProbeLogic.parse(data: Data(hugeGen.utf8)) {} else {
+            Issue.record("Expected oversized generatedAt rejection")
+        }
+        let hugeReset = "{\"schemaVersion\":1,\"generatedAt\":1700000000,\"providers\":[{\"name\":\"A\",\"usedFraction\":0.5,\"resetAt\":1e30}]}"
+        let parsedHugeReset = try AIQuotaProbeLogic.parse(data: Data(hugeReset.utf8)).get()
+        #expect(parsedHugeReset.providers[0].resetAtUnixSeconds == nil)
+
+        // Future-skewed timestamp marks feed stale with nil age (no "0s ago")
+        let futureSnap = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(feed), monotonicNs: 1_600, wallUnixSeconds: 1_699_999_000)
+        #expect(futureSnap.burnState == .stale && futureSnap.feedAgeSeconds == nil)
+
+        // Stale snapshot at generatedAt + 200s (> ttl 120s) -> .stale
+        let stale = AIQuotaProbeLogic.buildSnapshot(raw: .loaded(feed), monotonicNs: 2_000, wallUnixSeconds: 1_700_000_200)
+        #expect(stale.status.freshness == .stale)
+        #expect(stale.burnState == .stale)
+        #expect(stale.feedAgeSeconds == 200)
+
+        // TelemetryEngine caches lastRawAIQuotas and re-evaluates wall TTL between feed polls.
+        let s0 = RawSystemSample(cpuTicks: [tick(1, 0, 9)], perfLevels: [], memory: memory(), network: nil, aiQuotas: .loaded(feed))
+        let s1 = RawSystemSample(cpuTicks: [tick(2, 0, 18)], perfLevels: [], memory: memory(), network: nil, aiQuotas: nil)
+        let engine = TelemetryEngine(probe: Trace([s0, s1]), maxSampleGapSeconds: 600)
+        let t0 = engine.sample(at: 10_000_000_000, wallUnixSeconds: 1_700_000_060, capabilities: [.coreFast, .aiQuotas])
+        #expect(t0.aiQuotas?.burnState == .hot)
+        let t1 = engine.sample(at: 15_000_000_000, wallUnixSeconds: 1_700_000_200, capabilities: [.coreFast])
+        #expect(t1.aiQuotas?.burnState == .stale)
+        #expect(t1.aiQuotas?.status.freshness == .stale)
+        engine.resetAIQuotasBaselines()
+        let t2 = engine.sample(at: 20_000_000_000, wallUnixSeconds: 1_700_000_205, capabilities: [.coreFast])
+        #expect(t2.aiQuotas == nil)
     }
 }

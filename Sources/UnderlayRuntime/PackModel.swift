@@ -10,6 +10,7 @@ public struct MetricGroup: OptionSet, Sendable, Equatable {
     public static let power = Self(rawValue: 1 << 4)
     public static let storage = Self(rawValue: 1 << 5)
     public static let storagePurgeable = Self(rawValue: 1 << 6)
+    public static let aiQuotas = Self(rawValue: 1 << 7)
 }
 
 public enum MetricKind: String, Codable, Sendable { case scalar, string, series, vector, state, table }
@@ -43,14 +44,20 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
     case diskVolumeName = "disk.volumeName", diskHeadroomState = "disk.headroomState"
     case diskSegments = "disk.segments"
     case diskReadHistory = "disk.readHistory", diskWriteHistory = "disk.writeHistory"
+    case aiQuotas = "ai.quotas", aiQuotaState = "ai.quotaState"
+    case aiMaxUsedFraction = "ai.maxUsedFraction", aiMaxPaceDelta = "ai.maxPaceDelta"
+    case aiHotCount = "ai.hotCount", aiProviderCount = "ai.providerCount"
+    case aiTopProvider = "ai.topProvider"
+    case aiTodayCostUsd = "ai.todayCostUsd", aiTodayTokens = "ai.todayTokens", aiCacheHitFraction = "ai.cacheHitFraction"
+    case aiFeedAgeSec = "ai.feedAgeSec"
 
     public var kind: MetricKind {
         switch self {
-        case .networkInterface, .diskVolumeName: return .string
+        case .networkInterface, .diskVolumeName, .aiTopProvider: return .string
         case .cpuHistory, .memoryHistory, .networkRxHistory, .networkTxHistory, .powerWattsHistory, .powerSystemWattsHistory, .diskReadHistory, .diskWriteHistory: return .series
         case .cpuCores, .memorySegments, .diskSegments: return .vector
-        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState: return .state
-        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions: return .table
+        case .memoryPressure, .procSentinelState, .powerSource, .powerChargeState, .powerThermalState, .powerLowPowerMode, .diskHeadroomState, .aiQuotaState: return .state
+        case .procTopCpu, .procTopMem, .procTopWakeups, .procTopDisk, .procRunaways, .procSentinel, .powerSleepAssertions, .aiQuotas: return .table
         default: return .scalar
         }
     }
@@ -73,6 +80,10 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
              .diskTotalBytes, .diskUsedBytes, .diskFreeBytes, .diskUsedFraction, .diskFreeFraction,
              .diskVolumeName, .diskHeadroomState, .diskReadHistory, .diskWriteHistory:
             return .storage
+        case .aiQuotas, .aiQuotaState, .aiMaxUsedFraction, .aiMaxPaceDelta,
+             .aiHotCount, .aiProviderCount, .aiTopProvider,
+             .aiTodayCostUsd, .aiTodayTokens, .aiCacheHitFraction, .aiFeedAgeSec:
+            return .aiQuotas
         default: return .coreFast
         }
     }
@@ -86,6 +97,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .powerThermalState: return ["nominal", "fair", "serious", "critical", "unavailable"]
         case .powerLowPowerMode: return ["on", "off", "unavailable"]
         case .diskHeadroomState: return ["nominal", "tight", "low", "critical", "unavailable"]
+        case .aiQuotaState: return ["nominal", "hot", "critical", "stale", "unavailable"]
         default: return nil
         }
     }
@@ -113,6 +125,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .procRunaways: return .procRunaways
         case .procSentinel: return .procSentinel
         case .powerSleepAssertions: return .powerSleepAssertions
+        case .aiQuotas: return .aiQuotas
         default: return nil
         }
     }
@@ -175,24 +188,35 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .diskIops: return "Aggregate physical block storage read+write operations/sec"
         case .diskTotalBytes: return "Startup APFS container total capacity bytes"
         case .diskUsedBytes: return "Startup APFS container allocated bytes (total minus caller-free)"
-        case .diskNonPurgeableUsedBytes: return "Allocated bytes excluding estimated purgeable caches"
+        case .diskNonPurgeableUsedBytes: return "Allocated bytes excluding estimated purgeable caches (equals usedBytes when purgeable is unavailable)"
         case .diskFreeBytes: return "Startup Data volume strictly free bytes available to unprivileged writers"
         case .diskPurgeableBytes: return "Estimated macOS purgeable space bytes (unavailable until queried)"
-        case .diskAvailableBytes: return "Estimated Finder-style available bytes (free plus purgeable)"
+        case .diskAvailableBytes: return "Estimated Finder-style available bytes (free plus purgeable; falls back to freeBytes when purgeable is unavailable)"
         case .diskUsedFraction: return "Startup APFS container allocated fraction (0..1)"
         case .diskFreeFraction: return "Startup Data volume strictly free fraction (0..1)"
-        case .diskAvailableFraction: return "Estimated available fraction including purgeable space (0..1)"
+        case .diskAvailableFraction: return "Estimated available fraction including purgeable space (0..1; falls back to freeFraction when purgeable is unavailable)"
         case .diskVolumeName: return "Startup Data volume display name"
         case .diskHeadroomState: return "Disk free-space headroom state (nominal|tight|low|critical|unavailable)"
         case .diskSegments: return "APFS space breakdown [non-purgeable used, purgeable] over container capacity"
         case .diskReadHistory: return "Recent physical disk read bytes/sec series"
         case .diskWriteHistory: return "Recent physical disk write bytes/sec series"
+        case .aiQuotas: return "AI quota provider usage, pace-tick bars, and reset windows from local feed"
+        case .aiQuotaState: return "Aggregate AI quota burn state (nominal|hot|critical|stale|unavailable)"
+        case .aiMaxUsedFraction: return "Highest active provider window usage fraction (0..1)"
+        case .aiMaxPaceDelta: return "Highest provider burn pace delta vs elapsed window (-1..1)"
+        case .aiHotCount: return "Count of AI quota providers in hot or critical state (>=82% used, >22% ahead of pace, degraded, relogin, exhausted, or error)"
+        case .aiProviderCount: return "Count of providers in local AI quota feed"
+        case .aiTopProvider: return "Highest-pressure AI quota provider display name"
+        case .aiTodayCostUsd: return "Today's reported AI spend in USD from local feed"
+        case .aiTodayTokens: return "Today's reported AI token count from local feed"
+        case .aiCacheHitFraction: return "Reported prompt cache hit fraction (0..1) from local feed"
+        case .aiFeedAgeSec: return "Age of local AI quota feed in seconds"
         }
     }
 }
 
 public enum ValueFormat: String, CaseIterable, Codable, Sendable {
-    case pct0, pct1, gib1, bytes, rate, perSec, watts, signedWatts, duration, int, float1, float2, str, state, uptime
+    case pct0, pct1, signedPct0, gib1, bytes, rate, perSec, watts, signedWatts, duration, usd, count, int, float1, float2, str, state, uptime
 }
 
 public enum MetricValue: Equatable, Sendable {
@@ -284,6 +308,7 @@ public struct TextTemplate: Equatable, Sendable {
                     switch format {
                     case .pct0: return formatFixed(value * 100, digits: 0) + "%"
                     case .pct1: return formatFixed(value * 100, digits: 1) + "%"
+                    case .signedPct0: return formatSignedPct0(value)
                     case .gib1: return formatFixed(value / 1_073_741_824, digits: 1) + "G"
                     case .bytes: return formatBytes(value)
                     case .rate: return formatRate(value)
@@ -291,6 +316,8 @@ public struct TextTemplate: Equatable, Sendable {
                     case .watts: return formatWatts(value)
                     case .signedWatts: return formatSignedWatts(value)
                     case .duration: return formatDuration(value)
+                    case .usd: return formatUSD(value)
+                    case .count: return formatCompactCount(value)
                     case .int: return formatFixed(value, digits: 0)
                     case .float2: return formatFixed(value, digits: 2)
                     case .uptime: return formatUptime(value)
@@ -365,6 +392,26 @@ public func formatUptime(_ value: Double) -> String {
     return "\(s / 86400)d \((s % 86400) / 3600)h \((s % 3600) / 60)m"
 }
 
+public func formatUSD(_ value: Double) -> String {
+    guard value.isFinite, value >= 0, value < 1e9 else { return "--" }
+    return "$" + formatFixed(value, digits: 2)
+}
+
+public func formatCompactCount(_ value: Double) -> String {
+    guard value.isFinite, value >= 0, value < 1e15 else { return "--" }
+    if value >= 1_000_000_000 { return formatFixed(value / 1_000_000_000, digits: 1) + "B" }
+    if value >= 1_000_000 { return formatFixed(value / 1_000_000, digits: 1) + "M" }
+    if value >= 1_000 { return formatFixed(value / 1_000, digits: value >= 10_000 ? 0 : 1) + "K" }
+    return formatFixed(value, digits: 0)
+}
+
+public func formatSignedPct0(_ value: Double) -> String {
+    guard value.isFinite, abs(value) < 1e6 else { return "--" }
+    let pct = Int((value * 100).rounded())
+    if pct > 0 { return "+\(pct)%" }
+    return "\(pct)%"
+}
+
 public struct RGBA8: Equatable, Hashable, Codable, Sendable {
     public var r, g, b, a: UInt8
     public init(r: UInt8, g: UInt8, b: UInt8, a: UInt8 = 255) { self.r = r; self.g = g; self.b = b; self.a = a }
@@ -416,6 +463,7 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
     case procRunaways = "proc.runaways"
     case procSentinel = "proc.sentinel"
     case powerSleepAssertions = "power.sleepAssertions"
+    case aiQuotas = "ai.quotas"
 
     public var supportedFields: [TableField] {
         switch self {
@@ -423,12 +471,14 @@ public enum CollectionID: String, CaseIterable, Equatable, Codable, Sendable {
             return [.name, .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .flag, .hotFor]
         case .powerSleepAssertions:
             return [.name, .pid, .assertionType, .reason, .age]
+        case .aiQuotas:
+            return [.name, .window, .quotaBar, .usedPct, .pace, .reset]
         }
     }
 }
 
 public enum TableColumnKind: String, CaseIterable, Equatable, Codable, Sendable {
-    case text, pill
+    case text, pill, meter
 }
 
 public enum TableTone: String, CaseIterable, Equatable, Codable, Sendable {
@@ -438,6 +488,7 @@ public enum TableTone: String, CaseIterable, Equatable, Codable, Sendable {
 public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
     case name, pid, cpuPct, cores, mem, wakeups, diskRead, diskWrite, flag, hotFor
     case assertionType, reason, age
+    case window, quotaBar, usedPct, pace, reset
 
     public var defaultLabel: String {
         switch self {
@@ -454,17 +505,28 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .assertionType: return "LOCK"
         case .reason: return "REASON"
         case .age: return "HELD"
+        case .window: return "WIN"
+        case .quotaBar: return "USAGE"
+        case .usedPct: return "USED"
+        case .pace: return "PACE"
+        case .reset: return "RESET"
         }
     }
 
     public var defaultKind: TableColumnKind {
-        (self == .flag || self == .assertionType) ? .pill : .text
+        if self == .quotaBar { return .meter }
+        if self == .flag || self == .assertionType || self == .pace { return .pill }
+        return .text
+    }
+
+    public var supportsMeter: Bool {
+        self == .quotaBar
     }
 
     public var defaultAlign: TextAlign {
         switch self {
-        case .name, .flag, .assertionType, .reason: return .leading
-        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age: return .trailing
+        case .name, .flag, .assertionType, .reason, .window, .quotaBar, .pace: return .leading
+        case .pid, .cpuPct, .cores, .mem, .wakeups, .diskRead, .diskWrite, .hotFor, .age, .usedPct, .reset: return .trailing
         }
     }
 
@@ -483,6 +545,11 @@ public enum TableField: String, CaseIterable, Equatable, Codable, Sendable {
         case .assertionType: return .pt(80)
         case .reason: return .fr(1.2)
         case .age: return .pt(48)
+        case .window: return .pt(38)
+        case .quotaBar: return .fr(1.1)
+        case .usedPct: return .pt(46)
+        case .pace: return .pt(82)
+        case .reset: return .pt(56)
         }
     }
 }

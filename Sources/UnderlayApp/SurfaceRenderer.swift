@@ -729,11 +729,32 @@ final class DisplaySurfaceController {
             }.joined(separator: ",")
             return "\($0.status.freshness.rawValue)-\($0.source.rawValue)-\($0.hasBattery)-\($0.isCharging)-\($0.isCharged)-\($0.isLowPowerMode)-\($0.thermalLevel.rawValue)-\(battPct)-\(healthPct)-\($0.cycleCount ?? -1)-\(etaMin)-\(bw)-\(sw)-\(aw)-\($0.assertionsAvailable)-\($0.totalSleepAssertionCount)-\(locks)"
         } ?? "none") : ""
+        let aiSig = requiredGroups.contains(.aiQuotas) ? (frame.snapshot.aiQuotas.map {
+            func safeBucket(_ v: Double?, scale: Double = 1.0, maxVal: Double = 1e12) -> Int {
+                guard let v, v.isFinite, v >= 0, v < maxVal else { return -1 }
+                let scaled = (v * scale).rounded()
+                guard scaled.isFinite, scaled >= 0, scaled < Double(Int.max / 2) else { return -1 }
+                return Int(scaled)
+            }
+            let costCents = safeBucket($0.todayCostUsd, scale: 100.0, maxVal: 1e7)
+            let tokK = safeBucket($0.todayTokens, scale: 1.0 / 1000.0, maxVal: 1e15)
+            let cachePct = safeBucket($0.cacheHitFraction, scale: 100.0, maxVal: 2.0)
+            let ageMin = safeBucket($0.feedAgeSeconds, scale: 1.0 / 60.0, maxVal: 1e12)
+            let rows = $0.providers.map { p in
+                let used = Int((p.usedFraction * 100).rounded())
+                let elap = p.elapsedFraction.map { Int(($0 * 100).rounded()) } ?? -1
+                let wk = p.weeklyUsedFraction.map { Int(($0 * 100).rounded()) } ?? -1
+                let rstMin = safeBucket(p.resetInSeconds, scale: 1.0 / 60.0, maxVal: 1e12)
+                let remCents = safeBucket(p.remainingUsd, scale: 100.0, maxVal: 1e7)
+                return "\(p.id):\(p.name):\(p.window):\(p.status.rawValue):\(used):\(elap):\(wk):\(rstMin):\(remCents):\(p.resetLabel ?? "")"
+            }.joined(separator: ",")
+            return "\($0.status.freshness.rawValue)-\($0.burnState.rawValue)-\($0.errorReason ?? "")-\(costCents)-\(tokK)-\(cachePct)-\(ageMin)-\(rows)"
+        } ?? "none") : ""
         let hasSeries = panelNodes.contains { $0.widgets.contains { if case .plot = $0 { return true }; return false } }
         let seriesSig = hasSeries ? "\(frame.snapshot.monotonicNs / 100_000_000)" : ""
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
-        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(seriesSig)"
+        let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(seriesSig)"
         guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
@@ -874,6 +895,9 @@ final class DisplaySurfaceController {
                         case .diskHeadroomState:
                             let state = frame.diskHeadroomStateLabel
                             layer.isHidden = (state != "LOW" && state != "CRITICAL")
+                        case .aiQuotaState:
+                            let state = frame.aiQuotaStateLabel
+                            layer.isHidden = (state != "HOT" && state != "CRITICAL")
                         case .memoryPressure, nil:
                             let p = frame.snapshot.memory.pressure
                             layer.isHidden = (p != .warning && p != .critical)
@@ -1247,6 +1271,51 @@ final class DisplaySurfaceController {
         atlas.drawText(clipped, x: tx, y: ty, color: palette.text, into: ptr, bufW: bufW, bufH: bufH, bytesPerRow: bpr)
     }
 
+    private func drawMeter(
+        cell: ProjectedTableCell, normalInk: RGBA8, accent: RGBA8,
+        colX: Int, colW: Int, rowTop: Int, rowH: Int, scale: CGFloat,
+        into ptr: UnsafeMutablePointer<UInt8>, bufW: Int, bufH: Int, bpr: Int
+    ) {
+        guard colW >= 8, rowH >= 6 else { return }
+        let val = min(1.0, max(0.0, cell.meterValue ?? 0.0))
+        let hasSub = cell.meterSubValue != nil
+        let mainH = max(4, Int((6.5 * scale).rounded()))
+        let subH = hasSub ? max(2, Int((2.0 * scale).rounded())) : 0
+        let subGap = hasSub ? max(1, Int((2.0 * scale).rounded())) : 0
+        let totalH = mainH + subGap + subH
+        let barY = rowTop + max(1, (rowH - totalH) / 2)
+        let palette = tonePalette(cell.tone, normalInk: normalInk, accent: accent)
+
+        let trackColor = RGBA8(r: 255, g: 255, b: 255, a: 26)
+        let fillColor = RGBA8(r: palette.text.r, g: palette.text.g, b: palette.text.b, a: 225)
+        fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: colX, y: barY, w: colW, h: mainH, color: trackColor)
+        let fillW = Int((Double(colW) * val).rounded())
+        if fillW > 0 {
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: colX, y: barY, w: fillW, h: mainH, color: fillColor)
+        }
+
+        if let marker = cell.meterMarker {
+            let m = min(1.0, max(0.0, marker))
+            let tickW = max(2, Int((1.5 * scale).rounded()))
+            let padY = max(1, Int((1.5 * scale).rounded()))
+            let tickX = colX + min(max(0, colW - tickW), Int((Double(colW) * m).rounded()))
+            let tickY = max(rowTop, barY - padY)
+            let tickH = min(rowH, mainH + padY * 2)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: tickX, y: tickY, w: tickW, h: tickH, color: RGBA8(r: 255, g: 255, b: 255, a: 245))
+        }
+
+        if let subVal = cell.meterSubValue, subH > 0 {
+            let subY = barY + mainH + subGap
+            let subTrack = RGBA8(r: 255, g: 255, b: 255, a: 18)
+            let subFill = RGBA8(r: palette.text.r, g: palette.text.g, b: palette.text.b, a: 170)
+            fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: colX, y: subY, w: colW, h: subH, color: subTrack)
+            let subW = Int((Double(colW) * min(1.0, max(0.0, subVal))).rounded())
+            if subW > 0 {
+                fillRectBGRA(ptr, bpr: bpr, bufW: bufW, bufH: bufH, x: colX, y: subY, w: subW, h: subH, color: subFill)
+            }
+        }
+    }
+
     private func renderTable(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame, panelAccent: RGBA8) {
         let s = slot.scale
         let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: s)
@@ -1343,6 +1412,8 @@ final class DisplaySurfaceController {
                     if cell.kind == .pill {
                         let py = rowTop + max(0, (rowH - pillH) / 2)
                         drawPill(text: cell.text, tone: cell.tone, normalInk: normalInk, accent: accent, colX: cellX, colW: effW, align: cell.align, y: py, height: pillH, atlas: pillAtlas, padX: pillPadX, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
+                    } else if cell.kind == .meter {
+                        drawMeter(cell: cell, normalInk: normalInk, accent: accent, colX: cellX, colW: effW, rowTop: rowTop, rowH: rowH, scale: s, into: ptr, bufW: slot.width, bufH: slot.height, bpr: bpr)
                     } else if ci == 0, let badge = row.inlineBadge {
                         let badgeW = badge.text.unicodeScalars.count * pillAtlas.cellW + pillPadX * 2
                         let gap = max(4, Int(5 * s))

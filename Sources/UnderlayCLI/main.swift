@@ -27,6 +27,7 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.power) { names.append("power") }
     if group.contains(.storage) { names.append("storage") }
     if group.contains(.storagePurgeable) { names.append("storagePurgeable") }
+    if group.contains(.aiQuotas) { names.append("aiQuotas") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
@@ -77,6 +78,10 @@ if let command = commandArgs.first, ["metrics", "list-packs", "validate-pack", "
                 .diskPurgeableBytes: .number(28 * 1_073_741_824), .diskAvailableBytes: .number(458 * 1_073_741_824),
                 .diskUsedFraction: .number(0.57), .diskFreeFraction: .number(0.43), .diskAvailableFraction: .number(0.458),
                 .diskVolumeName: .string("Macintosh HD"), .diskHeadroomState: .state("NOMINAL"),
+                .aiQuotaState: .state("NOMINAL"), .aiMaxUsedFraction: .number(0.72), .aiMaxPaceDelta: .number(0.18),
+                .aiHotCount: .number(1), .aiProviderCount: .number(4), .aiTopProvider: .string("Claude Max"),
+                .aiTodayCostUsd: .number(7.85), .aiTodayTokens: .number(4_100_000), .aiCacheHitFraction: .number(0.82),
+                .aiFeedAgeSec: .number(24),
             ]
             var i = 1
             while i < options.count {
@@ -170,7 +175,8 @@ while index < args.count {
     }
 }
 let effectiveIntervalMs = interval ?? (mode == .watch ? 2000 : 500)
-let engine = TelemetryEngine(probe: DarwinSystemProbe(), maxSampleGapSeconds: max(60.0, Double(effectiveIntervalMs) / 1000.0 * 2.5))
+let cliFeedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+let engine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: cliFeedsDir), maxSampleGapSeconds: max(60.0, Double(effectiveIntervalMs) / 1000.0 * 2.5))
 func now() -> UInt64 { DarwinSystemProbe.monotonicContinuousNanoseconds() }
 func pause(_ ms: UInt64) { usleep(useconds_t(ms * 1000)) }
 func output(_ snapshot: TelemetrySnapshot) {
@@ -210,12 +216,24 @@ func output(_ snapshot: TelemetrySnapshot) {
                 line += "  Disk \(bits.joined(separator: " · "))"
             }
         }
+        if let ai = snapshot.aiQuotas, ai.status.freshness == .live || ai.status.freshness == .stale {
+            var bits: [String] = [ai.burnState.label]
+            if let top = ai.topProviderName {
+                if let topRow = ai.providers.first(where: { $0.name == top }) {
+                    bits.append("\(top) \(Int((topRow.usedFraction * 100).rounded()))%")
+                } else {
+                    bits.append(top)
+                }
+            }
+            if let cost = ai.todayCostUsd { bits.append(formatUSD(cost)) }
+            line += "  AI \(bits.joined(separator: " "))"
+        }
         print(line)
     }
     fflush(stdout)
 }
 let cliFastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage]
-let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable]
+let cliFullCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .storagePurgeable, .aiQuotas]
 switch mode {
 case .once:
     _ = engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFastCaps); pause(effectiveIntervalMs); output(engine.sample(at: now(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: cliFullCaps))

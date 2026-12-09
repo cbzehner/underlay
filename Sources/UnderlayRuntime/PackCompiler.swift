@@ -186,8 +186,8 @@ public enum PackCompiler {
                     throw PackValidationError("Metric kind mismatch at \(path).bind")
                 }
                 if kind == .hazard, let b = bindings.first,
-                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState, .diskHeadroomState].contains(b) {
-                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', 'power.thermalState', or 'disk.headroomState'")
+                   ![MetricID.memoryPressure, .procSentinelState, .powerThermalState, .diskHeadroomState, .aiQuotaState].contains(b) {
+                    throw PackValidationError("Hazard widget at \(path).bind only supports 'memory.pressure', 'proc.sentinelState', 'power.thermalState', 'disk.headroomState', or 'ai.quotaState'")
                 }
                 if (kind == .dotPlot || kind == .trace) && bindings.count == 2 {
                     guard let u0 = bindings[0].seriesUnit, let u1 = bindings[1].seriesUnit,
@@ -238,6 +238,9 @@ public enum PackCompiler {
                                     label = nil
                                 }
                                 let colKind = try c["kind"].map { try enumValue($0, cp + ".kind", TableColumnKind.self) }
+                                if (colKind ?? field.defaultKind) == .meter && !field.supportsMeter {
+                                    throw PackValidationError("Table column kind 'meter' is not supported for field '\(fieldName)' at \(cp).kind")
+                                }
                                 let colAlign = try c["align"].map { try enumValue($0, cp + ".align", TextAlign.self) }
                                 let colWidth = try c["width"].map { try parseTrack($0, cp + ".width") }
                                 parsedCols.append(TableColumnSpec(field: field, label: label, kind: colKind, align: colAlign, width: colWidth))
