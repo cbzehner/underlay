@@ -199,10 +199,11 @@ enum DemoScreenshot {
             devPorts: devPorts, egressAtlas: egress
         )
 
-        let cpuHist: [Double] = (0..<64).map { i -> Double in
+        var cpuHist: [Double] = (0..<64).map { i -> Double in
             let x = Double(i)
             return 0.14 + 0.12 * Darwin.sin(x * 0.22) + 0.05 * Darwin.cos(x * 0.51)
         }
+        cpuHist[cpuHist.count - 1] = 0.22
         let memHist: [Double] = (0..<64).map { i -> Double in 0.58 + 0.06 * (Double(i) / 64.0) }
         let rxHist: [Double] = (0..<64).map { i -> Double in 400_000.0 + 1_400_000.0 * abs(Darwin.sin(Double(i) * 0.19)) }
         let txHist: [Double] = (0..<64).map { i -> Double in 120_000.0 + 320_000.0 * abs(Darwin.cos(Double(i) * 0.27)) }

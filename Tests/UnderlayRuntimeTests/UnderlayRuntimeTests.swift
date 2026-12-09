@@ -349,8 +349,10 @@ import Testing
         #expect(cliCustomDefault.panels["p"]?.scrim == RGBA8(hex: "#0b0d12cc"))
         let cliCustomBR = try PackCompiler.compileTarget(customTokenURL.path, theme: PackTheme.theme(for: .bladerunner))
         #expect(cliCustomBR.panels["p"]?.accent == RGBA8(hex: "#112233ff"))
-        #expect(cliCustomBR.panels["p"]?.scrim == RGBA8(hex: "#110c0cd4"))
+        #expect(cliCustomBR.panels["p"]?.scrim == PackTheme.theme(for: .bladerunner).style.palette.bg)
         #expect(cliCustomBR.panels["p"]?.chrome == .chamfer)
+        #expect(cliCustomBR.themeStyle.frameStyle == .esperFrame)
+        #expect(cliCustomBR.themeStyle.palette.ok == RGBA8(hex: "#112233ff"))
         // Boot sentinel roundtrip.
         #expect(!store.hadUncleanUserPackBoot())
         store.markLoadingUserPack()
@@ -1628,6 +1630,27 @@ import Testing
         #expect(formatResetDuration(24 * 3_600) == "24h 0m")
         #expect(formatResetDuration(14 * 3_600 + 8 * 60) == "14h 8m")
         #expect(formatResetDuration(27 * 60) == "27m")
+
+        // Every theme has distinct frame, header, pill, meter, plot, matrix, and atlas design grammar
+        #expect(Set(PackTheme.all.map(\.style.frameStyle)).count == PackTheme.all.count)
+        #expect(Set(PackTheme.all.map(\.style.headerStyle)).count == PackTheme.all.count)
+        #expect(Set(PackTheme.all.map(\.style.pillStyle)).count == PackTheme.all.count)
+        #expect(Set(PackTheme.all.map(\.style.meterStyle)).count == PackTheme.all.count)
+        #expect(Set(PackTheme.all.map(\.style.plotMark)).count == PackTheme.all.count)
+        #expect(Set(PackTheme.all.map(\.style.matrixMark)).count == PackTheme.all.count)
+        #expect(Set(PackTheme.all.map(\.style.atlasMark)).count == PackTheme.all.count)
+
+        // LCARS Deck full panels allocate left elbow rail insets while compact strips degrade cleanly
+        let lcarsPack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8), theme: PackTheme.theme(for: .deck)).get()
+        let lcarsFull = try PackCompiler.resolveLayout(pack: lcarsPack, mode: .full, displaySize: PackSize(width: 1440, height: 900), visibleRect: PackRect(x: 0, y: 0, width: 1440, height: 900), backingScale: 2)
+        let lcarsAgents = try #require(lcarsFull.panels.first { $0.panel.id == "agents" })
+        #expect(!lcarsAgents.chromeLayout.isCompact)
+        #expect(lcarsAgents.chromeLayout.lcarsRailWidth >= 10)
+        #expect(lcarsAgents.chromeLayout.hasHeaderWidget)
+        #expect(lcarsAgents.chromeLayout.contentInsets.left > lcarsAgents.panel.inset)
+        let lcarsCompact = try PackCompiler.resolveLayout(pack: lcarsPack, mode: .compact, displaySize: PackSize(width: 1440, height: 900), visibleRect: PackRect(x: 0, y: 0, width: 1440, height: 900), backingScale: 2)
+        let lcarsStrip = try #require(lcarsCompact.panels.first)
+        #expect(lcarsStrip.chromeLayout.isCompact)
 
         // Every built-in view compiles and passes layout + contrast checks under every built-in theme
         for view in BuiltInPacks.all {

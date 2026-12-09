@@ -19,15 +19,23 @@ Underlay separates **what data you see** (views) from **how it looks** (themes).
 
 **Built-in themes:**
 
-`Terminal`, `Blade Runner`, `Quake`, `Spartan Visor`, `Arc Reactor`, `Noir CRT`, `LCARS Deck`, and `Flight Deck`.
+Each theme changes panel framing, typography, plot marks, core gauges, status pills, quota meters, and egress atlas rendering: `Terminal`, `Blade Runner`, `Quake`, `Spartan Visor`, `Arc Reactor`, `Noir CRT`, `LCARS Deck`, and `Flight Deck`.
+
+| LCARS Deck (Workstation) | Arc Reactor (Workstation) |
+| --- | --- |
+| ![LCARS Deck theme](docs/screenshots/workstation-deck.png) | ![Arc Reactor theme](docs/screenshots/workstation-reactor.png) |
 
 | Blade Runner (Workstation) | Quake (Workstation) |
 | --- | --- |
 | ![Blade Runner theme](docs/screenshots/workstation-bladerunner.png) | ![Quake theme](docs/screenshots/workstation-quake.png) |
 
-| Spartan Visor (NetWatch) | Flight Deck (System Vitals) |
+| Noir CRT (Workstation) | Spartan Visor (NetWatch) |
 | --- | --- |
-| ![Spartan Visor theme](docs/screenshots/netwatch-spartan.png) | ![Flight Deck theme](docs/screenshots/vitals-flight.png) |
+| ![Noir CRT theme](docs/screenshots/workstation-noir.png) | ![Spartan Visor theme](docs/screenshots/netwatch-spartan.png) |
+
+| Flight Deck (System Vitals) | Terminal (Overview) |
+| --- | --- |
+| ![Flight Deck theme](docs/screenshots/vitals-flight.png) | ![Overview view](docs/screenshots/overview-terminal.png) |
 
 Every view also includes a **Compact** strip mode (small corner bar) and adapts to portrait displays.
 

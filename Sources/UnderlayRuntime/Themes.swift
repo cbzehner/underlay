@@ -15,6 +15,163 @@ public enum PackThemeID: String, CaseIterable, Equatable, Codable, Sendable {
     }
 }
 
+public enum ThemeFontStyle: String, CaseIterable, Equatable, Codable, Sendable {
+    case sfMono
+    case dinCondensed
+    case dinAlternate
+    case ptMono
+    case monaco
+}
+
+public enum ThemeFrameStyle: String, CaseIterable, Equatable, Codable, Sendable {
+    case terminalBox
+    case esperFrame
+    case quakeArmor
+    case spartanVisor
+    case arcReactor
+    case crtPhosphor
+    case lcarsElbow
+    case avionicsBezel
+}
+
+public enum ThemeHeaderStyle: String, CaseIterable, Equatable, Codable, Sendable {
+    case minimal
+    case esperSerial
+    case quakePlate
+    case visorBrow
+    case reactorCallout
+    case crtBar
+    case lcarsCutout
+    case avionicsFma
+}
+
+public enum ThemePillStyle: String, CaseIterable, Equatable, Codable, Sendable {
+    case chamferOutline
+    case neonBarTag
+    case armorStencil
+    case visorBracket
+    case holoChip
+    case crtReverseVideo
+    case lcarsPill
+    case fmaAnnunciator
+}
+
+public enum ThemeMeterStyle: String, CaseIterable, Equatable, Codable, Sendable {
+    case flat
+    case inspectionRuler
+    case cartridgePips
+    case shieldBar
+    case holoRail
+    case asciiBracket
+    case lcarsPillBar
+    case efisTape
+}
+
+public enum ThemePlotMark: String, CaseIterable, Equatable, Codable, Sendable {
+    case standard
+    case esperExposure
+    case lagometer
+    case visorTrace
+    case reactorDial
+    case crtPhosphor
+    case lcarsBars
+    case avionicsTape
+}
+
+public enum ThemeMatrixMark: String, CaseIterable, Equatable, Codable, Sendable {
+    case standard
+    case contactSheet
+    case armorWells
+    case slantedBanks
+    case holoBars
+    case asciiCells
+    case lcarsLozenge
+    case engineColumns
+}
+
+public enum ThemeAtlasMark: String, CaseIterable, Equatable, Codable, Sendable {
+    case standard
+    case esperEvidence
+    case levelMap
+    case motionTracker
+    case holoGlobe
+    case crtTerminalMap
+    case lcarsSector
+    case navDisplay
+}
+
+public struct ThemePalette: Equatable, Hashable, Sendable {
+    public var bg: RGBA8
+    public var stripBg: RGBA8
+    public var ink: RGBA8
+    public var muted: RGBA8
+    public var ok: RGBA8
+    public var sky: RGBA8
+    public var violet: RGBA8
+    public var slate: RGBA8
+    public var warn: RGBA8
+    public var crit: RGBA8
+    public var hairline: RGBA8
+
+    public init(
+        bg: RGBA8, stripBg: RGBA8, ink: RGBA8, muted: RGBA8,
+        ok: RGBA8, sky: RGBA8, violet: RGBA8, slate: RGBA8,
+        warn: RGBA8, crit: RGBA8, hairline: RGBA8
+    ) {
+        self.bg = bg
+        self.stripBg = stripBg
+        self.ink = ink
+        self.muted = muted
+        self.ok = ok
+        self.sky = sky
+        self.violet = violet
+        self.slate = slate
+        self.warn = warn
+        self.crit = crit
+        self.hairline = hairline
+    }
+
+    public static func fromTokens(_ tokens: [String: RGBA8], fallback: ThemePalette) -> ThemePalette {
+        ThemePalette(
+            bg: tokens["bg"] ?? fallback.bg,
+            stripBg: tokens["stripBg"] ?? fallback.stripBg,
+            ink: tokens["ink"] ?? fallback.ink,
+            muted: tokens["muted"] ?? fallback.muted,
+            ok: tokens["ok"] ?? tokens["green"] ?? fallback.ok,
+            sky: tokens["sky"] ?? tokens["cyan"] ?? fallback.sky,
+            violet: tokens["violet"] ?? fallback.violet,
+            slate: tokens["slate"] ?? fallback.slate,
+            warn: tokens["warn"] ?? tokens["amber"] ?? fallback.warn,
+            crit: tokens["crit"] ?? tokens["coral"] ?? fallback.crit,
+            hairline: tokens["hairline"] ?? fallback.hairline
+        )
+    }
+}
+
+public struct ThemeStyle: Equatable, Sendable {
+    public var themeID: PackThemeID
+    public var frameStyle: ThemeFrameStyle
+    public var headerStyle: ThemeHeaderStyle
+    public var headerFont: ThemeFontStyle
+    public var bodyFont: ThemeFontStyle
+    public var pillStyle: ThemePillStyle
+    public var meterStyle: ThemeMeterStyle
+    public var plotMark: ThemePlotMark
+    public var matrixMark: ThemeMatrixMark
+    public var atlasMark: ThemeAtlasMark
+    public var scanlines: Bool
+    public var monochromeAmber: Bool
+    public var palette: ThemePalette
+
+    public static let terminalDefault = PackTheme.theme(for: .terminal).style
+
+    public func withResolvedTokens(_ tokens: [String: RGBA8]) -> ThemeStyle {
+        var copy = self
+        copy.palette = ThemePalette.fromTokens(tokens, fallback: palette)
+        return copy
+    }
+}
+
 public struct PackTheme: Equatable, Sendable {
     public var id: PackThemeID
     public var name: String
@@ -22,6 +179,7 @@ public struct PackTheme: Equatable, Sendable {
     public var chrome: ChromeStyle
     public var cornerRadius: Double
     public var tokens: [String: String]
+    public var style: ThemeStyle
 
     public static var `default`: PackTheme { theme(for: .terminal) }
 
@@ -29,166 +187,316 @@ public struct PackTheme: Equatable, Sendable {
         all.first { $0.id == id } ?? all[0]
     }
 
-    public static let all: [PackTheme] = [
-        PackTheme(
-            id: .terminal,
-            name: "Terminal",
-            description: "Dark translucent slate with hairline boxes and emerald, sky, and violet accents",
-            chrome: .box,
-            cornerRadius: 6,
-            tokens: [
-                "bg": "#0b0d12cc",
-                "stripBg": "#0b0d12dc",
-                "ink": "#f2f4f8ff",
-                "muted": "#9aa4b5ff",
-                "ok": "#4ade80ff",
-                "sky": "#38bdf8ff",
-                "violet": "#a78bfaff",
-                "slate": "#7aa2f7ff",
-                "warn": "#f59e0bff",
-                "crit": "#fb7185ff",
-                "hairline": "#ffffff20",
-            ]
-        ),
-        PackTheme(
-            id: .bladerunner,
-            name: "Blade Runner",
-            description: "Rain-soaked LA noir with chamfered frames, neon amber, and electric cyan",
-            chrome: .chamfer,
-            cornerRadius: 3,
-            tokens: [
-                "bg": "#110c0cd4",
-                "stripBg": "#110c0ce2",
-                "ink": "#f8ede3ff",
-                "muted": "#c2a190ff",
-                "ok": "#22d3eeff",
-                "sky": "#38bdf8ff",
-                "violet": "#f472b6ff",
-                "slate": "#f59e0bff",
-                "warn": "#fb923cff",
-                "crit": "#fb7185ff",
-                "hairline": "#f59e0b48",
-            ]
-        ),
-        PackTheme(
-            id: .quake,
-            name: "Quake",
-            description: "Bronze tactical console with corner brackets, molten amber, and rust trim",
-            chrome: .brackets,
-            cornerRadius: 2,
-            tokens: [
-                "bg": "#16100cd8",
-                "stripBg": "#16100ce6",
-                "ink": "#f5e6d3ff",
-                "muted": "#b89678ff",
-                "ok": "#e8a848ff",
-                "sky": "#d97736ff",
-                "violet": "#eab308ff",
-                "slate": "#c28550ff",
-                "warn": "#f97316ff",
-                "crit": "#ef4444ff",
-                "hairline": "#c97b3662",
-            ]
-        ),
-        PackTheme(
-            id: .spartan,
-            name: "Spartan Visor",
-            description: "Tactical HUD with chamfered bezels, ice cyan telemetry, and shield amber",
-            chrome: .chamfer,
-            cornerRadius: 4,
-            tokens: [
-                "bg": "#061624d2",
-                "stripBg": "#061624e2",
-                "ink": "#e6f7ffff",
-                "muted": "#7eb6d4ff",
-                "ok": "#34d399ff",
-                "sky": "#38e8ffff",
-                "violet": "#818cf8ff",
-                "slate": "#60a5faff",
-                "warn": "#fbbf24ff",
-                "crit": "#f43f5eff",
-                "hairline": "#38e8ff50",
-            ]
-        ),
-        PackTheme(
-            id: .reactor,
-            name: "Arc Reactor",
-            description: "Holographic glass with bracketed panels, arc cyan, and stark gold",
-            chrome: .brackets,
-            cornerRadius: 8,
-            tokens: [
-                "bg": "#07131dc8",
-                "stripBg": "#07131ddc",
-                "ink": "#e8f6ffff",
-                "muted": "#8ab8d0ff",
-                "ok": "#38bdf8ff",
-                "sky": "#67e8f9ff",
-                "violet": "#facc15ff",
-                "slate": "#60a5faff",
-                "warn": "#fbbf24ff",
-                "crit": "#fb7185ff",
-                "hairline": "#38bdf858",
-            ]
-        ),
-        PackTheme(
-            id: .noir,
-            name: "Noir CRT",
-            description: "Monochrome phosphor amber terminal with chamfered CRT frames",
-            chrome: .chamfer,
-            cornerRadius: 2,
-            tokens: [
-                "bg": "#0c0b09dc",
-                "stripBg": "#0c0b09ea",
-                "ink": "#ffe6b0ff",
-                "muted": "#b39054ff",
-                "ok": "#f5b942ff",
-                "sky": "#e5a034ff",
-                "violet": "#ffd166ff",
-                "slate": "#d4943aff",
-                "warn": "#f97316ff",
-                "crit": "#e05a3aff",
-                "hairline": "#f5b9424a",
-            ]
-        ),
-        PackTheme(
-            id: .deck,
-            name: "LCARS Deck",
-            description: "High-contrast pill blocks in tangerine, lavender, and starfleet sky",
-            chrome: .block,
-            cornerRadius: 14,
-            tokens: [
-                "bg": "#14111cd6",
-                "stripBg": "#14111ce4",
-                "ink": "#f7f1ffff",
-                "muted": "#b2a4c8ff",
-                "ok": "#ff9f43ff",
-                "sky": "#60a5faff",
-                "violet": "#c084fcff",
-                "slate": "#a78bfaff",
-                "warn": "#fbbf24ff",
-                "crit": "#fb7185ff",
-                "hairline": "#ff9f4382",
-            ]
-        ),
-        PackTheme(
-            id: .flight,
-            name: "Flight Deck",
-            description: "Avionics cockpit glass with crisp hairlines, instrument orange, and emerald",
-            chrome: .box,
-            cornerRadius: 2,
-            tokens: [
-                "bg": "#0b0c0fd6",
-                "stripBg": "#0b0c0fe4",
-                "ink": "#f4f6f8ff",
-                "muted": "#8e99a8ff",
-                "ok": "#22c55eff",
-                "sky": "#ff7a18ff",
-                "violet": "#38bdf8ff",
-                "slate": "#94a3b8ff",
-                "warn": "#f59e0bff",
-                "crit": "#ef4444ff",
-                "hairline": "#ffffff2c",
-            ]
-        ),
-    ]
+    private static func makePalette(_ tokens: [String: String]) -> ThemePalette {
+        func c(_ key: String, _ fallback: String) -> RGBA8 {
+            RGBA8(hex: tokens[key] ?? fallback) ?? RGBA8(hex: fallback)!
+        }
+        return ThemePalette(
+            bg: c("bg", "#0b0d12cc"),
+            stripBg: c("stripBg", "#0b0d12dc"),
+            ink: c("ink", "#f2f4f8ff"),
+            muted: c("muted", "#9aa4b5ff"),
+            ok: c("ok", "#4ade80ff"),
+            sky: c("sky", "#38bdf8ff"),
+            violet: c("violet", "#a78bfaff"),
+            slate: c("slate", "#7aa2f7ff"),
+            warn: c("warn", "#f59e0bff"),
+            crit: c("crit", "#fb7185ff"),
+            hairline: c("hairline", "#ffffff22")
+        )
+    }
+
+    public static let all: [PackTheme] = {
+        let terminalTokens: [String: String] = [
+            "bg": "#0b0d12cc",
+            "stripBg": "#0b0d12dc",
+            "ink": "#f2f4f8ff",
+            "muted": "#9aa4b5ff",
+            "ok": "#4ade80ff",
+            "sky": "#38bdf8ff",
+            "violet": "#a78bfaff",
+            "slate": "#7aa2f7ff",
+            "warn": "#f59e0bff",
+            "crit": "#fb7185ff",
+            "hairline": "#ffffff22",
+        ]
+        let bladerunnerTokens: [String: String] = [
+            "bg": "#0e090ce0",
+            "stripBg": "#0e090ceb",
+            "ink": "#f8ede3ff",
+            "muted": "#c49e8dff",
+            "ok": "#22d3eeff",
+            "sky": "#38bdf8ff",
+            "violet": "#f472b6ff",
+            "slate": "#f59e0bff",
+            "warn": "#fb923cff",
+            "crit": "#fb7185ff",
+            "hairline": "#f59e0b60",
+        ]
+        let quakeTokens: [String: String] = [
+            "bg": "#150f0ce8",
+            "stripBg": "#150f0cf0",
+            "ink": "#f7e5caff",
+            "muted": "#bfa080ff",
+            "ok": "#e8a848ff",
+            "sky": "#e08638ff",
+            "violet": "#f5c451ff",
+            "slate": "#cfa06aff",
+            "warn": "#fb923cff",
+            "crit": "#f87171ff",
+            "hairline": "#c97b3688",
+        ]
+        let spartanTokens: [String: String] = [
+            "bg": "#051422dc",
+            "stripBg": "#051422ea",
+            "ink": "#e6f7ffff",
+            "muted": "#7ec0deff",
+            "ok": "#34d399ff",
+            "sky": "#38e8ffff",
+            "violet": "#818cf8ff",
+            "slate": "#60a5faff",
+            "warn": "#fbbf24ff",
+            "crit": "#fb7185ff",
+            "hairline": "#38e8ff64",
+        ]
+        let reactorTokens: [String: String] = [
+            "bg": "#05111cd4",
+            "stripBg": "#05111ce4",
+            "ink": "#e8f6ffff",
+            "muted": "#88bdd6ff",
+            "ok": "#38bdf8ff",
+            "sky": "#67e8f9ff",
+            "violet": "#facc15ff",
+            "slate": "#60a5faff",
+            "warn": "#fbbf24ff",
+            "crit": "#fb7185ff",
+            "hairline": "#38bdf868",
+        ]
+        let noirTokens: [String: String] = [
+            "bg": "#090704ec",
+            "stripBg": "#090704f2",
+            "ink": "#ffe8a8ff",
+            "muted": "#c2964aff",
+            "ok": "#f5b942ff",
+            "sky": "#e6a632ff",
+            "violet": "#ffd56bff",
+            "slate": "#d99c36ff",
+            "warn": "#fb923cff",
+            "crit": "#ff6b35ff",
+            "hairline": "#f5b94266",
+        ]
+        let deckTokens: [String: String] = [
+            "bg": "#09070fec",
+            "stripBg": "#09070ff2",
+            "ink": "#f7f0ffff",
+            "muted": "#bdaad8ff",
+            "ok": "#ff9933ff",
+            "sky": "#77aaffff",
+            "violet": "#cc99ffff",
+            "slate": "#ffcc99ff",
+            "warn": "#ffbe42ff",
+            "crit": "#ff6b81ff",
+            "hairline": "#ff9933a0",
+        ]
+        let flightTokens: [String: String] = [
+            "bg": "#070a0ee8",
+            "stripBg": "#070a0ef2",
+            "ink": "#f4f7faff",
+            "muted": "#8ea2b8ff",
+            "ok": "#22c55eff",
+            "sky": "#38bdf8ff",
+            "violet": "#e879f9ff",
+            "slate": "#cbd5e1ff",
+            "warn": "#f59e0bff",
+            "crit": "#f87171ff",
+            "hairline": "#94a3b848",
+        ]
+
+        return [
+            PackTheme(
+                id: .terminal,
+                name: "Terminal",
+                description: "Dark translucent slate with hairline boxes and emerald, sky, and violet accents",
+                chrome: .box,
+                cornerRadius: 6,
+                tokens: terminalTokens,
+                style: ThemeStyle(
+                    themeID: .terminal,
+                    frameStyle: .terminalBox,
+                    headerStyle: .minimal,
+                    headerFont: .sfMono,
+                    bodyFont: .sfMono,
+                    pillStyle: .chamferOutline,
+                    meterStyle: .flat,
+                    plotMark: .standard,
+                    matrixMark: .standard,
+                    atlasMark: .standard,
+                    scanlines: false,
+                    monochromeAmber: false,
+                    palette: makePalette(terminalTokens)
+                )
+            ),
+            PackTheme(
+                id: .bladerunner,
+                name: "Blade Runner",
+                description: "Esper inspection console with chamfered chromatic frames, crop reticles, and neon cyan-amber traces",
+                chrome: .chamfer,
+                cornerRadius: 0,
+                tokens: bladerunnerTokens,
+                style: ThemeStyle(
+                    themeID: .bladerunner,
+                    frameStyle: .esperFrame,
+                    headerStyle: .esperSerial,
+                    headerFont: .ptMono,
+                    bodyFont: .ptMono,
+                    pillStyle: .neonBarTag,
+                    meterStyle: .inspectionRuler,
+                    plotMark: .esperExposure,
+                    matrixMark: .contactSheet,
+                    atlasMark: .esperEvidence,
+                    scanlines: true,
+                    monochromeAmber: false,
+                    palette: makePalette(bladerunnerTokens)
+                )
+            ),
+            PackTheme(
+                id: .quake,
+                name: "Quake",
+                description: "Riveted iron-and-bronze arena console with stamped header plates, lagometer teeth, and armor gauges",
+                chrome: .brackets,
+                cornerRadius: 0,
+                tokens: quakeTokens,
+                style: ThemeStyle(
+                    themeID: .quake,
+                    frameStyle: .quakeArmor,
+                    headerStyle: .quakePlate,
+                    headerFont: .dinCondensed,
+                    bodyFont: .sfMono,
+                    pillStyle: .armorStencil,
+                    meterStyle: .cartridgePips,
+                    plotMark: .lagometer,
+                    matrixMark: .armorWells,
+                    atlasMark: .levelMap,
+                    scanlines: false,
+                    monochromeAmber: false,
+                    palette: makePalette(quakeTokens)
+                )
+            ),
+            PackTheme(
+                id: .spartan,
+                name: "Spartan Visor",
+                description: "Tactical visor HUD with angled shield brows, slanted core banks, and circular motion-tracker atlas",
+                chrome: .chamfer,
+                cornerRadius: 0,
+                tokens: spartanTokens,
+                style: ThemeStyle(
+                    themeID: .spartan,
+                    frameStyle: .spartanVisor,
+                    headerStyle: .visorBrow,
+                    headerFont: .dinAlternate,
+                    bodyFont: .sfMono,
+                    pillStyle: .visorBracket,
+                    meterStyle: .shieldBar,
+                    plotMark: .visorTrace,
+                    matrixMark: .slantedBanks,
+                    atlasMark: .motionTracker,
+                    scanlines: false,
+                    monochromeAmber: false,
+                    palette: makePalette(spartanTokens)
+                )
+            ),
+            PackTheme(
+                id: .reactor,
+                name: "Arc Reactor",
+                description: "Holographic glass HUD with concentric live arc dials, drafting callouts, and orbital reticles",
+                chrome: .brackets,
+                cornerRadius: 2,
+                tokens: reactorTokens,
+                style: ThemeStyle(
+                    themeID: .reactor,
+                    frameStyle: .arcReactor,
+                    headerStyle: .reactorCallout,
+                    headerFont: .dinAlternate,
+                    bodyFont: .sfMono,
+                    pillStyle: .holoChip,
+                    meterStyle: .holoRail,
+                    plotMark: .reactorDial,
+                    matrixMark: .holoBars,
+                    atlasMark: .holoGlobe,
+                    scanlines: false,
+                    monochromeAmber: false,
+                    palette: makePalette(reactorTokens)
+                )
+            ),
+            PackTheme(
+                id: .noir,
+                name: "Noir CRT",
+                description: "Monochrome P3 amber phosphor CRT with scanlines, block waveforms, ASCII bars, and reverse-video tags",
+                chrome: .box,
+                cornerRadius: 2,
+                tokens: noirTokens,
+                style: ThemeStyle(
+                    themeID: .noir,
+                    frameStyle: .crtPhosphor,
+                    headerStyle: .crtBar,
+                    headerFont: .monaco,
+                    bodyFont: .monaco,
+                    pillStyle: .crtReverseVideo,
+                    meterStyle: .asciiBracket,
+                    plotMark: .crtPhosphor,
+                    matrixMark: .asciiCells,
+                    atlasMark: .crtTerminalMap,
+                    scanlines: true,
+                    monochromeAmber: true,
+                    palette: makePalette(noirTokens)
+                )
+            ),
+            PackTheme(
+                id: .deck,
+                name: "LCARS Deck",
+                description: "Sweeping curved elbows, multi-color station rails, condensed cutout headers, and pill lozenges",
+                chrome: .elbow,
+                cornerRadius: 12,
+                tokens: deckTokens,
+                style: ThemeStyle(
+                    themeID: .deck,
+                    frameStyle: .lcarsElbow,
+                    headerStyle: .lcarsCutout,
+                    headerFont: .dinCondensed,
+                    bodyFont: .sfMono,
+                    pillStyle: .lcarsPill,
+                    meterStyle: .lcarsPillBar,
+                    plotMark: .lcarsBars,
+                    matrixMark: .lcarsLozenge,
+                    atlasMark: .lcarsSector,
+                    scanlines: false,
+                    monochromeAmber: false,
+                    palette: makePalette(deckTokens)
+                )
+            ),
+            PackTheme(
+                id: .flight,
+                name: "Flight Deck",
+                description: "EFIS glass cockpit with moving instrument tapes, magenta pace bugs, FMA boxes, and navigation radar",
+                chrome: .box,
+                cornerRadius: 2,
+                tokens: flightTokens,
+                style: ThemeStyle(
+                    themeID: .flight,
+                    frameStyle: .avionicsBezel,
+                    headerStyle: .avionicsFma,
+                    headerFont: .dinCondensed,
+                    bodyFont: .sfMono,
+                    pillStyle: .fmaAnnunciator,
+                    meterStyle: .efisTape,
+                    plotMark: .avionicsTape,
+                    matrixMark: .engineColumns,
+                    atlasMark: .navDisplay,
+                    scanlines: false,
+                    monochromeAmber: false,
+                    palette: makePalette(flightTokens)
+                )
+            ),
+        ]
+    }()
 }

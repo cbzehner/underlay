@@ -295,8 +295,9 @@ public enum PackCompiler {
                 widgetCount += list.count
                 for (i, rawWidget) in list.enumerated() {
                 let path = "\(p).widgets[\(i)]"
-                let w = try object(rawWidget, path, ["kind", "bind", "text", "color", "secondaryColor", "fontSize", "align", "style", "columns", "rows", "size", "aspect", "prefix", "sweep", "lineWidth", "dash", "radiusScale"])
+                let w = try object(rawWidget, path, ["kind", "role", "bind", "text", "color", "secondaryColor", "fontSize", "align", "style", "columns", "rows", "size", "aspect", "prefix", "sweep", "lineWidth", "dash", "radiusScale"])
                 let kind = try enumValue(w["kind"], path + ".kind", WidgetKind.self)
+                let role = try enumValue(w["role"], path + ".role", WidgetRole.self, default: .standard)
                 let style = try w["style"].map { try enumValue($0, path + ".style", PlotStyle.self) }
                 var bindings: [MetricID] = []
                 let bindStrings: [String]
@@ -429,7 +430,7 @@ public enum PackCompiler {
                 guard lineWidth > 0, lineWidth <= 32 else { throw PackValidationError("lineWidth must be in (0, 32] at \(path)") }
                 let defaultSize: TrackSpec = kind == .text ? .pt(22) : .fr(1)
                 widgets.append(CompiledWidget(
-                    kind: kind, bind: bindings, template: template,
+                    kind: kind, role: role, bind: bindings, template: template,
                     color: wColor, secondaryColor: secondary,
                     fontSize: try number(w["fontSize"], path + ".fontSize", default: 12),
                     align: try enumValue(w["align"], path + ".align", TextAlign.self, default: .leading),
@@ -596,10 +597,12 @@ public enum PackCompiler {
             rules.append(CompiledRule(scope: scope, metric: metric, op: op, numericValue: numericValue, clearNumericValue: clearNumericValue, stateValue: stateValue, holdTicks: hold, set: override))
         }
 
+        let resolvedThemeStyle = (theme ?? .default).style.withResolvedTokens(resolvedTokens)
         return CompiledPack(
             id: id, name: name,
             description: try string(root["description"] ?? "", "description"),
-            panels: panels, layouts: layouts, rules: rules, requiredGroups: groups
+            panels: panels, layouts: layouts, rules: rules, requiredGroups: groups,
+            themeStyle: resolvedThemeStyle
         )
     }
 
@@ -821,15 +824,34 @@ public enum PackCompiler {
 
                 guard let panel = pack.panels[cell.panel] else { throw PackValidationError("Missing panel '\(cell.panel)'") }
                 placedPanelIDs.insert(panel.id)
-                resources.expandedLayers += 4 // scrim + chrome + hazard replicator + tile
+                let chromeLayout = Self.resolvePanelChrome(
+                    panel: panel,
+                    frame: frame,
+                    themeStyle: pack.themeStyle,
+                    panelIndex: placed.count + 1
+                )
+                let chromeAccentLayers: Int
+                switch pack.themeStyle.frameStyle {
+                case .terminalBox: chromeAccentLayers = 0
+                case .esperFrame: chromeAccentLayers = 2
+                case .quakeArmor: chromeAccentLayers = (!chromeLayout.isCompact && chromeLayout.hasHeaderWidget && frame.height >= 72) ? 2 : 0
+                case .spartanVisor: chromeAccentLayers = chromeLayout.isCompact ? 2 : 3
+                case .arcReactor: chromeAccentLayers = (!chromeLayout.isCompact && frame.height >= 80) ? 3 : 1
+                case .crtPhosphor: chromeAccentLayers = (!chromeLayout.isCompact && chromeLayout.hasHeaderWidget && frame.height >= 72) ? 1 : 0
+                case .lcarsElbow: chromeAccentLayers = (!chromeLayout.isCompact && chromeLayout.lcarsRailWidth >= 10 && frame.width >= 240 && frame.height >= 92) ? 6 : 2
+                case .avionicsBezel: chromeAccentLayers = (!chromeLayout.isCompact && chromeLayout.hasHeaderWidget && frame.height >= 72) ? 2 : 0
+                }
+                // container + frame + elbowFillet + explicitChrome + hazardReplicator + hazardTile + structural accents
+                resources.expandedLayers += 6 + chromeAccentLayers
                 guard resources.expandedLayers <= 1500 else {
                     throw PackValidationError("Resource budget exceeded in panel '\(panel.id)'")
                 }
+                let ci = chromeLayout.contentInsets
                 let inner = PackRect(
-                    x: frame.x + panel.inset,
-                    y: frame.y + panel.inset,
-                    width: max(0, frame.width - panel.inset * 2),
-                    height: max(0, frame.height - panel.inset * 2)
+                    x: frame.x + ci.left,
+                    y: frame.y + ci.top,
+                    width: max(0, frame.width - ci.left - ci.right),
+                    height: max(0, frame.height - ci.top - ci.bottom)
                 )
                 let widgetTracks = panel.widgets.map(\.size)
                 let vSizes = panel.stack == .v ? trackSizes(widgetTracks, available: inner.height, gap: panel.gap) : []
@@ -937,7 +959,7 @@ public enum PackCompiler {
                         throw PackValidationError("Resource budget exceeded in panel '\(panel.id)' (layers=\(resources.expandedLayers), texels=\(resources.plotTexels), shapePx=\(resources.shapeAreaPx), raster=\(formatBytes(Double(resources.ownedRasterBytes))))")
                     }
                 }
-                placed.append(PlacedPanel(panel: panel, rect: frame, widgets: widgets))
+                placed.append(PlacedPanel(panel: panel, rect: frame, widgets: widgets, chromeLayout: chromeLayout))
             }
         }
 
@@ -951,5 +973,93 @@ public enum PackCompiler {
             requiredGroups: activeGroups, warnings: warnings,
             collapsiblePanelIDs: collapsiblePanelIDs, hasCollapsedPanels: hasCollapsedPanels
         )
+    }
+
+    private static func stableSerialCode(for panelID: String, index: Int) -> String {
+        var h: UInt32 = 2166136261
+        for b in panelID.utf8 {
+            h ^= UInt32(b)
+            h &*= 16777619
+        }
+        let prefix = ((index - 1) % 9) + 1
+        let suffix = Int(h % 900) + 100
+        return "\(prefix)\(suffix)"
+    }
+
+    private static func resolvePanelChrome(
+        panel: CompiledPanel,
+        frame: PackRect,
+        themeStyle: ThemeStyle,
+        panelIndex: Int
+    ) -> ResolvedPanelChrome {
+        let hasHeader = panel.widgets.first?.role == .header
+        let isCompact = panel.stack == .h || frame.height < 84 || frame.width < 220
+        let serial = stableSerialCode(for: panel.id, index: panelIndex)
+        let base = panel.inset
+
+        switch themeStyle.frameStyle {
+        case .lcarsElbow:
+            if !isCompact && frame.width >= 240 && frame.height >= 92 {
+                let railW = min(16.0, max(10.0, (frame.width * 0.036).rounded()))
+                let headerH = hasHeader ? 22.0 : 12.0
+                let insets = PackInsets(
+                    top: hasHeader ? 2.0 : (headerH + 6.0),
+                    left: railW + 18.0,
+                    bottom: base + 6.0,
+                    right: base + 2.0
+                )
+                return ResolvedPanelChrome(
+                    isCompact: false, hasHeaderWidget: hasHeader, contentInsets: insets,
+                    lcarsRailWidth: railW, lcarsHeaderHeight: headerH,
+                    serialCode: serial, panelIndex: panelIndex
+                )
+            } else {
+                let capW = min(10.0, max(6.0, frame.width * 0.03))
+                let insets = PackInsets(
+                    top: base,
+                    left: base + capW + 4.0,
+                    bottom: base,
+                    right: base + capW + 4.0
+                )
+                return ResolvedPanelChrome(
+                    isCompact: true, hasHeaderWidget: hasHeader, contentInsets: insets,
+                    lcarsRailWidth: capW, lcarsHeaderHeight: 0,
+                    serialCode: serial, panelIndex: panelIndex
+                )
+            }
+        case .quakeArmor:
+            if !isCompact && hasHeader {
+                let insets = PackInsets(top: 6.0, left: base + 3.0, bottom: base + 3.0, right: base + 3.0)
+                return ResolvedPanelChrome(
+                    isCompact: false, hasHeaderWidget: true, contentInsets: insets,
+                    serialCode: serial, panelIndex: panelIndex
+                )
+            }
+            return ResolvedPanelChrome(
+                isCompact: isCompact, hasHeaderWidget: hasHeader,
+                contentInsets: PackInsets(uniform: base + (isCompact ? 0 : 2)),
+                serialCode: serial, panelIndex: panelIndex
+            )
+        case .esperFrame, .spartanVisor:
+            let extra = isCompact ? 1.0 : 3.0
+            return ResolvedPanelChrome(
+                isCompact: isCompact, hasHeaderWidget: hasHeader,
+                contentInsets: PackInsets(top: base + extra, left: base + extra, bottom: base + extra, right: base + extra),
+                serialCode: serial, panelIndex: panelIndex
+            )
+        case .crtPhosphor, .avionicsBezel, .arcReactor:
+            let extra = isCompact ? 0.0 : 2.0
+            return ResolvedPanelChrome(
+                isCompact: isCompact, hasHeaderWidget: hasHeader,
+                contentInsets: PackInsets(top: base + extra, left: base + extra, bottom: base + extra, right: base + extra),
+                serialCode: serial, panelIndex: panelIndex
+            )
+        case .terminalBox:
+            return ResolvedPanelChrome(
+                isCompact: isCompact, hasHeaderWidget: hasHeader,
+                contentInsets: PackInsets(uniform: base),
+                serialCode: serial, panelIndex: panelIndex
+            )
+        }
     }
 }

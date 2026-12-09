@@ -575,6 +575,7 @@ public enum PanelModule: String, CaseIterable, Equatable, Codable, Sendable {
     case agents, aiQuotas, devPorts, devPulse, egressAtlas, route, cpu, memoryDisk, power, storageIo, sentinel, sleepLocks
 }
 public enum WidgetKind: String, CaseIterable, Equatable, Codable, Sendable { case dotPlot, trace, arc, segments, matrix, text, table, hazard, atlas }
+public enum WidgetRole: String, CaseIterable, Equatable, Codable, Sendable { case standard, header }
 public enum PlotStyle: String, CaseIterable, Equatable, Codable, Sendable { case braille, lagometer, mirror, line, area }
 public enum AnchorKind: String, CaseIterable, Equatable, Codable, Sendable { case fill, topLeft, top, topRight, left, center, right, bottomLeft, bottom, bottomRight }
 public enum StackAxis: String, CaseIterable, Equatable, Codable, Sendable { case v, h, z }
@@ -782,6 +783,7 @@ public struct ArcSweep: Equatable, Sendable {
 
 public struct CompiledWidget: Equatable, Sendable {
     public var kind: WidgetKind
+    public var role: WidgetRole = .standard
     public var bind: [MetricID]
     public var template: TextTemplate?
     public var color: RGBA8
@@ -865,6 +867,45 @@ public struct CompiledPack: Equatable, Sendable {
     public var layouts: [String: CompiledLayout]
     public var rules: [CompiledRule]
     public var requiredGroups: MetricGroup
+    public var themeStyle: ThemeStyle = .terminalDefault
+}
+
+public struct PackInsets: Equatable, Sendable {
+    public var top, left, bottom, right: Double
+    public init(top: Double, left: Double, bottom: Double, right: Double) {
+        self.top = top; self.left = left; self.bottom = bottom; self.right = right
+    }
+    public init(uniform: Double) {
+        self.top = uniform; self.left = uniform; self.bottom = uniform; self.right = uniform
+    }
+}
+
+public struct ResolvedPanelChrome: Equatable, Sendable {
+    public var isCompact: Bool
+    public var hasHeaderWidget: Bool
+    public var contentInsets: PackInsets
+    public var lcarsRailWidth: Double
+    public var lcarsHeaderHeight: Double
+    public var serialCode: String
+    public var panelIndex: Int
+
+    public init(
+        isCompact: Bool = false,
+        hasHeaderWidget: Bool = false,
+        contentInsets: PackInsets = PackInsets(uniform: 10),
+        lcarsRailWidth: Double = 0,
+        lcarsHeaderHeight: Double = 0,
+        serialCode: String = "0001",
+        panelIndex: Int = 1
+    ) {
+        self.isCompact = isCompact
+        self.hasHeaderWidget = hasHeaderWidget
+        self.contentInsets = contentInsets
+        self.lcarsRailWidth = lcarsRailWidth
+        self.lcarsHeaderHeight = lcarsHeaderHeight
+        self.serialCode = serialCode
+        self.panelIndex = panelIndex
+    }
 }
 
 public struct PlacedWidget: Equatable, Sendable {
@@ -876,6 +917,7 @@ public struct PlacedPanel: Equatable, Sendable {
     public var panel: CompiledPanel
     public var rect: PackRect
     public var widgets: [PlacedWidget]
+    public var chromeLayout: ResolvedPanelChrome = ResolvedPanelChrome()
 }
 
 public struct ResourceEstimate: Equatable, Sendable {

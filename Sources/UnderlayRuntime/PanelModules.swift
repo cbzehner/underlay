@@ -59,10 +59,11 @@ enum PanelModuleLibrary {
             color: RGBA8,
             fontSize: Double,
             size: TrackSpec,
-            align: TextAlign = .leading
+            align: TextAlign = .leading,
+            role: WidgetRole = .standard
         ) throws -> CompiledWidget {
             CompiledWidget(
-                kind: .text, bind: [], template: try TextTemplate(template),
+                kind: .text, role: role, bind: [], template: try TextTemplate(template),
                 color: color, secondaryColor: nil, fontSize: fontSize, align: align,
                 style: nil, columns: 12, tableColumns: nil, rows: 1,
                 size: size, aspect: nil, prefix: nil, sweep: nil,
@@ -96,7 +97,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "CODING AGENTS · {proc.agentState:state}\t{proc.agentCount:int} AGENTS · {proc.agentActiveCount:int} ACT · {proc.agentMemBytes:bytes}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .procAgents, defaultRows: 7, secondary: palette.secondaryAccent ?? palette.accent),
             ]
@@ -105,7 +106,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "AI QUOTAS · {ai.quotaState:state}\tPEAK {ai.maxUsedFraction:pct0} · {ai.todayCostUsd:usd} · {ai.todayTokens:count}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .aiQuotas, defaultRows: 5, secondary: palette.secondaryAccent ?? palette.accent),
             ]
@@ -114,7 +115,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "DEV PORTS · {net.listenerState:state}\t{net.listenerCount:int} PORT · {net.lanExposedCount:int} LAN · {net.listenerClients:int} CLI",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .netListeners, defaultRows: 7, secondary: palette.secondaryAccent ?? palette.warn),
             ]
@@ -131,7 +132,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "DEV PULSE · {dev.buildState:state}\t{dev.buildCount:int} JOBS · {dev.buildBusyCores:float1}c",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 try text(
                     "CONTAINERS {dev.containerRuntime:str} {dev.containerCount:int} ({dev.containerMemBytes:bytes}) · WORKTREES {dev.worktreeCount:int} ({dev.dirtyWorktreeCount:int} DIRTY)",
@@ -144,7 +145,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "EGRESS ATLAS · {net.egressState:state}\t{net.egressFlowCount:int} FLOW · {net.egressEndpointCount:int} IP · {net.egressRegionCount:int} REG",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 CompiledWidget(
                     kind: .atlas, bind: [.netEgressFlows], template: nil,
@@ -161,7 +162,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\tVPN {net.tunnelMode:state} ({net.vpnInterface:str})",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 try text(
                     "DNS {net.dnsPrimary:str} · DN {network.rxRate:rate} · UP {network.txRate:rate} · RTT {net.rttMs:ms}",
@@ -180,7 +181,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "CPU {cpu.total:pct0}\t{cpu.busyCores:float1} of {cpu.coreCount:int}c · LOAD {host.load1m:float2}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 CompiledWidget(
                     kind: .dotPlot, bind: [.cpuHistory], template: nil,
@@ -202,7 +203,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "MEMORY {memory.usedFraction:pct0}\t{memory.pressure:state} · SWP {memory.swapUsedBytes:gib1}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 try text(
                     "APP {memory.appBytes:gib1} · WIR {memory.wiredBytes:gib1} · CMP {memory.compressedBytes:gib1}",
@@ -239,7 +240,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "POWER {power.watts:signedWatts} · {power.batteryFraction:pct0}\t{power.chargeState:state} · {power.timeRemainingSec:duration}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 try text(
                     "SYS {power.systemWatts:watts} · THERM {power.thermalState:state} · {power.sleepLockCount:int} LOCKS · {power.batteryHealth:pct0} HLTH",
@@ -258,7 +259,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "NVME I/O\tRD {disk.readRate:rate} · WR {disk.writeRate:rate} · {disk.iops:perSec}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 CompiledWidget(
                     kind: .dotPlot, bind: [.diskReadHistory, .diskWriteHistory], template: nil,
@@ -273,7 +274,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "SENTINEL · {proc.sentinelState:state}\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .procSentinel, defaultRows: 6, secondary: palette.secondaryAccent ?? palette.warn),
             ]
@@ -282,7 +283,7 @@ enum PanelModuleLibrary {
             return [
                 try text(
                     "SLEEP LOCKS · {power.sleepLockCount:int}\tTHERM {power.thermalState:state} · LPM {power.lowPowerMode:state}",
-                    color: palette.ink, fontSize: headerSize, size: headerTrack
+                    color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .powerSleepAssertions, defaultRows: 6, secondary: palette.secondaryAccent ?? palette.warn),
             ]
