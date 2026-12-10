@@ -16,11 +16,16 @@ if CommandLine.arguments.contains("--help") {
         case .pack(let id, let mode): targetPack = id; targetMode = mode
         case .off: targetPack = BuiltInPacks.defaultID; targetMode = .full
         }
-        let targetTheme = options.themeOverride ?? loaded.theme
+        let themesDir = UnderlayConfig.defaultThemesDirectoryURL(configURL: options.configURL)
+        let themeStore = ThemeStore(themesDirectory: themesDir)
+        let isDark = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let targetKey = (options.themeOverride ?? loaded.resolveThemeSpec(displayUUID: nil, isBuiltIn: true))
+            .resolve(isDarkAppearance: isDark)
+        let targetTheme = themeStore.resolveTheme(forKey: targetKey)
         do {
             try DemoScreenshot.render(
                 packID: targetPack,
-                themeID: targetTheme,
+                theme: targetTheme,
                 mode: targetMode,
                 aiQuotasDisplay: loaded.aiQuotasDisplay,
                 replayTraceURL: options.replayTracePath.map { URL(fileURLWithPath: $0) },

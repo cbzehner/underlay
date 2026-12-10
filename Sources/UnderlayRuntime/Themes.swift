@@ -203,6 +203,8 @@ public struct ThemePalette: Equatable, Hashable, Sendable {
 
 public struct ThemeStyle: Equatable, Sendable {
     public var themeID: PackThemeID
+    public var themeKey: String
+    public var defaultChrome: ChromeStyle
     public var frameStyle: ThemeFrameStyle
     public var headerStyle: ThemeHeaderStyle
     public var headerFont: ThemeFontStyle
@@ -215,6 +217,47 @@ public struct ThemeStyle: Equatable, Sendable {
     public var scanlines: Bool
     public var monochromeAmber: Bool
     public var palette: ThemePalette
+
+    public init(
+        themeID: PackThemeID,
+        themeKey: String? = nil,
+        defaultChrome: ChromeStyle? = nil,
+        frameStyle: ThemeFrameStyle,
+        headerStyle: ThemeHeaderStyle,
+        headerFont: ThemeFontStyle,
+        bodyFont: ThemeFontStyle,
+        pillStyle: ThemePillStyle,
+        meterStyle: ThemeMeterStyle,
+        plotMark: ThemePlotMark,
+        matrixMark: ThemeMatrixMark,
+        atlasMark: ThemeAtlasMark,
+        scanlines: Bool,
+        monochromeAmber: Bool,
+        palette: ThemePalette
+    ) {
+        self.themeID = themeID
+        self.themeKey = themeKey ?? themeID.rawValue
+        self.defaultChrome = defaultChrome ?? {
+            switch themeID {
+            case .terminal, .noir, .flight: return .box
+            case .bladerunner, .spartan: return .chamfer
+            case .quake, .reactor: return .brackets
+            case .deck: return .elbow
+            }
+        }()
+        self.frameStyle = frameStyle
+        self.headerStyle = headerStyle
+        self.headerFont = headerFont
+        self.bodyFont = bodyFont
+        self.pillStyle = pillStyle
+        self.meterStyle = meterStyle
+        self.plotMark = plotMark
+        self.matrixMark = matrixMark
+        self.atlasMark = atlasMark
+        self.scanlines = scanlines
+        self.monochromeAmber = monochromeAmber
+        self.palette = palette
+    }
 
     public static let terminalDefault = PackTheme.theme(for: .terminal).style
 
@@ -261,12 +304,42 @@ public struct ThemeStyle: Equatable, Sendable {
 
 public struct PackTheme: Equatable, Sendable {
     public var id: PackThemeID
+    public var themeKey: String
     public var name: String
     public var description: String
     public var chrome: ChromeStyle
     public var cornerRadius: Double
     public var tokens: [String: String]
     public var style: ThemeStyle
+    public var isUserTheme: Bool
+    public var fileURL: URL?
+
+    public init(
+        id: PackThemeID,
+        themeKey: String? = nil,
+        name: String,
+        description: String,
+        chrome: ChromeStyle,
+        cornerRadius: Double,
+        tokens: [String: String],
+        style: ThemeStyle,
+        isUserTheme: Bool = false,
+        fileURL: URL? = nil
+    ) {
+        self.id = id
+        self.themeKey = themeKey ?? id.rawValue
+        self.name = name
+        self.description = description
+        self.chrome = chrome
+        self.cornerRadius = cornerRadius
+        self.tokens = tokens
+        var normalizedStyle = style
+        normalizedStyle.themeKey = themeKey ?? id.rawValue
+        normalizedStyle.defaultChrome = chrome
+        self.style = normalizedStyle
+        self.isUserTheme = isUserTheme
+        self.fileURL = fileURL
+    }
 
     public static var `default`: PackTheme { theme(for: .terminal) }
 
@@ -274,7 +347,7 @@ public struct PackTheme: Equatable, Sendable {
         all.first { $0.id == id } ?? all[0]
     }
 
-    private static func makePalette(_ tokens: [String: String]) -> ThemePalette {
+    static func makePalette(_ tokens: [String: String]) -> ThemePalette {
         func c(_ key: String, _ fallback: String) -> RGBA8 {
             RGBA8(hex: tokens[key] ?? fallback) ?? RGBA8(hex: fallback)!
         }

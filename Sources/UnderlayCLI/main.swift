@@ -7,12 +7,13 @@ let usage = """
 Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [--iterations N] [--json]
        underlay-cli metrics [--json]
        underlay-cli list-packs [--json]
-       underlay-cli list-themes [--json]
-       underlay-cli validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]
-       underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]
+       underlay-cli list-themes [--themes-dir PATH] [--json]
+       underlay-cli theme lint [path|id] [--all] [--strict] [--themes-dir PATH] [--json]
+       underlay-cli validate-pack <path|builtin:id> [--theme ID|PATH] [--all-aspects] [--json]
+       underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID|PATH]
        underlay-cli record <path|-> [--interval-ms N] [--count N] [--duration-s N]
-       underlay-cli replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--hitmap] [--json]
-       underlay-cli bench [--trace <trace.ndjson>] [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--iterations N] [--json]
+       underlay-cli replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID|PATH] [--mode full|compact] [--hitmap] [--json]
+       underlay-cli bench [--trace <trace.ndjson>] [--pack <path|builtin:id>] [--theme ID|PATH] [--mode full|compact] [--iterations N] [--json]
        underlay-cli agent-event --agent <kind> --state <state> [--session ID] [--worktree PATH] [--pid N] [--tool NAME] [--summary TEXT] [--ttl N] [--feeds-dir PATH] [--json]
        underlay-cli agent-event --from-claude-hook [--feeds-dir PATH] [--json]
        underlay-cli agent-event --from-codex-hook [JSON] [--feeds-dir PATH] [--json]
@@ -96,8 +97,26 @@ func findAncestorAgentProcess(expected: CodingAgentKind) -> (pid: Int32, startAb
     return nil
 }
 
+func resolveCLITheme(_ raw: String, themesDir: URL = UnderlayConfig.defaultThemesDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())) throws -> PackTheme {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let builtIn = PackThemeID.parse(trimmed) {
+        return PackTheme.theme(for: builtIn)
+    }
+    let store = ThemeStore(themesDirectory: themesDir)
+    if let user = store.theme(forKey: trimmed) {
+        return user
+    }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    let url = URL(fileURLWithPath: expanded).standardizedFileURL
+    if trimmed.contains("/") || ["json", "json5", "jsonc"].contains(url.pathExtension.lowercased()) || FileManager.default.fileExists(atPath: url.path) {
+        let data = try ThemeCompiler.loadThemeFile(at: url)
+        return try ThemeCompiler.compile(data: data, fileURL: url).get()
+    }
+    throw ThemeValidationError("Unknown theme '\(trimmed)'")
+}
+
 let commandArgs = Array(CommandLine.arguments.dropFirst())
-if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "validate-pack", "simulate", "record", "replay", "bench", "agent-event", "agent"].contains(command) {
+if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "theme", "validate-pack", "simulate", "record", "replay", "bench", "agent-event", "agent"].contains(command) {
     let options = Array(commandArgs.dropFirst()), asJSON = options.contains("--json")
     do {
         if command == "agent-event" {
@@ -536,8 +555,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 switch tok {
                 case "--pack": packTarget = val
                 case "--theme":
-                    guard let tid = PackThemeID.parse(val) else { throw PackValidationError("Invalid --theme '\(val)'") }
-                    theme = PackTheme.theme(for: tid)
+                    theme = try resolveCLITheme(val)
                 case "--mode":
                     guard let m = PackMode(rawValue: val.lowercased()) else { throw PackValidationError("Invalid --mode '\(val)'") }
                     replayMode = m
@@ -588,7 +606,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 var payload: [String: Any] = [
                     "pack": pack.id,
                     "mode": replayMode.rawValue,
-                    "theme": (theme ?? PackTheme.default).id.rawValue,
+                    "theme": (theme ?? PackTheme.default).themeKey,
                     "frameCount": result.frameCount,
                     "attention": result.finalAttention.shortKey,
                     "provenance": provenance,
@@ -620,7 +638,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 try printJSON(payload)
             } else {
                 print(String(format: "Replay %@ [%@/%@] attention=%@ frames=%d transitions=%d events=%d collapses=%d rows=%d avg=%.1fµs p95=%.1fµs",
-                             pack.id, (theme ?? PackTheme.default).id.rawValue, replayMode.rawValue,
+                             pack.id, (theme ?? PackTheme.default).themeKey, replayMode.rawValue,
                              result.finalAttention.shortKey,
                              result.frameCount, result.ruleTransitions.count, result.journalEvents.count, result.collapseTransitions,
                              result.projectedTableRows, result.avgEvalUs, result.p95EvalUs))
@@ -667,8 +685,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 case "--trace": tracePath = val
                 case "--pack": packTarget = val
                 case "--theme":
-                    guard let tid = PackThemeID.parse(val) else { throw PackValidationError("Invalid --theme '\(val)'") }
-                    theme = PackTheme.theme(for: tid)
+                    theme = try resolveCLITheme(val)
                 case "--mode":
                     guard let m = PackMode(rawValue: val.lowercased()) else { throw PackValidationError("Invalid --mode '\(val)'") }
                     benchMode = m
@@ -706,7 +723,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     try printJSON([
                         "kind": "trace-replay",
                         "pack": pack.id,
-                        "theme": (theme ?? PackTheme.default).id.rawValue,
+                        "theme": (theme ?? PackTheme.default).themeKey,
                         "mode": benchMode.rawValue,
                         "framesPerIteration": snapshots.count,
                         "iterations": iters,
@@ -716,7 +733,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     ])
                 } else {
                     print(String(format: "trace-bench %@ [%@/%@] avg %.2f µs/frame  p95 %.2f µs/frame (%d frames x %d iters)",
-                                 pack.id, (theme ?? PackTheme.default).id.rawValue, benchMode.rawValue,
+                                 pack.id, (theme ?? PackTheme.default).themeKey, benchMode.rawValue,
                                  avgFrameUs, p95FrameUs, snapshots.count, iters))
                 }
             } else {
@@ -750,9 +767,150 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
             let entries = BuiltInPacks.all.map { ["id": $0.id, "name": $0.name, "description": $0.description] }
             if asJSON { try printJSON(entries) } else { for pack in BuiltInPacks.all { print("\(pack.id)\t\(pack.name)\t\(pack.description)") } }
         } else if command == "list-themes" {
-            guard options.allSatisfy({ $0 == "--json" }) else { throw PackValidationError("Invalid list-themes arguments") }
-            let entries = PackTheme.all.map { ["id": $0.id.rawValue, "name": $0.name, "chrome": $0.chrome.rawValue, "description": $0.description] }
-            if asJSON { try printJSON(entries) } else { for t in PackTheme.all { print("\(t.id.rawValue)\t\(t.name)\t\(t.chrome.rawValue)\t\(t.description)") } }
+            var themesDir = UnderlayConfig.defaultThemesDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+            var i = 0
+            while i < options.count {
+                let tok = options[i]; i += 1
+                if tok == "--json" { continue }
+                if tok == "--themes-dir" {
+                    guard i < options.count else { throw ThemeValidationError("Missing value for --themes-dir") }
+                    themesDir = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath, isDirectory: true); i += 1
+                } else {
+                    throw ThemeValidationError("Unknown list-themes option '\(tok)'")
+                }
+            }
+            let store = ThemeStore(themesDirectory: themesDir)
+            let themes = store.allThemes()
+            let entries: [[String: Any]] = themes.map { t in
+                var entry: [String: Any] = [
+                    "id": t.themeKey,
+                    "name": t.name,
+                    "source": t.isUserTheme ? "user" : "builtin",
+                    "chrome": t.chrome.rawValue,
+                    "description": t.description,
+                ]
+                if t.isUserTheme {
+                    entry["extends"] = t.id.rawValue
+                }
+                return entry
+            }
+            if asJSON {
+                try printJSON(entries)
+            } else {
+                for t in themes {
+                    let src = t.isUserTheme ? "user" : "builtin"
+                    print("\(t.themeKey)\t\(t.name)\t\(src)\t\(t.chrome.rawValue)\t\(t.description)")
+                }
+            }
+        } else if command == "theme" {
+            guard let sub = options.first else {
+                throw ThemeValidationError("Expected theme lint [path|id] [--all] [--strict] [--themes-dir PATH] [--json]")
+            }
+            guard sub == "lint" else {
+                throw ThemeValidationError("Unknown theme subcommand '\(sub)' (expected lint)")
+            }
+            var target: String? = nil
+            var lintAll = false
+            var strict = false
+            var themesDir = UnderlayConfig.defaultThemesDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+            var i = 1
+            while i < options.count {
+                let tok = options[i]; i += 1
+                switch tok {
+                case "--json": continue
+                case "--all": lintAll = true
+                case "--strict": strict = true
+                case "--themes-dir":
+                    guard i < options.count else { throw ThemeValidationError("Missing value for --themes-dir") }
+                    themesDir = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath, isDirectory: true); i += 1
+                default:
+                    if tok.hasPrefix("--") || target != nil {
+                        throw ThemeValidationError("Expected theme lint [path|id] [--all] [--strict] [--themes-dir PATH] [--json]")
+                    }
+                    target = tok
+                }
+            }
+            let themesToLint: [PackTheme]
+            let loadErrors: [String: String]
+            if lintAll || target == nil {
+                let store = ThemeStore(themesDirectory: themesDir)
+                themesToLint = store.allThemes()
+                loadErrors = store.errorsByFile()
+            } else if let target {
+                themesToLint = [try resolveCLITheme(target, themesDir: themesDir)]
+                loadErrors = [:]
+            } else {
+                themesToLint = []
+                loadErrors = [:]
+            }
+            let reports = themesToLint.map { ThemeCompiler.lint(theme: $0) }
+            let allPassed = loadErrors.isEmpty && reports.allSatisfy { strict ? $0.passedStrict : $0.passed }
+            if asJSON {
+                var payload: [[String: Any]] = reports.map { r in
+                    [
+                        "id": r.themeKey,
+                        "name": r.themeName,
+                        "source": r.isUserTheme ? "user" : "builtin",
+                        "passed": strict ? r.passedStrict : r.passed,
+                        "errors": r.errorCount,
+                        "warnings": r.warningCount,
+                        "minInkContrast": (r.minInkContrast * 100).rounded() / 100,
+                        "minMutedContrast": (r.minMutedContrast * 100).rounded() / 100,
+                        "minSemanticContrast": (r.minSemanticContrast * 100).rounded() / 100,
+                        "issues": r.issues.map { iss in
+                            [
+                                "severity": iss.severity.rawValue,
+                                "token": iss.token,
+                                "backdrop": iss.backdrop,
+                                "ratio": (iss.ratio * 100).rounded() / 100,
+                                "minimum": (iss.minimum * 100).rounded() / 100,
+                                "message": iss.message,
+                            ]
+                        },
+                    ]
+                }
+                for file in loadErrors.keys.sorted() {
+                    if let msg = loadErrors[file] {
+                        payload.append([
+                            "id": file,
+                            "name": file,
+                            "source": "user",
+                            "passed": false,
+                            "errors": 1,
+                            "warnings": 0,
+                            "issues": [
+                                [
+                                    "severity": "error",
+                                    "token": "file",
+                                    "backdrop": "parse",
+                                    "ratio": 0,
+                                    "minimum": 0,
+                                    "message": msg,
+                                ]
+                            ],
+                        ])
+                    }
+                }
+                try printJSON(["ok": allPassed, "strict": strict, "results": payload])
+            } else {
+                for r in reports {
+                    let ok = strict ? r.passedStrict : r.passed
+                    let badge = ok ? "OK  " : "FAIL"
+                    print(String(format: "%@ %-18s ink=%.1f:1 muted=%.1f:1 sem=%.1f:1 (%d err, %d warn)",
+                                 badge, (r.themeKey as NSString).utf8String!, r.minInkContrast, r.minMutedContrast, r.minSemanticContrast,
+                                 r.errorCount, r.warningCount))
+                    for iss in r.issues {
+                        print("  [\(iss.severity.rawValue.uppercased())] \(iss.message)")
+                    }
+                }
+                for file in loadErrors.keys.sorted() {
+                    if let msg = loadErrors[file] {
+                        print("FAIL \(file) (load/compile error)")
+                        print("  [ERROR] \(msg)")
+                    }
+                }
+            }
+            exit(allPassed ? 0 : 1)
         } else if command == "simulate" {
             guard let target = options.first, !target.hasPrefix("--") else {
                 throw PackValidationError("Expected simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]")
@@ -811,8 +969,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     guard i < options.count, let m = PackMode(rawValue: options[i]) else { throw PackValidationError("Invalid --mode") }
                     simMode = m; i += 1
                 } else if tok == "--theme" {
-                    guard i < options.count, let tid = PackThemeID.parse(options[i]) else { throw PackValidationError("Invalid --theme") }
-                    simTheme = PackTheme.theme(for: tid); i += 1
+                    guard i < options.count else { throw PackValidationError("Missing value for --theme") }
+                    simTheme = try resolveCLITheme(options[i]); i += 1
                 } else if tok.contains("=") {
                     let kv = tok.split(separator: "=", maxSplits: 1)
                     guard kv.count == 2, let m = MetricID(rawValue: String(kv[0])) else { throw PackValidationError("Invalid override '\(tok)'") }
@@ -856,8 +1014,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 if tok == "--json" { continue }
                 if tok == "--all-aspects" { allAspects = true; continue }
                 if tok == "--theme" {
-                    guard idx < options.count, let tid = PackThemeID.parse(options[idx]) else { throw PackValidationError("Invalid --theme") }
-                    valTheme = PackTheme.theme(for: tid); idx += 1; continue
+                    guard idx < options.count else { throw PackValidationError("Missing value for --theme") }
+                    valTheme = try resolveCLITheme(options[idx]); idx += 1; continue
                 }
                 if tok.hasPrefix("--") || targetPath != nil {
                     throw PackValidationError("Expected validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]")

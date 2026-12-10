@@ -426,7 +426,7 @@ final class PanelChromeView {
         scale: CGFloat
     ) {
         self.frameStyle = themeStyle.frameStyle
-        self.themeDefaultChrome = PackTheme.theme(for: themeStyle.themeID).chrome
+        self.themeDefaultChrome = themeStyle.defaultChrome
         self.baseChrome = panel.chrome
         self.baseHasExplicitChrome = panel.hasExplicitChrome
         self.palette = themeStyle.palette

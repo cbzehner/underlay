@@ -18,7 +18,10 @@ public final class PackStore {
     private let lock = NSLock()
     private var builtIns: [String: PackDescriptor] = [:]
     private var userPacks: [String: PackDescriptor] = [:]
+    private var userPackSources: [String: Data] = [:]
     private var lastGoodUserPacks: [String: PackDescriptor] = [:]
+    private var lastGoodUserSources: [String: Data] = [:]
+    private var themedPackCache: [(packID: String, theme: PackTheme, pack: CompiledPack)] = []
     private var lastErrors: [String: String] = [:]
     private var source: DispatchSourceFileSystemObject?
     private var debounce: DispatchWorkItem?
@@ -44,6 +47,7 @@ public final class PackStore {
         _activeTheme = theme
         if changed {
             compileBuiltInsLocked(theme: theme)
+            themedPackCache.removeAll()
         }
         lock.unlock()
         if changed {
@@ -97,6 +101,57 @@ public final class PackStore {
         return fallbackDescriptorLocked()
     }
 
+    /// Resolves a compiled pack using an arbitrary per-display `PackTheme` (built-in or custom),
+    /// reusing the default theme cache when `theme == activeTheme` and caching alternate themes.
+    public func resolvePack(for id: String, theme: PackTheme, bootFallback: Bool = false) -> (pack: CompiledPack, isUserPack: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if theme == _activeTheme {
+            if !bootFallback {
+                if let user = userPacks[id] { return (user.pack, true) }
+                if let builtIn = builtIns[id] { return (builtIn.pack, false) }
+            }
+            let fb = fallbackDescriptorLocked()
+            return (fb.pack, fb.isUserPack)
+        }
+
+        let targetID: String
+        let isUser: Bool
+        let rawData: Data?
+        if !bootFallback, let userData = userPackSources[id], userPacks[id] != nil {
+            targetID = id
+            isUser = true
+            rawData = userData
+        } else if !bootFallback, let src = BuiltInPacks.source(id: id) {
+            targetID = id
+            isUser = false
+            rawData = Data(src.json5.utf8)
+        } else {
+            let fbID = BuiltInPacks.defaultID
+            targetID = fbID
+            isUser = false
+            rawData = BuiltInPacks.source(id: fbID).map { Data($0.json5.utf8) }
+        }
+
+        if let hit = themedPackCache.first(where: { $0.packID == targetID && $0.theme == theme }) {
+            return (hit.pack, isUser)
+        }
+        if let rawData,
+           case .success(let compiled) = PackCompiler.compile(data: rawData, theme: theme, overrideExistingTokens: !isUser) {
+            if themedPackCache.count >= 32 {
+                themedPackCache.removeFirst()
+            }
+            themedPackCache.append((packID: targetID, theme: theme, pack: compiled))
+            return (compiled, isUser)
+        }
+        let fb = fallbackDescriptorLocked()
+        return (fb.pack, fb.isUserPack)
+    }
+
+    public func fallbackPack(theme: PackTheme) -> CompiledPack {
+        resolvePack(for: BuiltInPacks.defaultID, theme: theme, bootFallback: true).pack
+    }
+
     public func lastErrorSummary() -> String? {
         lock.lock(); defer { lock.unlock() }
         guard let first = lastErrors.keys.sorted().first, let msg = lastErrors[first] else { return nil }
@@ -106,6 +161,7 @@ public final class PackStore {
     public func reloadUserPacks() {
         let themeSnapshot = activeTheme
         var discovered: [String: PackDescriptor] = [:]
+        var discoveredSources: [String: Data] = [:]
         var errors: [String: String] = [:]
         var failedPaths = Set<String>()
         let fm = FileManager.default
@@ -141,6 +197,7 @@ public final class PackStore {
                     _ = try PackCompiler.resolveLayout(pack: compiled, mode: .compact, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
                     let desc = PackDescriptor(id: compiled.id, name: compiled.name, description: compiled.description, isUserPack: true, fileURL: file, pack: compiled)
                     discovered[compiled.id] = desc
+                    discoveredSources[compiled.id] = data
                 } catch {
                     errors[label] = error.localizedDescription
                     failedPaths.insert(file.standardizedFileURL.path)
@@ -157,10 +214,16 @@ public final class PackStore {
         for (id, prev) in lastGoodUserPacks where discovered[id] == nil {
             if let file = prev.fileURL, failedPaths.contains(file.standardizedFileURL.path) {
                 discovered[id] = prev
+                if let prevData = lastGoodUserSources[id] {
+                    discoveredSources[id] = prevData
+                }
             }
         }
         userPacks = discovered
+        userPackSources = discoveredSources
         lastGoodUserPacks = discovered
+        lastGoodUserSources = discoveredSources
+        themedPackCache.removeAll()
         lastErrors = errors
         lock.unlock()
     }

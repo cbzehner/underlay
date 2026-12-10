@@ -72,7 +72,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     }
 
     private struct HeaderButtonHit {
-        enum Kind { case rewindBack, live, rewindForward, close }
+        enum Kind { case rewindBack, live, rewindForward, gridToggle, close }
         let rect: CGRect // in panel content view coordinates (bottom-left origin)
         let kind: Kind
     }
@@ -84,7 +84,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         let scale: CGFloat
         let packID: String
         let mode: PackMode
-        let themeID: PackThemeID
+        let themeStyle: ThemeStyle
         let hiddenPanels: Set<String>
     }
 
@@ -99,6 +99,9 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     private var footerSlot: SurfaceSlot?
     private var rewindDimLayer: CALayer?
     private var rewindCardSlot: SurfaceSlot?
+    private var debugOverlaySlot: SurfaceSlot?
+    private var debugOverlayFallbackLayers: [CALayer] = []
+    private var showLayoutDebug = false
 
     private var surfaceController: DisplaySurfaceController?
     private var canvasKey: CanvasKey?
@@ -141,6 +144,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         let chromeBytes = (headerSlot?.retainedRasterBytes ?? 0)
             + (footerSlot?.retainedRasterBytes ?? 0)
             + (rewindCardSlot?.retainedRasterBytes ?? 0)
+            + (debugOverlaySlot?.retainedRasterBytes ?? 0)
         return canvasBytes + chromeBytes
     }
 
@@ -150,8 +154,8 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     var onCanvasChanged: (() -> Void)?
     /// Called to execute a closed zero-TCC action. Returns a brief status toast string (or nil).
     var onExecuteAction: ((PeekAction) -> String?)?
-    /// Resolves which compiled pack & preferred mode to render for a given screen.
-    var resolvePackForScreen: ((NSScreen) -> (CompiledPack, PackMode))?
+    /// Resolves which compiled pack, preferred mode, and themed fallback pack to render for a given screen.
+    var resolvePackForScreen: ((NSScreen) -> (CompiledPack, PackMode, CompiledPack))?
     /// Returns the aggregate resource estimate currently used by desktop surfaces.
     var aggregateDesktopBudget: (() -> ResourceEstimate)?
 
@@ -234,6 +238,8 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         headerSlot = nil
         footerSlot = nil
         rewindCardSlot = nil
+        clearLayoutDebugOverlay()
+        showLayoutDebug = false
         panel = nil
         contentView = nil
         hostLayer = nil
@@ -317,6 +323,8 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         hoveredTargetID = nil
         rewindCursor = .live
         presentingDisplayID = nil
+        showLayoutDebug = false
+        clearLayoutDebugOverlay()
         let wasVisible = panel?.isVisible ?? false
         if let panel {
             CATransaction.begin()
@@ -362,13 +370,13 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         )
 
         let scale = screen.backingScaleFactor
-        let (pack, preferredMode): (CompiledPack, PackMode)
+        let (pack, preferredMode, themedFallbackPack): (CompiledPack, PackMode, CompiledPack)
         if let resolved = resolvePackForScreen?(screen) {
-            (pack, preferredMode) = resolved
+            (pack, preferredMode, themedFallbackPack) = resolved
         } else {
             let fallbackPack = (try? PackCompiler.compileTarget("builtin:\(BuiltInPacks.defaultID)", theme: .default))
                 ?? PackStore(packsDirectory: FileManager.default.temporaryDirectory, sentinelDirectory: FileManager.default.temporaryDirectory).fallbackPack
-            (pack, preferredMode) = (fallbackPack, .compact)
+            (pack, preferredMode, themedFallbackPack) = (fallbackPack, .compact, fallbackPack)
         }
         activeThemeStyle = pack.themeStyle
         activePackName = pack.name
@@ -438,7 +446,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             scale: scale,
             packID: pack.id,
             mode: desiredMode,
-            themeID: pack.themeStyle.themeID,
+            themeStyle: pack.themeStyle,
             hiddenPanels: resolvedHidden
         )
 
@@ -459,6 +467,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         headerSlot = nil
         footerSlot = nil
         rewindCardSlot = nil
+        clearLayoutDebugOverlay()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hostLayer.frame = CGRect(origin: .zero, size: panelFrame.size)
@@ -501,8 +510,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             chosen = tryResolve(pack, mode: .compact)
         }
         if chosen == nil {
-            let fallbackPack = (try? PackCompiler.compileTarget("builtin:\(BuiltInPacks.defaultID)", theme: PackTheme.theme(for: pack.themeStyle.themeID))) ?? pack
-            chosen = tryResolve(fallbackPack, mode: .compact)
+            chosen = tryResolve(themedFallbackPack, mode: .compact)
         }
 
         let cContainer = CALayer()
@@ -652,8 +660,137 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         }
 
         updateSelectionLayers()
+        drawLayoutDebugOverlay()
         drawRewindOverlay()
         drawHeaderAndFooter()
+    }
+
+    private func clearLayoutDebugOverlay() {
+        debugOverlaySlot?.layer.removeFromSuperlayer()
+        debugOverlaySlot = nil
+        for layer in debugOverlayFallbackLayers {
+            layer.removeFromSuperlayer()
+        }
+        debugOverlayFallbackLayers.removeAll()
+    }
+
+    private func drawLayoutDebugOverlay() {
+        guard showLayoutDebug,
+              rewindCursor.isLive,
+              let surfaceController,
+              let hostLayer,
+              canvasSize.width > 0,
+              canvasSize.height > 0 else {
+            clearLayoutDebugOverlay()
+            return
+        }
+
+        let plan = surfaceController.plan
+        let wb = plan.windowBounds
+        let pal = activeThemeStyle.palette
+        let frame = CGRect(origin: canvasOrigin, size: canvasSize)
+        // Use 1.5x max scale for the on-demand wireframe overlay so its raster footprint stays small.
+        let overlayScale = min(canvasBackingScale, 1.5)
+        let pw = max(1, Int((frame.width * overlayScale).rounded()))
+        let ph = max(1, Int((frame.height * overlayScale).rounded()))
+        let rowStride = (pw * 4 + 63) & ~63
+        let neededBytes = rowStride * ph * 2
+        let currentUsed = (aggregateDesktopBudget?() ?? ResourceEstimate())
+            .adding(ResourceEstimate(expandedLayers: 0, ownedRasterBytes: retainedRasterBytes - (debugOverlaySlot?.retainedRasterBytes ?? 0)))
+        let fitsBudget = !PackCompiler.exceedsAggregateBudget(currentUsed.adding(ResourceEstimate(expandedLayers: 1, ownedRasterBytes: neededBytes)))
+
+        if fitsBudget {
+            if !debugOverlayFallbackLayers.isEmpty {
+                debugOverlayFallbackLayers.forEach { $0.removeFromSuperlayer() }
+                debugOverlayFallbackLayers.removeAll()
+            }
+            if debugOverlaySlot == nil || debugOverlaySlot?.width != pw || debugOverlaySlot?.height != ph {
+                debugOverlaySlot?.layer.removeFromSuperlayer()
+                if let slot = SurfaceSlot(frame: frame, pixelWidth: pw, pixelHeight: ph, scale: overlayScale) {
+                    if let rewindDimLayer {
+                        hostLayer.insertSublayer(slot.layer, below: rewindDimLayer)
+                    } else {
+                        hostLayer.addSublayer(slot.layer)
+                    }
+                    debugOverlaySlot = slot
+                }
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                debugOverlaySlot?.layer.frame = frame
+                CATransaction.commit()
+            }
+            guard let slot = debugOverlaySlot else { return }
+            let s = slot.scale
+            let atlas = GlyphAtlasCache.shared.atlas(size: 10.0, scale: s, fontStyle: .sfMono, bold: true)
+            let outlineColor = pal.sky
+            let insetColor = RGBA8(r: pal.warn.r, g: pal.warn.g, b: pal.warn.b, a: 150)
+            let tagBg = RGBA8(r: 8, g: 10, b: 14, a: 225)
+            slot.drawAndPresent { ptr, bpr in
+                let w = slot.width, h = slot.height
+                let thick = max(1, Int((1.25 * s).rounded()))
+                for placed in plan.panels {
+                    // Translate panel rect from visibleRect coordinates into canvas-local coordinates.
+                    let localX = placed.rect.x - wb.x
+                    let localY = placed.rect.y - wb.y
+                    let r = PackRect(x: localX, y: localY, width: placed.rect.width, height: placed.rect.height)
+                    let px = Int((r.x * Double(s)).rounded())
+                    let py = Int((r.y * Double(s)).rounded())
+                    let rw = max(2, Int((r.width * Double(s)).rounded()))
+                    let rh = max(2, Int((r.height * Double(s)).rounded()))
+                    Self.fillRect(ptr, bpr: bpr, bufW: w, bufH: h, x: px, y: py, w: rw, h: rh, color: RGBA8(r: outlineColor.r, g: outlineColor.g, b: outlineColor.b, a: 18))
+                    Self.strokeBorder(ptr, bpr: bpr, bufW: w, bufH: h, x: px, y: py, w: rw, h: rh, thickness: thick, color: RGBA8(r: outlineColor.r, g: outlineColor.g, b: outlineColor.b, a: 225))
+
+                    let ci = placed.chromeLayout.contentInsets
+                    let ix = px + Int((ci.left * Double(s)).rounded())
+                    let iy = py + Int((ci.top * Double(s)).rounded())
+                    let iw = max(0, rw - Int(((ci.left + ci.right) * Double(s)).rounded()))
+                    let ih = max(0, rh - Int(((ci.top + ci.bottom) * Double(s)).rounded()))
+                    if iw > 4 && ih > 4 {
+                        Self.strokeBorder(ptr, bpr: bpr, bufW: w, bufH: h, x: ix, y: iy, w: iw, h: ih, thickness: 1, color: insetColor)
+                    }
+
+                    let kib = max(0, (placed.rasterBytes + 512) / 1024)
+                    let label = "\(placed.panel.id) · \(Int(r.width.rounded()))x\(Int(r.height.rounded()))pt · \(placed.widgets.count)w · \(kib)K"
+                    let pad = Int((4 * s).rounded())
+                    let maxChars = max(6, (rw - pad * 3) / max(1, atlas.cellW))
+                    let clipped = Self.clip(label, to: maxChars)
+                    let lw = min(rw - 2, atlas.measureWidth(clipped) + pad * 2)
+                    let lh = min(rh - 2, atlas.cellH + pad)
+                    Self.fillRect(ptr, bpr: bpr, bufW: w, bufH: h, x: px + 1, y: py + 1, w: lw, h: lh, color: tagBg)
+                    atlas.drawText(clipped, x: px + 1 + pad, y: py + 1 + max(0, (lh - atlas.cellH) / 2), color: outlineColor, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
+                }
+            }
+        } else {
+            // Budget tight: fall back to zero-IOSurface CALayer cell outlines.
+            debugOverlaySlot?.layer.removeFromSuperlayer()
+            debugOverlaySlot = nil
+            debugOverlayFallbackLayers.forEach { $0.removeFromSuperlayer() }
+            debugOverlayFallbackLayers.removeAll()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for placed in plan.panels {
+                let localRect = PackRect(
+                    x: placed.rect.x - wb.x,
+                    y: placed.rect.y - wb.y,
+                    width: placed.rect.width,
+                    height: placed.rect.height
+                )
+                let layer = CALayer()
+                layer.frame = viewRect(forCanvasRect: localRect)
+                layer.borderColor = Self.cgColor(RGBA8(r: pal.sky.r, g: pal.sky.g, b: pal.sky.b, a: 220))
+                layer.borderWidth = 1.5
+                layer.backgroundColor = Self.cgColor(RGBA8(r: pal.sky.r, g: pal.sky.g, b: pal.sky.b, a: 16))
+                layer.actions = Self.noActions
+                if let rewindDimLayer {
+                    hostLayer.insertSublayer(layer, below: rewindDimLayer)
+                } else {
+                    hostLayer.addSublayer(layer)
+                }
+                debugOverlayFallbackLayers.append(layer)
+            }
+            CATransaction.commit()
+        }
     }
 
     private func selectedTarget() -> PeekTarget? {
@@ -819,7 +956,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         let modeTag = gesture.mode == .glancing ? "GLANCE" : "PEEK"
         let modeHint = gesture.mode == .glancing
             ? "hold to preview · tap to lock"
-            : "↑↓ select · ↵ run · [ ] rewind · Esc close"
+            : "↑↓ select · ↵ run · [ ] rewind · G grid · Esc close"
         let titleLeft = "\(modeTag) · \(activePackName.uppercased())"
 
         let eventCount = lastJournalEvents.count
@@ -871,6 +1008,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
 
             if self.gesture.mode == .latched {
                 addRightButton("ESC", kind: .close, accent: pal.muted, filled: false)
+                addRightButton("GRID", kind: .gridToggle, accent: self.showLayoutDebug ? pal.sky : pal.muted, filled: self.showLayoutDebug)
             }
             if eventCount > 0 {
                 addRightButton("]", kind: .rewindForward, accent: self.rewindCursor.isLive ? pal.muted : pal.ok, filled: false)
@@ -919,6 +1057,16 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
                 evActions.append(.copy(label: "Copy PID \(pid)", text: "\(pid)"))
             }
             actions = evActions
+        } else if showLayoutDebug, let sc = surfaceController {
+            let plan = sc.plan
+            primaryLine = "GRID DEBUG · \(sc.pack.id):\(sc.mode.rawValue) · theme \(sc.pack.themeStyle.themeKey)"
+            let rasterMB = Double(plan.resources.ownedRasterBytes) / 1_048_576.0
+            secondaryLine = toastMessage ?? String(
+                format: "%d panels · %d layers · %.2f MiB canvas raster · press G to hide",
+                plan.panels.count, plan.resources.expandedLayers, rasterMB
+            )
+            secondaryColor = pal.sky
+            actions = []
         } else if let target = selectedTarget() {
             primaryLine = target.title
             if let toast = toastMessage {
@@ -1021,13 +1169,17 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             switch btn.kind {
             case .rewindBack:
                 rewindCursor = rewindCursor.stepBackward(in: lastJournalEvents)
-                updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
             case .rewindForward:
                 rewindCursor = rewindCursor.stepForward(in: lastJournalEvents)
-                updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
             case .live:
                 rewindCursor = .live
-                updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
+            case .gridToggle:
+                guard rewindCursor.isLive else { return }
+                showLayoutDebug.toggle()
+                drawLayoutDebugOverlay(); drawHeaderAndFooter()
             case .close:
                 dismiss()
             }
@@ -1058,7 +1210,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         case 53: // Escape
             if !rewindCursor.isLive {
                 rewindCursor = .live
-                updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
             } else {
                 dismiss()
             }
@@ -1088,16 +1240,22 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         switch chars {
         case "[":
             rewindCursor = rewindCursor.stepBackward(in: lastJournalEvents)
-            updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+            updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
             return true
         case "]":
             rewindCursor = rewindCursor.stepForward(in: lastJournalEvents)
-            updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+            updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
+            return true
+        case "g":
+            if rewindCursor.isLive {
+                showLayoutDebug.toggle()
+                drawLayoutDebugOverlay(); drawHeaderAndFooter()
+            }
             return true
         case "l":
             if !rewindCursor.isLive {
                 rewindCursor = .live
-                updateSelectionLayers(); drawRewindOverlay(); drawHeaderAndFooter()
+                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
             }
             return true
         case "1", "2", "3", "4", "5":

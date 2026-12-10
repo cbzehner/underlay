@@ -919,6 +919,7 @@ public struct PlacedPanel: Equatable, Sendable {
     public var rect: PackRect
     public var widgets: [PlacedWidget]
     public var chromeLayout: ResolvedPanelChrome = ResolvedPanelChrome()
+    public var rasterBytes: Int = 0
 }
 
 public struct ResourceEstimate: Equatable, Sendable {

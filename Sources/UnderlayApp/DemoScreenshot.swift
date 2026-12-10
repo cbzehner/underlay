@@ -6,7 +6,7 @@ import UnderlayRuntime
 enum DemoScreenshot {
     static func render(
         packID: String,
-        themeID: PackThemeID,
+        theme: PackTheme,
         mode: PackMode,
         aiQuotasDisplay: AIQuotasDisplayMode,
         replayTraceURL: URL? = nil,
@@ -15,7 +15,6 @@ enum DemoScreenshot {
         guard let source = BuiltInPacks.source(id: packID) else {
             throw PackValidationError("Unknown built-in view '\(packID)'")
         }
-        let theme = PackTheme.theme(for: themeID)
         let pack = try PackCompiler.compile(data: Data(source.json5.utf8), theme: theme).get()
         guard let screen = NSScreen.main ?? NSScreen.screens.first else {
             throw PackValidationError("No display available for screenshot rendering")

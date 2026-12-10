@@ -9,13 +9,13 @@ import UnderlayRuntime
 struct CLIOptions {
     var configURL = UnderlayConfig.defaultConfigURL()
     var assignmentOverride: DisplayAssignment?
-    var themeOverride: PackThemeID?
+    var themeOverride: ThemeSpec?
     var demoScreenshotPath: String?
     var replayTracePath: String?
     var duration: Double?
     var json = false
     static let help = """
-    Usage: Underlay [--config PATH] [--pack ID] [--theme ID] [--mode full|compact] [--layout off|horizon|canvas] [--replay TRACE] [--duration-s SECONDS] [--demo-screenshot PATH] [--json] [--help]
+    Usage: Underlay [--config PATH] [--pack ID] [--theme ID|light:X,dark:Y] [--mode full|compact] [--layout off|horizon|canvas] [--replay TRACE] [--duration-s SECONDS] [--demo-screenshot PATH] [--json] [--help]
     """
     init(arguments: [String]) {
         var packID: String?
@@ -36,7 +36,7 @@ struct CLIOptions {
                     assignmentOverride = parsed
                 case "--pack": packID = value.lowercased()
                 case "--theme":
-                    guard let parsed = PackThemeID.parse(value) else { fputs("Invalid theme\n", stderr); exit(2) }
+                    guard let parsed = ThemeSpec.parse(value) else { fputs("Invalid theme\n", stderr); exit(2) }
                     themeOverride = parsed
                 case "--mode":
                     guard let parsed = PackMode(rawValue: value.lowercased()) else { fputs("Invalid mode\n", stderr); exit(2) }
@@ -66,11 +66,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let configURL: URL
     var config: UnderlayConfig
     var assignmentOverride: DisplayAssignment?
-    var themeOverride: PackThemeID?
+    var themeOverride: ThemeSpec?
     var state = RuntimeState()
     let tickQueue = DispatchQueue(label: "com.cbzehner.underlay.tick", qos: .utility)
     let engine: TelemetryEngine
     let packStore: PackStore
+    let themeStore: ThemeStore
+    private var appearanceObservation: NSKeyValueObservation?
+    private var lastDarkAppearance = true
     var watcher: ConfigDirectoryWatcher?
     var controllers: [DisplaySurfaceController] = []
     var renderedDisplayIDs: Set<CGDirectDisplayID> = []
@@ -85,8 +88,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastFrame: RenderFrame?
     var ignoredRunaways: Set<ProcessKey> = []
     var lastStatusAttention: AttentionLevel = .nominal
-    private var packEvaluators: [String: RuleEvaluator] = [:]
-    private var lastEvaluatedByPack: [String: EvaluatedRules] = [:]
+    private struct PackEvalKey: Hashable {
+        let packID: String
+        let themeKey: String
+        init(_ pack: CompiledPack) {
+            self.packID = pack.id
+            self.themeKey = pack.themeStyle.themeKey
+        }
+    }
+    private var packEvaluators: [PackEvalKey: RuleEvaluator] = [:]
+    private var lastEvaluatedByPack: [PackEvalKey: EvaluatedRules] = [:]
     private var eventJournal = EventJournal(capacity: EventJournal.defaultCapacity)
     private var currentAssessment = AttentionAssessment()
     private var pauseStartedMonotonicNs: UInt64?
@@ -149,7 +160,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.themeOverride = options.themeOverride
         let loaded = UnderlayConfig.load(from: options.configURL)
         self.config = loaded
-        let initialTheme = PackTheme.theme(for: options.themeOverride ?? loaded.theme)
+        let themesDir = UnderlayConfig.defaultThemesDirectoryURL(configURL: options.configURL)
+        let tStore = ThemeStore(themesDirectory: themesDir)
+        self.themeStore = tStore
+        let darkNow = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        self.lastDarkAppearance = darkNow
+        let initialThemeKey = (options.themeOverride ?? loaded.themeSpec).resolve(isDarkAppearance: darkNow)
+        let initialTheme = tStore.resolveTheme(forKey: initialThemeKey)
         let packsDir = UnderlayConfig.defaultPacksDirectoryURL(configURL: options.configURL)
         let store = PackStore(packsDirectory: packsDir, sentinelDirectory: options.configURL.deletingLastPathComponent(), theme: initialTheme)
         self.packStore = store
@@ -196,6 +213,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(self, selector: #selector(locked), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(unlocked), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        distributed.addObserver(self, selector: #selector(systemAppearanceChanged), name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+        lastDarkAppearance = isDarkAppearance
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in self?.handleAppearanceChange() }
+        }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(powerModeChanged), name: .NSProcessInfoPowerStateDidChange, object: nil)
         center.addObserver(self, selector: #selector(thermalStateChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
@@ -214,7 +236,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     || next.externalAssignment != self.config.externalAssignment
                     || next.displayAssignments != self.config.displayAssignments
                     || next.hideInScreenCapture != self.config.hideInScreenCapture
-                    || next.theme != self.config.theme
+                    || next.themeSpec != self.config.themeSpec
+                    || next.builtInTheme != self.config.builtInTheme
+                    || next.externalTheme != self.config.externalTheme
+                    || next.displayThemes != self.config.displayThemes
                 let needsRepaint = next.aiQuotasDisplay != self.config.aiQuotasDisplay
                     || next.quietMode != self.config.quietMode
                 let hotkeyChanged = next.peekHotkey != self.config.peekHotkey
@@ -226,7 +251,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if captureChanged {
                     self.peekController.hideInScreenCapture = next.hideInScreenCapture
                 }
-                let targetTheme = PackTheme.theme(for: self.themeOverride ?? next.theme)
+                let targetTheme = self.defaultResolvedTheme()
                 if self.packStore.activeTheme != targetTheme {
                     self.packStore.setTheme(targetTheme)
                 }
@@ -244,6 +269,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 self?.rebuildDisplays()
                 self?.peekController.invalidateCanvas()
+            }
+        }
+        themeStore.startWatching { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.packStore.setTheme(self.defaultResolvedTheme())
+                self.rebuildDisplays()
+                self.peekController.invalidateCanvas()
             }
         }
         rebuildDisplays()
@@ -268,7 +301,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         writeShutdownFeedDemand()
         hotkeyMonitor.unregister()
         peekController.teardown()
-        watcher?.stop(); packStore.stopWatching()
+        appearanceObservation?.invalidate(); appearanceObservation = nil
+        watcher?.stop(); packStore.stopWatching(); themeStore.stopWatching()
         packStore.clearLoadingSentinel()
         if let powerSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSource, .defaultMode)
@@ -280,14 +314,54 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controllers.forEach { $0.teardown() }
     }
 
+    private var isDarkAppearance: Bool {
+        NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private func defaultResolvedTheme() -> PackTheme {
+        let key = (themeOverride ?? config.themeSpec).resolve(isDarkAppearance: isDarkAppearance)
+        return themeStore.resolveTheme(forKey: key)
+    }
+
+    private func resolvedTheme(for identity: DisplayIdentity?) -> PackTheme {
+        let dark = isDarkAppearance
+        if let override = themeOverride {
+            return themeStore.resolveTheme(forKey: override.resolve(isDarkAppearance: dark))
+        }
+        let key = config.resolveThemeKey(
+            displayUUID: identity?.uuid,
+            isBuiltIn: identity?.isBuiltIn ?? true,
+            isDarkAppearance: dark
+        )
+        return themeStore.resolveTheme(forKey: key)
+    }
+
+    @objc private func systemAppearanceChanged() {
+        DispatchQueue.main.async { [weak self] in self?.handleAppearanceChange() }
+    }
+
+    private func handleAppearanceChange() {
+        let dark = isDarkAppearance
+        guard dark != lastDarkAppearance else { return }
+        lastDarkAppearance = dark
+        guard (themeOverride?.isAdaptive == true) || config.hasAnyAdaptiveTheme else { return }
+        let targetDefault = defaultResolvedTheme()
+        if packStore.activeTheme != targetDefault {
+            packStore.setTheme(targetDefault)
+        }
+        rebuildDisplays()
+        peekController.invalidateCanvas()
+    }
+
     private var effectiveQuietMode: Bool {
         config.quietMode && !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     }
 
-    private func evaluator(for packID: String) -> RuleEvaluator {
-        if let existing = packEvaluators[packID] { return existing }
+    private func evaluator(for pack: CompiledPack) -> RuleEvaluator {
+        let key = PackEvalKey(pack)
+        if let existing = packEvaluators[key] { return existing }
         let created = RuleEvaluator()
-        packEvaluators[packID] = created
+        packEvaluators[key] = created
         return created
     }
 
@@ -297,22 +371,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else {
                 let fallback = (try? PackCompiler.compileTarget("builtin:\(BuiltInPacks.defaultID)", theme: .default))
                     ?? PackStore(packsDirectory: FileManager.default.temporaryDirectory, sentinelDirectory: FileManager.default.temporaryDirectory).fallbackPack
-                return (fallback, .compact)
+                return (fallback, .compact, fallback)
             }
             if let identity = DisplayIdentity(screen: screen) {
+                let displayTheme = self.resolvedTheme(for: identity)
+                let fallback = self.packStore.fallbackPack(theme: displayTheme)
                 if let matched = self.controllers.first(where: { $0.identity.displayID == identity.displayID }) {
-                    return (matched.pack, matched.mode)
+                    return (matched.pack, matched.mode, fallback)
                 }
                 let assignment = self.assignmentOverride ?? self.config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
                 if case .pack(let packID, let mode) = assignment {
-                    let resolved = self.packStore.resolveDescriptor(for: packID, bootFallback: self.bootFallbackTriggered).pack
-                    return (resolved, mode)
+                    let resolved = self.packStore.resolvePack(for: packID, theme: displayTheme, bootFallback: self.bootFallbackTriggered).pack
+                    return (resolved, mode, fallback)
                 }
+                // Display assigned `.off`: mirror an active display's pack & mode with this screen's theme.
+                if let first = self.controllers.first {
+                    let mirrored = self.packStore.resolvePack(for: first.pack.id, theme: displayTheme, bootFallback: self.bootFallbackTriggered).pack
+                    return (mirrored, first.mode, fallback)
+                }
+                return (fallback, .compact, fallback)
             }
+            let fallback = self.packStore.fallbackPack(theme: self.defaultResolvedTheme())
             if let first = self.controllers.first {
-                return (first.pack, first.mode)
+                return (first.pack, first.mode, fallback)
             }
-            return (self.packStore.fallbackPack, .compact)
+            return (fallback, .compact, fallback)
         }
         peekController.aggregateDesktopBudget = { [weak self] in
             guard let self else { return ResourceEstimate() }
@@ -345,7 +428,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func pushUpdateToPeek(frame: RenderFrame?) {
         guard peekController.isVisible else { return }
         let eval: EvaluatedRules
-        if let packID = peekController.activePack?.id, let found = lastEvaluatedByPack[packID] {
+        if let pack = peekController.activePack, let found = lastEvaluatedByPack[PackEvalKey(pack)] {
             eval = found
         } else {
             eval = EvaluatedRules()
@@ -802,7 +885,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reschedule()
         if !state.allSurfacesOccluded, let frame = lastFrame,
            let controller = controllers.first(where: { $0.window === window && !$0.isOccluded }) {
-            let evaluated = lastEvaluatedByPack[controller.pack.id]
+            let evaluated = lastEvaluatedByPack[PackEvalKey(controller.pack)]
             record(controller.render(frame: frame, evaluated: evaluated, quietMode: effectiveQuietMode, force: true), for: controller)
         }
     }
@@ -927,7 +1010,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastFrame = updated
         let quiet = effectiveQuietMode
         for ctrl in controllers where !ctrl.isOccluded {
-            let evaluated = lastEvaluatedByPack[ctrl.pack.id]
+            let evaluated = lastEvaluatedByPack[PackEvalKey(ctrl.pack)]
             record(ctrl.render(frame: updated, evaluated: evaluated, quietMode: quiet, force: true), for: ctrl)
         }
         pushUpdateToPeek(frame: updated)
@@ -1003,17 +1086,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let identity = DisplayIdentity(screen: screen) else { continue }
                 let assignment = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
                 guard case .pack(let packID, let mode) = assignment else { continue }
-                let desc = bootFallbackTriggered ? nil : packStore.pack(id: packID)
-                let resolvedPack: CompiledPack
-                if let desc {
-                    if desc.isUserPack {
-                        packStore.markLoadingUserPack()
-                        loadedAnyUserPack = true
-                    }
-                    resolvedPack = desc.pack
-                } else {
-                    resolvedPack = packStore.fallbackPack
+                let displayTheme = resolvedTheme(for: identity)
+                let displayFallback = packStore.fallbackPack(theme: displayTheme)
+                let resolvedEntry = packStore.resolvePack(for: packID, theme: displayTheme, bootFallback: bootFallbackTriggered)
+                if resolvedEntry.isUserPack {
+                    packStore.markLoadingUserPack()
+                    loadedAnyUserPack = true
                 }
+                let resolvedPack = resolvedEntry.pack
                 func buildIfFits(_ pack: CompiledPack, _ requestedMode: PackMode) -> Result<DisplaySurfaceController, DisplaySurfaceController.InitFailure> {
                     let prevHidden = priorHiddenByController[ControllerKey(displayID: identity.displayID, packID: pack.id, mode: requestedMode)] ?? []
                     let hidden = lastFrame?.hiddenPanels(for: pack, preserving: prevHidden) ?? prevHidden
@@ -1021,7 +1101,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case .failure(let reason):
                         return .failure(reason)
                     case .success(let plan):
-                        let eval = self.evaluator(for: pack.id)
+                        let eval = self.evaluator(for: pack)
                         if let ctrl = DisplaySurfaceController(screen: screen, pack: pack, mode: requestedMode, hideInScreenCapture: config.hideInScreenCapture, plan: plan, hiddenPanels: hidden, evaluator: eval) {
                             return .success(ctrl)
                         }
@@ -1038,7 +1118,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         NSLog("Underlay downgraded display %@ to compact mode to stay within aggregate multi-display raster budget", identity.name)
                         aggregate = aggregate.adding(compact.plan.resources)
                         controllers.append(compact)
-                    } else if case .success(let fallbackCompact) = buildIfFits(packStore.fallbackPack, .compact) {
+                    } else if case .success(let fallbackCompact) = buildIfFits(displayFallback, .compact) {
                         budgetDowngradedDisplays += 1
                         NSLog("Underlay downgraded display %@ to fallback compact mode to stay within aggregate multi-display raster budget", identity.name)
                         aggregate = aggregate.adding(fallbackCompact.plan.resources)
@@ -1048,10 +1128,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         NSLog("Underlay skipped display %@ because aggregate multi-display raster budget is exhausted", identity.name)
                     }
                 case .failure(.invalidLayout):
-                    if case .success(let fallback) = buildIfFits(packStore.fallbackPack, mode) {
+                    if case .success(let fallback) = buildIfFits(displayFallback, mode) {
                         aggregate = aggregate.adding(fallback.plan.resources)
                         controllers.append(fallback)
-                    } else if mode == .full, case .success(let fallbackCompact) = buildIfFits(packStore.fallbackPack, .compact) {
+                    } else if mode == .full, case .success(let fallbackCompact) = buildIfFits(displayFallback, .compact) {
                         budgetDowngradedDisplays += 1
                         aggregate = aggregate.adding(fallbackCompact.plan.resources)
                         controllers.append(fallbackCompact)
@@ -1063,18 +1143,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.hasActiveDisplays = !controllers.isEmpty
         state.allSurfacesOccluded = !controllers.isEmpty && controllers.allSatisfy(\.isOccluded)
         updateActiveCapabilities()
-        var activePackIDs = Set(controllers.map(\.pack.id))
-        if peekController.isVisible, let peekPackID = peekController.activePack?.id {
-            activePackIDs.insert(peekPackID)
+        var activeEvalKeys = Set(controllers.map { PackEvalKey($0.pack) })
+        if peekController.isVisible, let peekPack = peekController.activePack {
+            activeEvalKeys.insert(PackEvalKey(peekPack))
         }
-        packEvaluators = packEvaluators.filter { activePackIDs.contains($0.key) }
-        lastEvaluatedByPack = lastEvaluatedByPack.filter { activePackIDs.contains($0.key) }
+        packEvaluators = packEvaluators.filter { activeEvalKeys.contains($0.key) }
+        lastEvaluatedByPack = lastEvaluatedByPack.filter { activeEvalKeys.contains($0.key) }
         if let existing = lastFrame {
             let frame = frameWithIgnored(existing)
             lastFrame = frame
             let quiet = effectiveQuietMode
             for controller in controllers {
-                let evaluated = lastEvaluatedByPack[controller.pack.id]
+                let evaluated = lastEvaluatedByPack[PackEvalKey(controller.pack)]
                 record(controller.render(frame: frame, evaluated: evaluated, quietMode: quiet, force: true), for: controller)
             }
             pushUpdateToPeek(frame: frame)
@@ -1116,7 +1196,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let isLongPauseResume = (resumeInfo != nil)
 
-        var seenPacks = Set<String>()
+        var seenEvalKeys = Set<PackEvalKey>()
+        var seenProvenancePackIDs = Set<String>()
         var combinedProvenance: [RuleProvenance] = []
         var combinedPanelAttention: [String: AttentionLevel] = [:]
         var combinedGlobal = RuleOverride()
@@ -1129,11 +1210,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         for pack in packsToEvaluate {
-            let pid = pack.id
-            guard seenPacks.insert(pid).inserted else { continue }
-            // Advance the persistent pack evaluator while keeping unsampled-domain rule states
-            // intact when `observedGroups` is restricted (e.g. partial occluded Sentinel probes).
-            let eval = evaluator(for: pid).evaluate(
+            let evalKey = PackEvalKey(pack)
+            guard seenEvalKeys.insert(evalKey).inserted else { continue }
+            // Advance each (packID, themeKey) evaluator independently so per-display themed
+            // RuleOverride colors never bleed across displays running the same pack ID.
+            let eval = evaluator(for: pack).evaluate(
                 rules: pack.rules,
                 sampleMonotonicNs: frame.snapshot.monotonicNs,
                 wallUnixSeconds: frame.snapshot.wallUnixSeconds,
@@ -1141,8 +1222,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 expireHolds: shouldExpireHolds,
                 observedGroups: observedGroups
             ) { frame.resolveMetric($0) }
-            lastEvaluatedByPack[pid] = eval
-            combinedProvenance.append(contentsOf: eval.provenance)
+            lastEvaluatedByPack[evalKey] = eval
+            if seenProvenancePackIDs.insert(pack.id).inserted {
+                combinedProvenance.append(contentsOf: eval.provenance)
+            }
             for (panelID, level) in eval.panelAttention {
                 combinedPanelAttention[panelID] = max(combinedPanelAttention[panelID] ?? .nominal, level)
             }
@@ -1317,7 +1400,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let quiet = self.effectiveQuietMode
             for controller in self.controllers where !controller.isOccluded {
-                let evaluated = self.lastEvaluatedByPack[controller.pack.id]
+                let evaluated = self.lastEvaluatedByPack[PackEvalKey(controller.pack)]
                 self.record(controller.render(frame: frame, evaluated: evaluated, quietMode: quiet), for: controller)
             }
             self.pushUpdateToPeek(frame: frame)
@@ -1452,6 +1535,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(peekTitle, #selector(togglePeekHUD), toolTip: peekTip)
         if let err = packStore.lastErrorSummary() {
             add("⚠ Pack Error: \(err.prefix(64))", nil)
+        }
+        if let themeErr = themeStore.lastErrorSummary() {
+            add("⚠ Theme Error: \(themeErr.prefix(64))", nil)
         }
         if bootFallbackTriggered {
             add("Recovered to built-in Workstation after unclean exit", nil)
@@ -1630,17 +1716,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
-        let activeThemeID = themeOverride ?? config.theme
-        let activeTheme = PackTheme.theme(for: activeThemeID)
-        let themeItem = NSMenuItem(title: "Theme — \(activeTheme.name)", action: nil, keyEquivalent: "")
+        let hasPerDisplayThemeOverrides = themeOverride == nil
+            && (config.builtInTheme != nil || config.externalTheme != nil || !config.displayThemes.isEmpty)
+        let activeSpec = themeOverride ?? config.themeSpec
+        let activeThemeKey = activeSpec.resolve(isDarkAppearance: isDarkAppearance)
+        let activeTheme = themeStore.resolveTheme(forKey: activeThemeKey)
+        let themeLabel: String
+        if hasPerDisplayThemeOverrides {
+            themeLabel = "Theme — Per-Display"
+        } else if activeSpec.isAdaptive {
+            themeLabel = "Theme — \(activeTheme.name) (Auto)"
+        } else {
+            themeLabel = "Theme — \(activeTheme.name)"
+        }
+        let themeItem = NSMenuItem(title: themeLabel, action: nil, keyEquivalent: "")
         let themeMenu = NSMenu(title: "Theme")
-        for theme in PackTheme.all {
+        if hasPerDisplayThemeOverrides {
+            addTo(themeMenu, "Per-display theme overrides active (selecting a theme applies to all)", nil)
+            themeMenu.addItem(.separator())
+        }
+        let builtInThemes = PackTheme.all
+        let customThemes = themeStore.userThemeList()
+        for theme in builtInThemes {
             let item = NSMenuItem(title: theme.name, action: #selector(selectTheme(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = theme.id.rawValue
-            item.state = (theme.id == activeThemeID) ? .on : .off
+            item.representedObject = theme.themeKey
+            item.state = (!hasPerDisplayThemeOverrides && theme.themeKey == activeTheme.themeKey) ? .on : .off
             item.toolTip = theme.description
             themeMenu.addItem(item)
+        }
+        if !customThemes.isEmpty {
+            themeMenu.addItem(.separator())
+            for theme in customThemes {
+                let item = NSMenuItem(title: "\(theme.name) (Custom)", action: #selector(selectTheme(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = theme.themeKey
+                item.state = (!hasPerDisplayThemeOverrides && theme.themeKey == activeTheme.themeKey) ? .on : .off
+                item.toolTip = theme.description.isEmpty ? "Custom theme in ~/.config/underlay/themes" : theme.description
+                themeMenu.addItem(item)
+            }
         }
         themeItem.submenu = themeMenu
         menu.addItem(themeItem)
@@ -1649,6 +1763,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let customMenu = NSMenu(title: "Customize")
         addTo(customMenu, "Duplicate & Edit Current View…", #selector(duplicateCurrentPack))
         addTo(customMenu, "Open Packs Folder…", #selector(openPacksFolder))
+        addTo(customMenu, "Open Themes Folder…", #selector(openThemesFolder))
         customMenu.addItem(.separator())
         addTo(customMenu, "Restore Default (Workstation · Terminal)", #selector(restoreDefaultPack))
         customItem.submenu = customMenu
@@ -1693,10 +1808,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func selectTheme(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let parsed = PackThemeID.parse(raw) else { return }
+              ThemeSpec.isValidThemeKey(raw) else { return }
         themeOverride = nil
-        config.theme = parsed
-        packStore.setTheme(PackTheme.theme(for: parsed))
+        config.themeSpec = .fixed(raw)
+        config.builtInTheme = nil
+        config.externalTheme = nil
+        config.displayThemes.removeAll()
+        packStore.setTheme(themeStore.resolveTheme(forKey: raw))
         save()
         rebuildDisplays()
         peekController.invalidateCanvas()
@@ -1731,9 +1849,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(packStore.packsDirectory)
     }
 
+    @objc func openThemesFolder() {
+        try? FileManager.default.createDirectory(at: themeStore.themesDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(themeStore.themesDirectory)
+    }
+
     @objc func restoreDefaultPack() {
         assignmentOverride = nil; themeOverride = nil; bootFallbackTriggered = false
-        config.theme = .terminal
+        config.themeSpec = .default
+        config.builtInTheme = nil
+        config.externalTheme = nil
+        config.displayThemes.removeAll()
         config.builtInAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full)
         config.externalAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full)
         config.displayAssignments.removeAll()
@@ -1903,7 +2029,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateStatusIcon()
             let quiet = effectiveQuietMode
             for controller in controllers where !controller.isOccluded {
-                let evaluated = lastEvaluatedByPack[controller.pack.id]
+                let evaluated = lastEvaluatedByPack[PackEvalKey(controller.pack)]
                 record(controller.render(frame: updated, evaluated: evaluated, quietMode: quiet, force: true), for: controller)
             }
             pushUpdateToPeek(frame: updated)

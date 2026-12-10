@@ -44,6 +44,68 @@ public enum AIQuotasDisplayMode: String, CaseIterable, Equatable, Codable, Senda
     }
 }
 
+public enum ThemeSpec: Equatable, Hashable, Codable, Sendable {
+    case fixed(String)
+    case adaptive(light: String, dark: String)
+
+    public static let `default`: ThemeSpec = .fixed(PackThemeID.terminal.rawValue)
+
+    public var serialized: String {
+        switch self {
+        case .fixed(let id): return id
+        case .adaptive(let light, let dark): return "light:\(light),dark:\(dark)"
+        }
+    }
+
+    public var isAdaptive: Bool {
+        if case .adaptive = self { return true }
+        return false
+    }
+
+    public func resolve(isDarkAppearance: Bool) -> String {
+        switch self {
+        case .fixed(let id): return id
+        case .adaptive(let light, let dark): return isDarkAppearance ? dark : light
+        }
+    }
+
+    public static func isValidThemeKey(_ key: String) -> Bool {
+        (1...48).contains(key.count)
+            && key.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+    }
+
+    public static func parse(_ raw: String) -> ThemeSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains(",") || trimmed.contains(":") {
+            let segments = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+            guard segments.count == 2 else { return nil }
+            var light: String?
+            var dark: String?
+            for seg in segments {
+                let kv = seg.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                guard kv.count == 2 else { return nil }
+                let k = kv[0].trimmingCharacters(in: .whitespaces)
+                let v = kv[1].trimmingCharacters(in: .whitespaces)
+                guard isValidThemeKey(v) else { return nil }
+                if k == "light" {
+                    guard light == nil else { return nil }
+                    light = v
+                } else if k == "dark" {
+                    guard dark == nil else { return nil }
+                    dark = v
+                } else {
+                    return nil
+                }
+            }
+            guard let light, let dark else { return nil }
+            return .adaptive(light: light, dark: dark)
+        }
+        guard isValidThemeKey(trimmed) else { return nil }
+        return .fixed(trimmed)
+    }
+}
+
 public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var intervalAcMs: Int
     public var intervalBatteryMs: Int
@@ -52,7 +114,10 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var quietMode: Bool
     public var peekHotkey: PeekHotkeySpec?
     public var aiQuotasDisplay: AIQuotasDisplayMode
-    public var theme: PackThemeID
+    public var themeSpec: ThemeSpec
+    public var builtInTheme: ThemeSpec?
+    public var externalTheme: ThemeSpec?
+    public var displayThemes: [String: ThemeSpec]
     public var builtInAssignment: DisplayAssignment
     public var externalAssignment: DisplayAssignment
     public var displayAssignments: [String: DisplayAssignment]
@@ -65,7 +130,10 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         quietMode: Bool = true,
         peekHotkey: PeekHotkeySpec? = .defaultHotkey,
         aiQuotasDisplay: AIQuotasDisplayMode = .used,
-        theme: PackThemeID = .terminal,
+        themeSpec: ThemeSpec = .default,
+        builtInTheme: ThemeSpec? = nil,
+        externalTheme: ThemeSpec? = nil,
+        displayThemes: [String: ThemeSpec] = [:],
         builtInAssignment: DisplayAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full),
         externalAssignment: DisplayAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full),
         displayAssignments: [String: DisplayAssignment] = [:]
@@ -77,7 +145,13 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         self.quietMode = quietMode
         self.peekHotkey = peekHotkey
         self.aiQuotasDisplay = aiQuotasDisplay
-        self.theme = theme
+        self.themeSpec = themeSpec
+        self.builtInTheme = builtInTheme
+        self.externalTheme = externalTheme
+        self.displayThemes = [:]
+        for key in displayThemes.keys.sorted() {
+            self.displayThemes[Self.normalize(key)] = displayThemes[key]
+        }
         self.builtInAssignment = builtInAssignment
         self.externalAssignment = externalAssignment
         self.displayAssignments = [:]
@@ -107,6 +181,10 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
 
     public static func defaultPacksDirectoryURL(configURL: URL) -> URL {
         configURL.deletingLastPathComponent().appendingPathComponent("packs", isDirectory: true)
+    }
+
+    public static func defaultThemesDirectoryURL(configURL: URL) -> URL {
+        configURL.deletingLastPathComponent().appendingPathComponent("themes", isDirectory: true)
     }
 
     public static func defaultFeedsDirectoryURL(
@@ -152,13 +230,20 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             case "ai_quotas_display":
                 if let mode = AIQuotasDisplayMode.parse(value) { config.aiQuotasDisplay = mode }
             case "theme":
-                if let parsedTheme = PackThemeID.parse(value) { config.theme = parsedTheme }
+                if let parsedTheme = ThemeSpec.parse(value) { config.themeSpec = parsedTheme }
+            case "theme.built-in":
+                if let parsedTheme = ThemeSpec.parse(value) { config.builtInTheme = parsedTheme }
+            case "theme.external":
+                if let parsedTheme = ThemeSpec.parse(value) { config.externalTheme = parsedTheme }
             case "display.built-in", "layout.built-in":
                 if let assignment = DisplayAssignment.parse(value) { config.builtInAssignment = assignment }
             case "display.external", "layout.external":
                 if let assignment = DisplayAssignment.parse(value) { config.externalAssignment = assignment }
             default:
-                if key.hasPrefix("display."), let assignment = DisplayAssignment.parse(value) {
+                if key.hasPrefix("theme."), let parsedTheme = ThemeSpec.parse(value) {
+                    let uuid = normalize(String(key.dropFirst("theme.".count)))
+                    if !uuid.isEmpty { config.displayThemes[uuid] = parsedTheme }
+                } else if key.hasPrefix("display."), let assignment = DisplayAssignment.parse(value) {
                     let uuid = normalize(String(key.dropFirst("display.".count)))
                     if !uuid.isEmpty { config.displayAssignments[uuid] = assignment }
                 } else if key.hasPrefix("layout."), let assignment = DisplayAssignment.parse(value) {
@@ -188,10 +273,21 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             "quiet_mode = \(quietMode)",
             "peek_hotkey = \(peekHotkey?.serialized ?? "off")",
             "ai_quotas_display = \(aiQuotasDisplay.rawValue)",
-            "theme = \(theme.rawValue)",
-            "display.built-in = \(builtInAssignment.serialized)",
-            "display.external = \(externalAssignment.serialized)",
+            "theme = \(themeSpec.serialized)",
         ]
+        if let builtInTheme {
+            lines.append("theme.built-in = \(builtInTheme.serialized)")
+        }
+        if let externalTheme {
+            lines.append("theme.external = \(externalTheme.serialized)")
+        }
+        for key in displayThemes.keys.sorted() {
+            if let spec = displayThemes[key] {
+                lines.append("theme.\(key) = \(spec.serialized)")
+            }
+        }
+        lines.append("display.built-in = \(builtInAssignment.serialized)")
+        lines.append("display.external = \(externalAssignment.serialized)")
         for key in displayAssignments.keys.sorted() {
             if let assignment = displayAssignments[key] {
                 lines.append("display.\(key) = \(assignment.serialized)")
@@ -223,6 +319,29 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
 
     public mutating func setAssignment(_ assignment: DisplayAssignment, forDisplayUUID uuid: String) {
         displayAssignments[Self.normalize(uuid)] = assignment
+    }
+
+    public var hasAnyAdaptiveTheme: Bool {
+        themeSpec.isAdaptive
+            || (builtInTheme?.isAdaptive == true)
+            || (externalTheme?.isAdaptive == true)
+            || displayThemes.values.contains(where: \.isAdaptive)
+    }
+
+    public func resolveThemeSpec(displayUUID: String?, isBuiltIn: Bool) -> ThemeSpec {
+        if let uuid = displayUUID, let spec = displayThemes[Self.normalize(uuid)] { return spec }
+        if isBuiltIn, let builtInTheme { return builtInTheme }
+        if !isBuiltIn, let externalTheme { return externalTheme }
+        return themeSpec
+    }
+
+    public func resolveThemeKey(displayUUID: String?, isBuiltIn: Bool, isDarkAppearance: Bool) -> String {
+        resolveThemeSpec(displayUUID: displayUUID, isBuiltIn: isBuiltIn)
+            .resolve(isDarkAppearance: isDarkAppearance)
+    }
+
+    public mutating func setTheme(_ spec: ThemeSpec, forDisplayUUID uuid: String) {
+        displayThemes[Self.normalize(uuid)] = spec
     }
 }
 

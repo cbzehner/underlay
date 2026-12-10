@@ -98,6 +98,10 @@ quiet_mode = true
 peek_hotkey = ctrl+opt+u
 ai_quotas_display = used
 theme = terminal
+# Appearance-adaptive or per-display themes:
+# theme = light:flight,dark:noir
+# theme.built-in = bladerunner
+# theme.<DISPLAY-UUID> = gruvbox-warm
 display.built-in = workstation:full
 display.external = workstation:full
 # Optional per-display override (written by menu-bar selection):
@@ -110,11 +114,27 @@ Set `peek_hotkey = off` to disable the global Peek shortcut, or bind any modifie
 
 Set `ai_quotas_display = remaining` (or toggle **Settings -> Show AI Quotas as Remaining (% Left)** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
 
-### Custom views (JSON5 packs)
+### Custom views (JSON5 packs) and themes
 
-Drop `.json5` files into `~/.config/underlay/packs/` or click **Customize -> Duplicate & Edit Current View...** in the menu bar. Underlay hot-reloads on save and keeps the last known good pack if an edit fails validation.
+Drop `.json5` view packs into `~/.config/underlay/packs/` or click **Customize -> Duplicate & Edit Current View...** in the menu bar. Underlay hot-reloads on save and keeps the last known good pack if an edit fails validation.
 
-Panels can reuse built-in modules (`agents`, `aiQuotas`, `devPorts`, `devPulse`, `egressAtlas`, `route`, `cpu`, `memoryDisk`, `power`, `storageIo`, `sentinel`, `sleepLocks`). Custom packs keep any tokens or chrome styles you define locally and inherit omitted tokens and default chrome from the active theme.
+Panels can reuse built-in modules (`agents`, `aiQuotas`, `devPorts`, `devPulse`, `egressAtlas`, `route`, `cpu`, `memoryDisk`, `power`, `storageIo`, `sentinel`, `sleepLocks`). Layout regions accept either explicit `cells` coordinates or CSS Grid-style ASCII `areas` strings (with `.` for empty cells):
+
+```json5
+areas: [
+  "agents  atlas  cpu",
+  "quotas  atlas  mem",
+]
+```
+
+Press `G` inside a latched Peek HUD to toggle the layout debug overlay (panel IDs, bounds, chrome insets, and per-panel raster footprint).
+
+Drop custom JSON5 themes into `~/.config/underlay/themes/` (`schemaVersion: 1`, optional `extends` from any built-in theme, custom `tokens`, `chrome`, `cornerRadius`, and `style` marks) and check WCAG legibility across dark and mid wallpapers before loading:
+
+```sh
+underlay-cli theme lint --all
+underlay-cli theme lint ~/.config/underlay/themes/my-theme.json5
+```
 
 ### Optional local feeds
 

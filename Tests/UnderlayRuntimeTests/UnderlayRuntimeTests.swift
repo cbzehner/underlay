@@ -12,7 +12,7 @@ import Testing
         #expect(defaults.pauseOnLowPower && !defaults.hideInScreenCapture && defaults.quietMode)
         #expect(defaults.builtInAssignment == .pack(id: "workstation", mode: .full))
         #expect(defaults.externalAssignment == .pack(id: "workstation", mode: .full))
-        #expect(defaults.theme == .terminal)
+        #expect(defaults.themeSpec == .fixed("terminal"))
         let parsed = UnderlayConfig.parse("""
             # comment
             interval_ac_ms = 20 # clamp
@@ -31,7 +31,7 @@ import Testing
             """)
         #expect(parsed.intervalAcMs == 500 && parsed.intervalBatteryMs == 120_000)
         #expect(!parsed.pauseOnLowPower && parsed.hideInScreenCapture && !parsed.quietMode)
-        #expect(parsed.theme == .bladerunner)
+        #expect(parsed.themeSpec == .fixed("bladerunner"))
         #expect(parsed.builtInAssignment == .pack(id: "overview", mode: .full))
         #expect(parsed.externalAssignment == .off)
         #expect(parsed.displayAssignments["AB-CD"] == .pack(id: "overview", mode: .compact))
@@ -47,7 +47,7 @@ import Testing
     }
 
     @Test func serializationAndResolution() {
-        var config = UnderlayConfig(theme: .quake, builtInAssignment: .off, externalAssignment: .pack(id: "netwatch", mode: .full), displayAssignments: [" z ": .off])
+        var config = UnderlayConfig(themeSpec: .fixed("quake"), builtInAssignment: .off, externalAssignment: .pack(id: "netwatch", mode: .full), displayAssignments: [" z ": .off])
         config.setAssignment(.pack(id: "vitals", mode: .compact), forDisplayUUID: " a ")
         #expect(config.resolveAssignment(displayUUID: " A ", isBuiltIn: true) == .pack(id: "vitals", mode: .compact))
         #expect(config.resolveAssignment(displayUUID: nil, isBuiltIn: true) == .off)
@@ -2689,5 +2689,281 @@ import Testing
             rows: 2, size: .fr(1), aspect: nil, prefix: nil, sweep: nil, lineWidth: 5, dash: nil, radiusScale: 0.9
         )
         #expect(TableProjector.visibleCodingAgentRows(widget: twoRowWidget, frame: deniedFrame).count == 1)
+    }
+
+    @Test func declarativeThemesContrastLinterAdaptiveConfigAndAreasLayout() throws {
+        // 1. All 8 built-in themes pass WCAG contrast linting with 0 errors.
+        for builtIn in PackTheme.all {
+            let report = ThemeCompiler.lint(theme: builtIn)
+            #expect(report.passed, "Built-in theme \(builtIn.themeKey) failed lint: \(report.issues.map(\.message))")
+            #expect(report.minInkContrast >= 7.0)
+            #expect(report.minMutedContrast >= 4.5)
+            #expect(report.minSemanticContrast >= 3.0)
+        }
+
+        // 2. Custom JSON5 theme compilation: inherits from base theme, applies overrides, passes lint.
+        let validThemeJSON = """
+        {
+          schemaVersion: 1,
+          id: 'gruvbox-warm',
+          name: 'Gruvbox Warm',
+          description: 'Warm earth slate with high-contrast cream ink',
+          extends: 'quake',
+          chrome: 'box',
+          cornerRadius: 4,
+          style: {
+            frameStyle: 'terminalBox',
+            headerFont: 'sfMono',
+            scanlines: false,
+          },
+          tokens: {
+            bg: '#1d2021e0',
+            stripBg: '#1d2021ee',
+            ink: '#fbf1c7ff',
+            muted: '#d5c4a1ff',
+            ok: '#b8bb26ff',
+            warn: '#fabd2fff',
+            crit: '#fb4934ff',
+            sky: '#83a598ff',
+            hairline: '#ebdbb228',
+          },
+        }
+        """
+        let customTheme = try ThemeCompiler.compile(data: Data(validThemeJSON.utf8)).get()
+        #expect(customTheme.themeKey == "gruvbox-warm")
+        #expect(customTheme.id == .quake)
+        #expect(customTheme.isUserTheme)
+        #expect(customTheme.chrome == .box)
+        #expect(customTheme.style.defaultChrome == .box)
+        #expect(customTheme.style.frameStyle == .terminalBox)
+        #expect(customTheme.style.meterStyle == .cartridgePips) // inherited from quake
+        #expect(ThemeCompiler.lint(theme: customTheme).passed)
+
+        // Built-in shadowing and low contrast rejection.
+        let shadowJSON = #"{ schemaVersion: 1, id: 'terminal', name: 'Shadow' }"#
+        if case .success = ThemeCompiler.compile(data: Data(shadowJSON.utf8)) {
+            Issue.record("Expected built-in theme shadowing to fail compilation")
+        }
+        let lowContrastJSON = """
+        {
+          schemaVersion: 1,
+          id: 'low-contrast',
+          name: 'Low Contrast',
+          tokens: {
+            bg: '#1a1a1a40',
+            ink: '#444444ff',
+            muted: '#333333ff',
+            ok: '#222222ff',
+          },
+        }
+        """
+        let lowTheme = try ThemeCompiler.compile(data: Data(lowContrastJSON.utf8)).get()
+        let lowReport = ThemeCompiler.lint(theme: lowTheme)
+        #expect(!lowReport.passed)
+        #expect(lowReport.errorCount >= 4)
+
+        // stripBg matching `ok` color (1:1 contrast on compact strip) must fail lint.
+        let badStripJSON = """
+        {
+          schemaVersion: 1,
+          id: 'bad-strip',
+          name: 'Bad Strip',
+          extends: 'terminal',
+          tokens: {
+            stripBg: '#4ade80ff',
+          },
+        }
+        """
+        let badStripTheme = try ThemeCompiler.compile(data: Data(badStripJSON.utf8)).get()
+        let badStripReport = ThemeCompiler.lint(theme: badStripTheme)
+        #expect(!badStripReport.passed)
+        #expect(badStripReport.issues.contains { $0.severity == .error && $0.backdrop.hasPrefix("strip-") })
+
+        // 3. ThemeStore discovers user themes, detects duplicate IDs, retains last-known-good on invalid edits,
+        // rejects symlink escape, and hot-reloads both in-place edits and nested <dir>/theme.json5 saves.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("underlay-phase5-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let themesDir = root.appendingPathComponent("themes", isDirectory: true)
+        let packsDir = root.appendingPathComponent("packs", isDirectory: true)
+        try FileManager.default.createDirectory(at: themesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: packsDir, withIntermediateDirectories: true)
+        let themeFile = themesDir.appendingPathComponent("gruvbox-warm.json5")
+        try Data(validThemeJSON.utf8).write(to: themeFile)
+        let dupThemeFile = themesDir.appendingPathComponent("zz-dup.json5")
+        try Data(validThemeJSON.utf8).write(to: dupThemeFile)
+
+        let outsideFile = root.appendingPathComponent("escape.json5")
+        try Data(validThemeJSON.replacingOccurrences(of: "gruvbox-warm", with: "escaped-theme").utf8).write(to: outsideFile)
+        try FileManager.default.createSymbolicLink(at: themesDir.appendingPathComponent("escape.json5"), withDestinationURL: outsideFile)
+
+        let themeStore = ThemeStore(themesDirectory: themesDir)
+        #expect(themeStore.theme(forKey: "gruvbox-warm")?.name == "Gruvbox Warm")
+        #expect(themeStore.theme(forKey: "escaped-theme") == nil)
+        #expect(themeStore.errorsByFile()["escape.json5"] != nil)
+        #expect(themeStore.errorsByFile()["zz-dup.json5"]?.contains("Duplicate theme id") == true)
+        try? FileManager.default.removeItem(at: dupThemeFile)
+        try? FileManager.default.removeItem(at: themesDir.appendingPathComponent("escape.json5"))
+
+        // Nested theme file + real watcher test (both in-place write and nested atomic save)
+        let nestedDir = themesDir.appendingPathComponent("solar", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedFile = nestedDir.appendingPathComponent("theme.json5")
+        let solarV1 = validThemeJSON
+            .replacingOccurrences(of: "gruvbox-warm", with: "solar-desk")
+            .replacingOccurrences(of: "Gruvbox Warm", with: "Solar V1")
+        try Data(solarV1.utf8).write(to: nestedFile)
+        themeStore.reloadUserThemes()
+        #expect(themeStore.theme(forKey: "solar-desk")?.name == "Solar V1")
+
+        let inPlaceSem = DispatchSemaphore(value: 0)
+        let nestedSem = DispatchSemaphore(value: 0)
+        themeStore.startWatching {
+            if themeStore.theme(forKey: "gruvbox-warm")?.name == "Gruvbox InPlace" {
+                inPlaceSem.signal()
+            }
+            if themeStore.theme(forKey: "solar-desk")?.name == "Solar V2" {
+                nestedSem.signal()
+            }
+        }
+        defer { themeStore.stopWatching() }
+
+        // In-place overwrite (without atomic rename) on existing top-level theme file.
+        let gruvboxV2 = validThemeJSON.replacingOccurrences(of: "Gruvbox Warm", with: "Gruvbox InPlace")
+        let fh = try FileHandle(forWritingTo: themeFile)
+        try fh.truncate(atOffset: 0)
+        try fh.write(contentsOf: Data(gruvboxV2.utf8))
+        try fh.close()
+        #expect(inPlaceSem.wait(timeout: .now() + 2.0) == .success)
+
+        // Atomic rename inside nested `solar/` subdirectory.
+        let solarV2 = solarV1.replacingOccurrences(of: "Solar V1", with: "Solar V2")
+        let tmpNested = nestedDir.appendingPathComponent(".solar-tmp.json5")
+        try Data(solarV2.utf8).write(to: tmpNested)
+        #expect(rename(tmpNested.path, nestedFile.path) == 0)
+        #expect(nestedSem.wait(timeout: .now() + 2.0) == .success)
+
+        // Break gruvbox-warm.json5 -> last-known-good must remain active.
+        try Data("{ invalid".utf8).write(to: themeFile)
+        themeStore.reloadUserThemes()
+        #expect(themeStore.theme(forKey: "gruvbox-warm")?.name == "Gruvbox InPlace")
+        #expect(themeStore.lastErrorSummary() != nil)
+
+        // 4. ThemeSpec adaptive + per-display config parsing & serialization round-trip.
+        #expect(ThemeSpec.parse("terminal") == .fixed("terminal"))
+        #expect(ThemeSpec.parse("gruvbox-warm") == .fixed("gruvbox-warm"))
+        #expect(ThemeSpec.parse("light:flight,dark:noir") == .adaptive(light: "flight", dark: "noir"))
+        #expect(ThemeSpec.parse("dark:noir, light:flight") == .adaptive(light: "flight", dark: "noir"))
+        #expect(ThemeSpec.parse("light:flight,light:noir") == nil)
+        #expect(ThemeSpec.parse("light:flight") == nil)
+        #expect(ThemeSpec.parse("bad theme!") == nil)
+
+        let cfg = UnderlayConfig.parse("""
+            theme = light:flight,dark:gruvbox-warm
+            theme.built-in = bladerunner
+            theme.external = light:terminal,dark:noir
+            theme.aa-bb = quake
+            """)
+        #expect(cfg.hasAnyAdaptiveTheme)
+        #expect(cfg.resolveThemeKey(displayUUID: nil, isBuiltIn: true, isDarkAppearance: true) == "bladerunner")
+        #expect(cfg.resolveThemeKey(displayUUID: nil, isBuiltIn: false, isDarkAppearance: false) == "terminal")
+        #expect(cfg.resolveThemeKey(displayUUID: nil, isBuiltIn: false, isDarkAppearance: true) == "noir")
+        #expect(cfg.resolveThemeKey(displayUUID: "aa-bb", isBuiltIn: false, isDarkAppearance: true) == "quake")
+        #expect(UnderlayConfig.parse(cfg.serialize()) == cfg)
+
+        // 5. PackStore resolves per-display custom themes without mutating default activeTheme.
+        let packStore = PackStore(packsDirectory: packsDir, sentinelDirectory: root, theme: PackTheme.theme(for: .terminal))
+        let altPack = packStore.resolvePack(for: "workstation", theme: customTheme).pack
+        #expect(altPack.themeStyle.themeKey == "gruvbox-warm")
+        #expect(altPack.themeStyle.palette.ink == customTheme.style.palette.ink)
+        #expect(packStore.activeTheme.themeKey == "terminal")
+
+        // 6. CSS Grid-style ASCII `areas` layout compilation + strict rectangle validation + per-panel rasterBytes.
+        let areasPackJSON = """
+        {
+          schemaVersion: 1,
+          id: 'areas-demo',
+          name: 'Areas Demo',
+          panels: {
+            agents: { module: 'agents', rows: 4 },
+            cpu: { module: 'cpu' },
+            mem: { module: 'memoryDisk' },
+            route: { module: 'route' },
+          },
+          layouts: {
+            full: {
+              regions: [{
+                anchor: 'fill',
+                inset: 12,
+                gap: 8,
+                cols: ['1.2fr', '1fr', '1fr'],
+                rows: ['1fr', '1fr'],
+                areas: [
+                  'agents  cpu   route',
+                  'agents  mem   .',
+                ],
+              }],
+            },
+            compact: {
+              regions: [{
+                anchor: 'top',
+                inset: 10,
+                gap: 6,
+                width: '100%',
+                height: 60,
+                areas: ['cpu mem'],
+              }],
+            },
+          },
+        }
+        """
+        let areasPack = try PackCompiler.compile(data: Data(areasPackJSON.utf8), theme: customTheme).get()
+        let fullCells = try #require(areasPack.layouts["full"]?.regions.first?.cells)
+        #expect(fullCells.count == 4)
+        #expect(fullCells.contains(CompiledCell(panel: "agents", col: 0, row: 0, colSpan: 1, rowSpan: 2)))
+        #expect(fullCells.contains(CompiledCell(panel: "cpu", col: 1, row: 0, colSpan: 1, rowSpan: 1)))
+        #expect(fullCells.contains(CompiledCell(panel: "route", col: 2, row: 0, colSpan: 1, rowSpan: 1)))
+        #expect(fullCells.contains(CompiledCell(panel: "mem", col: 1, row: 1, colSpan: 1, rowSpan: 1)))
+        let compactRegion = try #require(areasPack.layouts["compact"]?.regions.first)
+        #expect(compactRegion.cols == [.fr(1), .fr(1)])
+        #expect(compactRegion.rows == [.fr(1)])
+
+        let fixture = PackCompiler.standardDisplayFixtures[0]
+        let areasPlan = try PackCompiler.resolveLayout(
+            pack: areasPack, mode: .full,
+            displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale
+        )
+        #expect(areasPlan.panels.count == 4)
+        #expect(areasPlan.panels.allSatisfy { $0.rasterBytes > 0 })
+        #expect(areasPlan.panels.reduce(0) { $0 + $1.rasterBytes } == areasPlan.resources.ownedRasterBytes)
+
+        // Non-rectangular (L-shaped) area must fail validation.
+        let lShapeJSON = areasPackJSON.replacingOccurrences(
+            of: "'agents  mem   .'",
+            with: "'agents  agents .'"
+        ).replacingOccurrences(
+            of: "'agents  cpu   route'",
+            with: "'agents  cpu   mem'"
+        )
+        switch PackCompiler.compile(data: Data(lShapeJSON.utf8)) {
+        case .success:
+            Issue.record("Expected L-shaped area to fail compilation")
+        case .failure(let err):
+            #expect(err.message.contains("single rectangle"))
+        }
+
+        // Specifying both `areas` and `cells` must fail validation.
+        let bothAreasAndCells = """
+        {
+          schemaVersion: 1, id: 'both-test', name: 'Both',
+          panels: { p: { module: 'cpu' } },
+          layouts: {
+            full: { regions: [{ cols: ['1fr'], rows: ['1fr'], areas: ['p'], cells: [{ panel: 'p', cell: [0,0,1,1] }] }] },
+            compact: { regions: [{ areas: ['p'] }] },
+          },
+        }
+        """
+        if case .success = PackCompiler.compile(data: Data(bothAreasAndCells.utf8)) {
+            Issue.record("Expected region specifying both areas and cells to fail")
+        }
     }
 }

@@ -505,35 +505,139 @@ public enum PackCompiler {
             var regions: [CompiledRegion] = []
             for (i, rawRegion) in regionObjects.enumerated() {
                 let p = "\(path).regions[\(i)]"
-                let r = try object(rawRegion, p, ["anchor", "inset", "gap", "width", "height", "cols", "rows", "cells"])
-                guard let rawCols = r["cols"] as? [Any], !rawCols.isEmpty, rawCols.count <= 64,
-                      let rawRows = r["rows"] as? [Any], !rawRows.isEmpty, rawRows.count <= 64 else {
-                    throw PackValidationError("Invalid cols/rows tracks at \(p)")
+                let r = try object(rawRegion, p, ["anchor", "inset", "gap", "width", "height", "cols", "rows", "cells", "areas"])
+                if r["areas"] != nil && r["cells"] != nil {
+                    throw PackValidationError("Region at \(p) cannot specify both 'areas' and 'cells'")
                 }
-                let cols = try rawCols.enumerated().map { try parseTrack($0.element, "\(p).cols[\($0.offset)]") }
-                let rows = try rawRows.enumerated().map { try parseTrack($0.element, "\(p).rows[\($0.offset)]") }
-                guard let cellObjects = r["cells"] as? [Any] else { throw PackValidationError("Invalid \(p).cells") }
-                var cells: [CompiledCell] = [], occupied = Set<Int>()
-                for (j, rawCell) in cellObjects.enumerated() {
-                    let cp = "\(p).cells[\(j)]"
-                    let c = try object(rawCell, cp, ["panel", "cell"])
-                    let panelID = try string(c["panel"], cp + ".panel")
-                    guard panels[panelID] != nil else {
-                        throw PackValidationError("Unknown panel '\(panelID)' at \(cp)" + suggestion(panelID, Array(panels.keys)))
+                if r["areas"] == nil && r["cells"] == nil {
+                    throw PackValidationError("Region at \(p) must specify either 'cells' or 'areas'")
+                }
+
+                let cols: [TrackSpec]
+                let rows: [TrackSpec]
+                var cells: [CompiledCell] = []
+
+                if let rawAreas = r["areas"] {
+                    guard let areaLines = rawAreas as? [Any], !areaLines.isEmpty, areaLines.count <= 64 else {
+                        throw PackValidationError("Invalid \(p).areas (must be 1..64 row strings)")
                     }
-                    guard let coords = c["cell"] as? [Any], coords.count == 4 else { throw PackValidationError("Invalid cell rect at \(cp)") }
-                    let v = try coords.enumerated().map { try integer($0.element, "\(cp).cell[\($0.offset)]", default: -1) }
-                    guard v[0] >= 0, v[1] >= 0, v[2] > 0, v[3] > 0, v[0] + v[2] <= cols.count, v[1] + v[3] <= rows.count else {
-                        throw PackValidationError("Cell out of bounds at \(cp)")
+                    var grid: [[String]] = []
+                    grid.reserveCapacity(areaLines.count)
+                    var expectedColCount: Int? = nil
+                    for (rowIdx, rawLine) in areaLines.enumerated() {
+                        let line = try string(rawLine, "\(p).areas[\(rowIdx)]")
+                        let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                        guard !tokens.isEmpty, tokens.count <= 64 else {
+                            throw PackValidationError("Invalid \(p).areas[\(rowIdx)] (must contain 1..64 tokens)")
+                        }
+                        if let expected = expectedColCount {
+                            guard tokens.count == expected else {
+                                throw PackValidationError("Inconsistent column count at \(p).areas[\(rowIdx)] (expected \(expected), got \(tokens.count))")
+                            }
+                        } else {
+                            expectedColCount = tokens.count
+                        }
+                        grid.append(tokens)
                     }
-                    for y in v[1]..<(v[1] + v[3]) {
-                        for x in v[0]..<(v[0] + v[2]) {
-                            guard occupied.insert(y * cols.count + x).inserted else {
-                                throw PackValidationError("Overlapping grid cell at \(cp)")
+                    let areaRowCount = grid.count
+                    let areaColCount = expectedColCount ?? 0
+
+                    if let rawCols = r["cols"] {
+                        guard let arr = rawCols as? [Any], arr.count == areaColCount else {
+                            throw PackValidationError("\(p).cols length must match \(p).areas column count (\(areaColCount))")
+                        }
+                        cols = try arr.enumerated().map { try parseTrack($0.element, "\(p).cols[\($0.offset)]") }
+                    } else {
+                        cols = Array(repeating: .fr(1), count: areaColCount)
+                    }
+                    if let rawRows = r["rows"] {
+                        guard let arr = rawRows as? [Any], arr.count == areaRowCount else {
+                            throw PackValidationError("\(p).rows length must match \(p).areas row count (\(areaRowCount))")
+                        }
+                        rows = try arr.enumerated().map { try parseTrack($0.element, "\(p).rows[\($0.offset)]") }
+                    } else {
+                        rows = Array(repeating: .fr(1), count: areaRowCount)
+                    }
+
+                    struct AreaBox {
+                        var minCol: Int
+                        var maxCol: Int
+                        var minRow: Int
+                        var maxRow: Int
+                        var count: Int
+                    }
+                    var boxes: [String: AreaBox] = [:]
+                    for y in 0..<areaRowCount {
+                        for x in 0..<areaColCount {
+                            let tok = grid[y][x]
+                            if tok.allSatisfy({ $0 == "." }) { continue }
+                            guard panels[tok] != nil else {
+                                throw PackValidationError("Unknown panel '\(tok)' at \(p).areas[\(y)]" + suggestion(tok, Array(panels.keys)))
+                            }
+                            if var existing = boxes[tok] {
+                                existing.minCol = min(existing.minCol, x)
+                                existing.maxCol = max(existing.maxCol, x)
+                                existing.minRow = min(existing.minRow, y)
+                                existing.maxRow = max(existing.maxRow, y)
+                                existing.count += 1
+                                boxes[tok] = existing
+                            } else {
+                                boxes[tok] = AreaBox(minCol: x, maxCol: x, minRow: y, maxRow: y, count: 1)
                             }
                         }
                     }
-                    cells.append(CompiledCell(panel: panelID, col: v[0], row: v[1], colSpan: v[2], rowSpan: v[3]))
+
+                    var parsedCells: [CompiledCell] = []
+                    for (panelID, box) in boxes {
+                        let spanW = box.maxCol - box.minCol + 1
+                        let spanH = box.maxRow - box.minRow + 1
+                        guard spanW * spanH == box.count else {
+                            throw PackValidationError("Area '\(panelID)' at \(p).areas must form a single rectangle")
+                        }
+                        for y in box.minRow...box.maxRow {
+                            for x in box.minCol...box.maxCol {
+                                guard grid[y][x] == panelID else {
+                                    throw PackValidationError("Area '\(panelID)' at \(p).areas must form a single rectangle")
+                                }
+                            }
+                        }
+                        parsedCells.append(CompiledCell(panel: panelID, col: box.minCol, row: box.minRow, colSpan: spanW, rowSpan: spanH))
+                    }
+                    cells = parsedCells.sorted { a, b in
+                        if a.row != b.row { return a.row < b.row }
+                        if a.col != b.col { return a.col < b.col }
+                        return a.panel < b.panel
+                    }
+                } else {
+                    guard let rawCols = r["cols"] as? [Any], !rawCols.isEmpty, rawCols.count <= 64,
+                          let rawRows = r["rows"] as? [Any], !rawRows.isEmpty, rawRows.count <= 64 else {
+                        throw PackValidationError("Invalid cols/rows tracks at \(p)")
+                    }
+                    cols = try rawCols.enumerated().map { try parseTrack($0.element, "\(p).cols[\($0.offset)]") }
+                    rows = try rawRows.enumerated().map { try parseTrack($0.element, "\(p).rows[\($0.offset)]") }
+                    guard let cellObjects = r["cells"] as? [Any] else { throw PackValidationError("Invalid \(p).cells") }
+                    var occupied = Set<Int>()
+                    for (j, rawCell) in cellObjects.enumerated() {
+                        let cp = "\(p).cells[\(j)]"
+                        let c = try object(rawCell, cp, ["panel", "cell"])
+                        let panelID = try string(c["panel"], cp + ".panel")
+                        guard panels[panelID] != nil else {
+                            throw PackValidationError("Unknown panel '\(panelID)' at \(cp)" + suggestion(panelID, Array(panels.keys)))
+                        }
+                        guard let coords = c["cell"] as? [Any], coords.count == 4 else { throw PackValidationError("Invalid cell rect at \(cp)") }
+                        let v = try coords.enumerated().map { try integer($0.element, "\(cp).cell[\($0.offset)]", default: -1) }
+                        guard v[0] >= 0, v[1] >= 0, v[2] > 0, v[3] > 0, v[0] + v[2] <= cols.count, v[1] + v[3] <= rows.count else {
+                            throw PackValidationError("Cell out of bounds at \(cp)")
+                        }
+                        for y in v[1]..<(v[1] + v[3]) {
+                            for x in v[0]..<(v[0] + v[2]) {
+                                guard occupied.insert(y * cols.count + x).inserted else {
+                                    throw PackValidationError("Overlapping grid cell at \(cp)")
+                                }
+                            }
+                        }
+                        cells.append(CompiledCell(panel: panelID, col: v[0], row: v[1], colSpan: v[2], rowSpan: v[3]))
+                    }
                 }
                 let inset = try number(r["inset"], p + ".inset", default: 12)
                 let gap = try number(r["gap"], p + ".gap", default: 10)
@@ -862,6 +966,7 @@ public enum PackCompiler {
                 let hSizes = panel.stack == .h ? trackSizes(widgetTracks, available: inner.width, gap: panel.gap) : []
                 var cursorY = inner.y, cursorX = inner.x
                 var widgets: [PlacedWidget] = []
+                let panelStartRasterBytes = resources.ownedRasterBytes
 
                 for (index, widget) in panel.widgets.enumerated() {
                     var w = inner
@@ -963,7 +1068,8 @@ public enum PackCompiler {
                         throw PackValidationError("Resource budget exceeded in panel '\(panel.id)' (layers=\(resources.expandedLayers), texels=\(resources.plotTexels), shapePx=\(resources.shapeAreaPx), raster=\(formatBytes(Double(resources.ownedRasterBytes))))")
                     }
                 }
-                placed.append(PlacedPanel(panel: panel, rect: frame, widgets: widgets, chromeLayout: chromeLayout))
+                let panelRasterBytes = max(0, resources.ownedRasterBytes - panelStartRasterBytes)
+                placed.append(PlacedPanel(panel: panel, rect: frame, widgets: widgets, chromeLayout: chromeLayout, rasterBytes: panelRasterBytes))
             }
         }
 
