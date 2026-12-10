@@ -625,7 +625,8 @@ final class PanelChromeView {
         }
     }
 
-    func apply(effectivePanel eff: CompiledPanel) {
+    func apply(effectivePanel eff: CompiledPanel, palette overridePalette: ThemePalette? = nil) {
+        let activePalette = overridePalette ?? palette
         let isAlert = (eff.chrome == .hazard)
         let safeCornerRadius: CGFloat = eff.cornerRadius.isFinite ? CGFloat(max(0.0, eff.cornerRadius)) : 0
         let explicitChrome: ChromeStyle?
@@ -661,7 +662,7 @@ final class PanelChromeView {
                     scrim: eff.scrim,
                     border: eff.border,
                     accent: eff.accent,
-                    secondary: palette.sky,
+                    secondary: activePalette.sky,
                     cornerRadius: eff.cornerRadius,
                     scale: scale,
                     isCompact: chromeLayout.isCompact,
@@ -691,10 +692,10 @@ final class PanelChromeView {
 
         let secondaryAccent: RGBA8
         switch frameStyle {
-        case .esperFrame: secondaryAccent = palette.ok
-        case .arcReactor: secondaryAccent = palette.violet
-        case .lcarsElbow: secondaryAccent = palette.violet
-        default: secondaryAccent = palette.sky
+        case .esperFrame: secondaryAccent = activePalette.ok
+        case .arcReactor: secondaryAccent = activePalette.violet
+        case .lcarsElbow: secondaryAccent = activePalette.violet
+        default: secondaryAccent = activePalette.sky
         }
 
         frameLayer.contents = ThemeChromeTemplates.shared.frameImage(
@@ -709,17 +710,17 @@ final class PanelChromeView {
         )
 
         let opaqueAccent = RGBA8(r: eff.accent.r, g: eff.accent.g, b: eff.accent.b, a: 255)
-        let opaqueLilac = RGBA8(r: palette.violet.r, g: palette.violet.g, b: palette.violet.b, a: 255)
-        let opaquePeach = RGBA8(r: palette.slate.r, g: palette.slate.g, b: palette.slate.b, a: 255)
-        let opaqueSky = RGBA8(r: palette.sky.r, g: palette.sky.g, b: palette.sky.b, a: 255)
+        let opaqueLilac = RGBA8(r: activePalette.violet.r, g: activePalette.violet.g, b: activePalette.violet.b, a: 255)
+        let opaquePeach = RGBA8(r: activePalette.slate.r, g: activePalette.slate.g, b: activePalette.slate.b, a: 255)
+        let opaqueSky = RGBA8(r: activePalette.sky.r, g: activePalette.sky.g, b: activePalette.sky.b, a: 255)
 
         switch frameStyle {
         case .terminalBox:
             break
         case .esperFrame:
             if accentLayers.count >= 2 {
-                accentLayers[0].backgroundColor = themeCGColor(isAlert ? eff.border : palette.slate, alphaScale: 0.92)
-                accentLayers[1].backgroundColor = themeCGColor(isAlert ? eff.accent : palette.ok, alphaScale: 0.92)
+                accentLayers[0].backgroundColor = themeCGColor(isAlert ? eff.border : activePalette.slate, alphaScale: 0.92)
+                accentLayers[1].backgroundColor = themeCGColor(isAlert ? eff.accent : activePalette.ok, alphaScale: 0.92)
             }
         case .quakeArmor:
             if accentLayers.count >= 2 {
@@ -727,19 +728,19 @@ final class PanelChromeView {
             }
         case .spartanVisor:
             for (idx, layer) in accentLayers.enumerated() {
-                layer.backgroundColor = themeCGColor(isAlert ? eff.border : (idx < 2 ? palette.sky : eff.accent), alphaScale: idx < 2 ? 0.92 : 0.65)
+                layer.backgroundColor = themeCGColor(isAlert ? eff.border : (idx < 2 ? activePalette.sky : eff.accent), alphaScale: idx < 2 ? 0.92 : 0.65)
             }
         case .arcReactor:
             if accentLayers.count >= 1 {
-                accentLayers[0].backgroundColor = themeCGColor(isAlert ? eff.border : palette.sky, alphaScale: 0.55)
+                accentLayers[0].backgroundColor = themeCGColor(isAlert ? eff.border : activePalette.sky, alphaScale: 0.55)
             }
             if accentLayers.count >= 3 {
-                accentLayers[1].backgroundColor = themeCGColor(isAlert ? eff.accent : palette.violet, alphaScale: 0.92)
-                accentLayers[2].backgroundColor = themeCGColor(isAlert ? eff.accent : palette.violet, alphaScale: 0.92)
+                accentLayers[1].backgroundColor = themeCGColor(isAlert ? eff.accent : activePalette.violet, alphaScale: 0.92)
+                accentLayers[2].backgroundColor = themeCGColor(isAlert ? eff.accent : activePalette.violet, alphaScale: 0.92)
             }
         case .crtPhosphor:
             if let rule = accentLayers.first {
-                rule.backgroundColor = themeCGColor(isAlert ? eff.border : palette.hairline, alphaScale: 0.75)
+                rule.backgroundColor = themeCGColor(isAlert ? eff.border : activePalette.hairline, alphaScale: 0.75)
             }
         case .lcarsElbow:
             if accentLayers.count >= 6 {
@@ -759,8 +760,8 @@ final class PanelChromeView {
             }
         case .avionicsBezel:
             if accentLayers.count >= 2 {
-                accentLayers[0].backgroundColor = themeCGColor(palette.hairline, alphaScale: 0.9)
-                accentLayers[1].backgroundColor = themeCGColor(isAlert ? eff.border : palette.ink, alphaScale: 0.75)
+                accentLayers[0].backgroundColor = themeCGColor(activePalette.hairline, alphaScale: 0.9)
+                accentLayers[1].backgroundColor = themeCGColor(isAlert ? eff.border : activePalette.ink, alphaScale: 0.75)
             }
         }
 

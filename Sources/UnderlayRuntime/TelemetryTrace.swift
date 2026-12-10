@@ -125,6 +125,9 @@ public struct TelemetryTraceEvalResult: Equatable, Sendable {
     public var avgEvalUs: Double
     public var p95EvalUs: Double
     public var frameTimesUs: [Double]
+    public var journalEvents: [JournalEvent]
+    public var finalAttention: AttentionLevel
+    public var finalProvenance: [RuleProvenance]
 
     public init(
         frameCount: Int,
@@ -135,7 +138,10 @@ public struct TelemetryTraceEvalResult: Equatable, Sendable {
         renderedTexts: Int,
         avgEvalUs: Double,
         p95EvalUs: Double,
-        frameTimesUs: [Double] = []
+        frameTimesUs: [Double] = [],
+        journalEvents: [JournalEvent] = [],
+        finalAttention: AttentionLevel = .nominal,
+        finalProvenance: [RuleProvenance] = []
     ) {
         self.frameCount = frameCount
         self.ruleActivations = ruleActivations
@@ -146,7 +152,16 @@ public struct TelemetryTraceEvalResult: Equatable, Sendable {
         self.avgEvalUs = avgEvalUs
         self.p95EvalUs = p95EvalUs
         self.frameTimesUs = frameTimesUs
+        self.journalEvents = journalEvents
+        self.finalAttention = finalAttention
+        self.finalProvenance = finalProvenance
     }
+}
+
+public func nearestRankPercentile(_ sorted: [Double], fraction: Double) -> Double {
+    guard !sorted.isEmpty else { return 0 }
+    let idx = max(0, min(sorted.count - 1, Int(ceil(Double(sorted.count) * fraction)) - 1))
+    return sorted[idx]
 }
 
 public struct TelemetryTraceReplayer {
@@ -266,8 +281,11 @@ public struct TelemetryTraceReplayer {
             var chrome: ChromeStyle
             var border: RGBA8
             var accent: RGBA8
+            var scrim: RGBA8
         }
 
+        var journal = EventJournal()
+        var lastAssessment = AttentionAssessment()
         var ruleActivations: [String: Int] = [:]
         var previousActiveStyle: [String: ActivePanelStyle] = [:]
         var ruleTransitions: [TelemetryTraceRuleTransition] = []
@@ -308,16 +326,22 @@ public struct TelemetryTraceReplayer {
                 }
             }
 
-            let ruleEval = ruleEvaluator.evaluate(rules: pack.rules, sampleMonotonicNs: snap.monotonicNs) {
+            let ruleEval = ruleEvaluator.evaluate(
+                rules: pack.rules,
+                sampleMonotonicNs: snap.monotonicNs,
+                wallUnixSeconds: snap.wallUnixSeconds
+            ) {
                 frame.resolveMetric($0)
             }
+            _ = journal.fold(frame: frame, evaluated: ruleEval)
+            lastAssessment = AttentionAssessment.assess(frame: frame, evaluated: ruleEval)
 
             for placed in plan.panels {
                 let eff = ruleEval.effectivePanel(placed.panel)
                 let isActive = eff != placed.panel
                 if isActive {
                     ruleActivations[placed.panel.id, default: 0] += 1
-                    let style = ActivePanelStyle(chrome: eff.chrome, border: eff.border, accent: eff.accent)
+                    let style = ActivePanelStyle(chrome: eff.chrome, border: eff.border, accent: eff.accent, scrim: eff.scrim)
                     if previousActiveStyle[placed.panel.id] != style {
                         previousActiveStyle[placed.panel.id] = style
                         ruleTransitions.append(TelemetryTraceRuleTransition(
@@ -363,7 +387,7 @@ public struct TelemetryTraceReplayer {
 
         let sorted = evalTimesUs.sorted()
         let avg = sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count)
-        let p95 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+        let p95 = nearestRankPercentile(sorted, fraction: 0.95)
         return TelemetryTraceEvalResult(
             frameCount: snapshots.count,
             ruleActivations: ruleActivations,
@@ -373,7 +397,10 @@ public struct TelemetryTraceReplayer {
             renderedTexts: renderedTexts,
             avgEvalUs: avg,
             p95EvalUs: p95,
-            frameTimesUs: evalTimesUs
+            frameTimesUs: evalTimesUs,
+            journalEvents: journal.events,
+            finalAttention: lastAssessment.level,
+            finalProvenance: lastAssessment.provenance
         )
     }
 }

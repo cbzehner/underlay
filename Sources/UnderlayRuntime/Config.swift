@@ -49,6 +49,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var intervalBatteryMs: Int
     public var pauseOnLowPower: Bool
     public var hideInScreenCapture: Bool
+    public var quietMode: Bool
     public var aiQuotasDisplay: AIQuotasDisplayMode
     public var theme: PackThemeID
     public var builtInAssignment: DisplayAssignment
@@ -60,6 +61,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         intervalBatteryMs: Int = 3_000,
         pauseOnLowPower: Bool = true,
         hideInScreenCapture: Bool = false,
+        quietMode: Bool = true,
         aiQuotasDisplay: AIQuotasDisplayMode = .used,
         theme: PackThemeID = .terminal,
         builtInAssignment: DisplayAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full),
@@ -70,6 +72,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         self.intervalBatteryMs = min(120_000, max(2_000, intervalBatteryMs))
         self.pauseOnLowPower = pauseOnLowPower
         self.hideInScreenCapture = hideInScreenCapture
+        self.quietMode = quietMode
         self.aiQuotasDisplay = aiQuotasDisplay
         self.theme = theme
         self.builtInAssignment = builtInAssignment
@@ -134,6 +137,8 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
                 if let boolean = parseBool(value) { config.pauseOnLowPower = boolean }
             case "hide_in_screen_capture":
                 if let boolean = parseBool(value) { config.hideInScreenCapture = boolean }
+            case "quiet_mode":
+                if let boolean = parseBool(value) { config.quietMode = boolean }
             case "ai_quotas_display":
                 if let mode = AIQuotasDisplayMode.parse(value) { config.aiQuotasDisplay = mode }
             case "theme":
@@ -170,6 +175,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             "interval_battery_ms = \(intervalBatteryMs)",
             "pause_on_low_power = \(pauseOnLowPower)",
             "hide_in_screen_capture = \(hideInScreenCapture)",
+            "quiet_mode = \(quietMode)",
             "ai_quotas_display = \(aiQuotasDisplay.rawValue)",
             "theme = \(theme.rawValue)",
             "display.built-in = \(builtInAssignment.serialized)",

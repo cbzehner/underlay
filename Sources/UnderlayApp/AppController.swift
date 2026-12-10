@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import IOKit.ps
+import SystemConfiguration
 import TelemetryCore
 import UnderlayRuntime
 
@@ -83,7 +84,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var screenWork: DispatchWorkItem?
     var lastFrame: RenderFrame?
     var ignoredRunaways: Set<ProcessKey> = []
-    var lastStatusDot: ProcessFlag = .none
+    var lastStatusAttention: AttentionLevel = .nominal
+    private var packEvaluators: [String: RuleEvaluator] = [:]
+    private var lastEvaluatedByPack: [String: EvaluatedRules] = [:]
+    private var eventJournal = EventJournal(capacity: EventJournal.defaultCapacity)
+    private var currentAssessment = AttentionAssessment()
+    private var pauseStartedMonotonicNs: UInt64?
+    private var pauseStartedReason: PauseReason?
+    private var pendingResumeInfo: (gapSeconds: Double, reason: PauseReason)?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var routeStore: SCDynamicStore?
+    private var routeRunLoopSource: CFRunLoopSource?
+    private var lastSentinelTriggerNs: UInt64 = 0
+    private var pendingSentinelWork: DispatchWorkItem?
+    private var pendingSentinelSource: String?
+    private var sentinelFollowUpWork: DispatchWorkItem?
     var ticks = 0, blits = 0, skipped = 0
     var renderTimes: [Double] = []
     let started = ProcessInfo.processInfo.systemUptime
@@ -163,6 +178,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(accessibilityDisplayOptionsChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(self, selector: #selector(locked), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(unlocked), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
@@ -171,6 +187,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.addObserver(self, selector: #selector(thermalStateChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         center.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(occlusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        installSentinelPushListeners()
 
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         watcher = ConfigDirectoryWatcher(configURL: configURL) { [weak self] next in
@@ -182,6 +199,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     || next.hideInScreenCapture != self.config.hideInScreenCapture
                     || next.theme != self.config.theme
                 let needsRepaint = next.aiQuotasDisplay != self.config.aiQuotasDisplay
+                    || next.quietMode != self.config.quietMode
                 self.config = next
                 let targetTheme = PackTheme.theme(for: self.themeOverride ?? next.theme)
                 if self.packStore.activeTheme != targetTheme {
@@ -207,7 +225,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         initialBurstWork?.cancel(); initialBurstWork = nil
+        pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSource = nil
+        sentinelFollowUpWork?.cancel(); sentinelFollowUpWork = nil
         timer?.cancel(); timer = nil
+        memoryPressureSource?.cancel(); memoryPressureSource = nil
+        if let routeRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), routeRunLoopSource, .defaultMode)
+            CFRunLoopSourceInvalidate(routeRunLoopSource)
+            self.routeRunLoopSource = nil
+        }
+        routeStore = nil
         watcher?.stop(); packStore.stopWatching()
         packStore.clearLoadingSentinel()
         if let powerSource {
@@ -218,6 +245,159 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DistributedNotificationCenter.default().removeObserver(self)
         NotificationCenter.default.removeObserver(self)
         controllers.forEach { $0.teardown() }
+    }
+
+    private var effectiveQuietMode: Bool {
+        config.quietMode && !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    }
+
+    private func evaluator(for packID: String) -> RuleEvaluator {
+        if let existing = packEvaluators[packID] { return existing }
+        let created = RuleEvaluator()
+        packEvaluators[packID] = created
+        return created
+    }
+
+    private func installSentinelPushListeners() {
+        let memSource = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: tickQueue)
+        memSource.setEventHandler { [weak self, weak memSource] in
+            let event = memSource?.data ?? []
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let isRecoveryOnly = event.contains(.normal) && !event.contains(.warning) && !event.contains(.critical)
+                if isRecoveryOnly && self.currentAssessment.level == .nominal { return }
+                self.triggerOccludedSentinelProbe(source: "memory")
+            }
+        }
+        self.memoryPressureSource = memSource
+        memSource.resume()
+
+        var scCtx = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let callback: SCDynamicStoreCallBack = { _, _, info in
+            guard let info else { return }
+            let controller = Unmanaged<AppController>.fromOpaque(info).takeUnretainedValue()
+            controller.triggerOccludedSentinelProbe(source: "route")
+        }
+        if let store = SCDynamicStoreCreate(nil, "com.cbzehner.underlay.sentinel" as CFString, callback, &scCtx) {
+            let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] as CFArray
+            if SCDynamicStoreSetNotificationKeys(store, keys, nil),
+               let rlSource = SCDynamicStoreCreateRunLoopSource(nil, store, 0) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), rlSource, .defaultMode)
+                self.routeStore = store
+                self.routeRunLoopSource = rlSource
+            }
+        }
+    }
+
+    private static func sentinelPriority(_ source: String) -> Int {
+        switch source {
+        case "memory": return 3
+        case "thermal": return 2
+        default: return 1
+        }
+    }
+
+    private func triggerOccludedSentinelProbe(source: String) {
+        guard replaySnapshots == nil,
+              case .paused(.occluded) = PowerPolicy.decide(state: state, config: config) else { return }
+        let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+        let cooldownNs: UInt64 = 5_000_000_000
+        if lastSentinelTriggerNs > 0 && nowNs > lastSentinelTriggerNs {
+            let elapsed = nowNs - lastSentinelTriggerNs
+            if elapsed < cooldownNs {
+                // Coalesce burst notifications into one trailing probe instead of dropping late critical alerts.
+                if let existing = pendingSentinelSource {
+                    if Self.sentinelPriority(source) >= Self.sentinelPriority(existing) {
+                        pendingSentinelSource = source
+                    }
+                } else {
+                    pendingSentinelSource = source
+                }
+                if pendingSentinelWork == nil {
+                    let remainingMs = max(50, Int((cooldownNs - elapsed) / 1_000_000))
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        let nextSource = self.pendingSentinelSource ?? source
+                        self.pendingSentinelWork = nil
+                        self.pendingSentinelSource = nil
+                        self.triggerOccludedSentinelProbe(source: nextSource)
+                    }
+                    pendingSentinelWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(remainingMs), execute: work)
+                }
+                return
+            }
+        }
+        pendingSentinelWork?.cancel()
+        pendingSentinelWork = nil
+        pendingSentinelSource = nil
+        lastSentinelTriggerNs = nowNs
+        runOccludedSentinelSample(source: source, allowCpuFollowUp: source == "thermal")
+    }
+
+    private func runOccludedSentinelSample(source: String, allowCpuFollowUp: Bool) {
+        let onBattery = state.isOnBattery
+        let gen = generation
+        let sentinelCaps: SampleCapabilities = [.coreFast, .processes, .power, .networkRoute]
+        let sentinelGroups: MetricGroup = [.coreFast, .processes, .power, .networkRoute]
+        tickQueue.async { [weak self] in
+            guard let self else { return }
+            let sampleNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+            let snapshot = self.engine.sample(
+                at: sampleNs,
+                wallUnixSeconds: Date().timeIntervalSince1970,
+                capabilities: sentinelCaps,
+                isOnBattery: onBattery
+            )
+            let rawFrame = RenderFrame(
+                snapshot: snapshot,
+                cpuHistory: self.engine.cpuHistory.orderedElements(),
+                memoryHistory: self.engine.memoryHistory.orderedElements(),
+                netRxHistory: self.engine.netRxHistory.orderedElements(),
+                netTxHistory: self.engine.netTxHistory.orderedElements(),
+                powerWattsHistory: self.engine.powerWattsHistory.orderedElements(),
+                powerSystemWattsHistory: self.engine.powerSystemWattsHistory.orderedElements(),
+                diskReadHistory: self.engine.diskReadHistory.orderedElements(),
+                diskWriteHistory: self.engine.diskWriteHistory.orderedElements(),
+                netRttHistory: self.engine.netRttHistory.orderedElements(),
+                packError: self.packStore.lastErrorSummary()
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen else { return }
+                let frame = self.frameWithIgnored(rawFrame)
+                self.lastFrame = frame
+                // When thermal sentinel runs right after occlusion reset process baselines,
+                // schedule one 350ms delta sample so CPU% culprits (e.g. swift-frontend 612%) resolve accurately.
+                if allowCpuFollowUp, snapshot.processes?.isBaseline == true {
+                    self.sentinelFollowUpWork?.cancel()
+                    let followUp = DispatchWorkItem { [weak self] in
+                        guard let self, self.generation == gen else { return }
+                        self.sentinelFollowUpWork = nil
+                        self.runOccludedSentinelSample(source: source, allowCpuFollowUp: false)
+                    }
+                    self.sentinelFollowUpWork = followUp
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350), execute: followUp)
+                    return
+                }
+                let combined = self.evaluatePacksAndFoldJournal(
+                    frame: frame,
+                    sentinelSource: source,
+                    observedGroups: sentinelGroups
+                )
+                self.currentAssessment = combined
+                self.updateStatusIcon()
+            }
+        }
+    }
+
+    @objc func accessibilityDisplayOptionsChanged() {
+        rerenderLastFrame()
     }
 
     func readIsOnBattery() -> Bool {
@@ -273,13 +453,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func thermalStateChanged() {
         DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.getActiveCapabilities().contains(.power),
-                  case .active = PowerPolicy.decide(state: self.state, config: self.config) else { return }
-            let gen = self.generation
-            let onBattery = self.state.isOnBattery
-            self.tickQueue.async { [weak self] in
-                self?.emitSample(runProcNow: false, allowPurgeable: false, gen: gen, onBattery: onBattery)
+            guard let self else { return }
+            let currentDecision = PowerPolicy.decide(state: self.state, config: self.config)
+            if case .active = currentDecision, self.getActiveCapabilities().contains(.power) {
+                let gen = self.generation
+                let onBattery = self.state.isOnBattery
+                self.tickQueue.async { [weak self] in
+                    self?.emitSample(runProcNow: false, allowPurgeable: false, gen: gen, onBattery: onBattery)
+                }
+            } else if case .paused(.occluded) = currentDecision {
+                let thermal = ProcessInfo.processInfo.thermalState
+                if thermal == .serious || thermal == .critical || self.currentAssessment.level != .nominal {
+                    self.triggerOccludedSentinelProbe(source: "thermal")
+                }
             }
         }
     }
@@ -295,7 +481,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reschedule()
         if !state.allSurfacesOccluded, let frame = lastFrame,
            let controller = controllers.first(where: { $0.window === window && !$0.isOccluded }) {
-            record(controller.render(frame: frame, force: true), for: controller)
+            let evaluated = lastEvaluatedByPack[controller.pack.id]
+            record(controller.render(frame: frame, evaluated: evaluated, quietMode: effectiveQuietMode, force: true), for: controller)
         }
     }
 
@@ -415,8 +602,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let existing = lastFrame else { return }
         let updated = frameWithIgnored(existing)
         lastFrame = updated
+        let quiet = effectiveQuietMode
         for ctrl in controllers where !ctrl.isOccluded {
-            record(ctrl.render(frame: updated), for: ctrl)
+            let evaluated = lastEvaluatedByPack[ctrl.pack.id]
+            record(ctrl.render(frame: updated, evaluated: evaluated, quietMode: quiet, force: true), for: ctrl)
         }
     }
 
@@ -424,7 +613,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if lastFrame?.snapshot.processes != nil {
             replaceLastFrameSnapshot { $0.processes = nil }
         }
-        updateStatusIcon()
     }
 
     private func clearStalePowerSnapshot() {
@@ -509,7 +697,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case .failure(let reason):
                         return .failure(reason)
                     case .success(let plan):
-                        if let ctrl = DisplaySurfaceController(screen: screen, pack: pack, mode: requestedMode, hideInScreenCapture: config.hideInScreenCapture, plan: plan, hiddenPanels: hidden) {
+                        let eval = self.evaluator(for: pack.id)
+                        if let ctrl = DisplaySurfaceController(screen: screen, pack: pack, mode: requestedMode, hideInScreenCapture: config.hideInScreenCapture, plan: plan, hiddenPanels: hidden, evaluator: eval) {
                             return .success(ctrl)
                         }
                         return .failure(.invalidLayout)
@@ -550,10 +739,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.hasActiveDisplays = !controllers.isEmpty
         state.allSurfacesOccluded = !controllers.isEmpty && controllers.allSatisfy(\.isOccluded)
         updateActiveCapabilities()
+        let activePackIDs = Set(controllers.map(\.pack.id))
+        packEvaluators = packEvaluators.filter { activePackIDs.contains($0.key) }
+        lastEvaluatedByPack = lastEvaluatedByPack.filter { activePackIDs.contains($0.key) }
         if let existing = lastFrame {
             let frame = frameWithIgnored(existing)
             lastFrame = frame
-            for controller in controllers { record(controller.render(frame: frame, force: true), for: controller) }
+            let quiet = effectiveQuietMode
+            for controller in controllers {
+                let evaluated = lastEvaluatedByPack[controller.pack.id]
+                record(controller.render(frame: frame, evaluated: evaluated, quietMode: quiet, force: true), for: controller)
+            }
         }
         reschedule()
     }
@@ -569,16 +765,105 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             replaceLastFrameSnapshot { snap in
                 snap.processes?.runaways.removeAll { $0.key == key }
             }
+            if let frame = lastFrame {
+                currentAssessment = evaluatePacksAndFoldJournal(frame: frame)
+            }
         }
         updateStatusIcon()
     }
 
+    private func evaluatePacksAndFoldJournal(
+        frame: RenderFrame,
+        sentinelSource: String? = nil,
+        observedGroups: MetricGroup? = nil
+    ) -> AttentionAssessment {
+        let resumeInfo = (sentinelSource == nil) ? pendingResumeInfo : nil
+        if sentinelSource == nil { pendingResumeInfo = nil }
+        let isResume = resumeInfo != nil
+
+        var seenPacks = Set<String>()
+        var combinedProvenance: [RuleProvenance] = []
+        var combinedPanelAttention: [String: AttentionLevel] = [:]
+        var combinedGlobal = RuleOverride()
+        var combinedPerPanel: [String: RuleOverride] = [:]
+        var maxEvalLevel: AttentionLevel = .nominal
+
+        for ctrl in controllers {
+            let pid = ctrl.pack.id
+            guard seenPacks.insert(pid).inserted else { continue }
+            let eval: EvaluatedRules
+            if let observedGroups {
+                // Partial occluded Sentinel probes only evaluate rules whose domains were sampled;
+                // do not mutate the persistent pack evaluator with nil unsampled domains.
+                let sampledRules = ctrl.pack.rules.filter { observedGroups.isSuperset(of: $0.metric.group) }
+                eval = RuleEvaluator().evaluate(
+                    rules: sampledRules,
+                    sampleMonotonicNs: frame.snapshot.monotonicNs,
+                    wallUnixSeconds: frame.snapshot.wallUnixSeconds,
+                    isPostPauseResume: false
+                ) { frame.resolveMetric($0) }
+            } else {
+                eval = evaluator(for: pid).evaluate(
+                    rules: ctrl.pack.rules,
+                    sampleMonotonicNs: frame.snapshot.monotonicNs,
+                    wallUnixSeconds: frame.snapshot.wallUnixSeconds,
+                    isPostPauseResume: isResume
+                ) { frame.resolveMetric($0) }
+                lastEvaluatedByPack[pid] = eval
+            }
+            combinedProvenance.append(contentsOf: eval.provenance)
+            for (panelID, level) in eval.panelAttention {
+                combinedPanelAttention[panelID] = max(combinedPanelAttention[panelID] ?? .nominal, level)
+            }
+            if eval.global != RuleOverride() { combinedGlobal = eval.global }
+            for (panelID, ov) in eval.perPanel { combinedPerPanel[panelID] = ov }
+            maxEvalLevel = max(maxEvalLevel, eval.maxAttention)
+        }
+
+        let mergedEval = EvaluatedRules(
+            global: combinedGlobal,
+            perPanel: combinedPerPanel,
+            provenance: combinedProvenance,
+            panelAttention: combinedPanelAttention,
+            maxAttention: maxEvalLevel
+        )
+        _ = eventJournal.fold(
+            frame: frame,
+            evaluated: mergedEval,
+            isPostPauseResume: isResume,
+            pauseGapSeconds: resumeInfo?.gapSeconds,
+            pauseReason: resumeInfo?.reason,
+            sentinelSource: sentinelSource,
+            observedGroups: observedGroups
+        )
+        let assessment = AttentionAssessment.assess(
+            frame: frame,
+            evaluated: mergedEval,
+            isPostPauseResume: isResume
+        )
+        if observedGroups != nil {
+            let activeSignals = eventJournal.currentActiveSignals
+            let activeMax = activeSignals.map(\.level).max() ?? .nominal
+            return AttentionAssessment(
+                level: max(assessment.level, activeMax),
+                signals: activeSignals,
+                panelLevels: assessment.panelLevels,
+                provenance: assessment.provenance
+            )
+        }
+        return assessment
+    }
+
     private func updateStatusIcon(force: Bool = false) {
-        let topFlag = activeRunaways().first?.flag ?? .none
-        guard force || topFlag != lastStatusDot else { return }
-        lastStatusDot = topFlag
+        let attentionLevel = currentAssessment.level
+        let topSignalTitle = currentAssessment.signals.first?.title
+        statusItem?.button?.toolTip = (attentionLevel == .needsYou && topSignalTitle != nil)
+            ? "Underlay — \(topSignalTitle!)"
+            : "Underlay"
+        guard force || attentionLevel != lastStatusAttention else { return }
+        lastStatusAttention = attentionLevel
         let image: NSImage
-        if topFlag == .none {
+        if attentionLevel != .needsYou {
             image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
                 NSColor.black.setFill()
                 for (y, width) in [(12.0, 14.0), (8.0, 10.0), (4.0, 6.0)] { NSRect(x: 2, y: y, width: width, height: 2).fill() }
@@ -586,9 +871,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             image.isTemplate = true
         } else {
-            let dotColor: NSColor = topFlag == .wakeups
-                ? NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
-                : NSColor(srgbRed: 0.984, green: 0.443, blue: 0.522, alpha: 1.0)
+            let dotColor = NSColor(srgbRed: 0.984, green: 0.443, blue: 0.522, alpha: 1.0)
             image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
                 NSColor.labelColor.setFill()
                 for (y, width) in [(12.0, 10.0), (8.0, 10.0), (4.0, 6.0)] { NSRect(x: 2, y: y, width: width, height: 2).fill() }
@@ -682,6 +965,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.generation == gen else { return }
             let frame = self.frameWithIgnored(rawFrame)
             self.lastFrame = frame; self.ticks += 1
+            self.currentAssessment = self.evaluatePacksAndFoldJournal(frame: frame)
             self.updateStatusIcon()
             if self.sentinelTicksRemaining > 0 {
                 self.sentinelTicksRemaining -= 1
@@ -700,8 +984,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.rebuildDisplays()
                 return
             }
+            let quiet = self.effectiveQuietMode
             for controller in self.controllers where !controller.isOccluded {
-                self.record(controller.render(frame: frame), for: controller)
+                let evaluated = self.lastEvaluatedByPack[controller.pack.id]
+                self.record(controller.render(frame: frame, evaluated: evaluated, quietMode: quiet), for: controller)
             }
         }
     }
@@ -709,10 +995,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func reschedule() {
         let next = PowerPolicy.decide(state: state, config: config)
         guard next != decision || state.isOnBattery != scheduledOnBattery else { return }
+        let prevDecision = decision
         decision = next; scheduledOnBattery = state.isOnBattery; generation += 1
         initialBurstWork?.cancel(); initialBurstWork = nil
+        pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSource = nil
+        sentinelFollowUpWork?.cancel(); sentinelFollowUpWork = nil
         timer?.cancel(); timer = nil
         guard case let .active(interval, leeway) = next else {
+            if case let .paused(reason) = next {
+                if pauseStartedMonotonicNs == nil {
+                    pauseStartedMonotonicNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+                }
+                pauseStartedReason = reason
+            }
             clearStaleProcessSnapshot()
             clearStalePowerSnapshot()
             clearStaleStorageSnapshot()
@@ -722,8 +1017,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleDevPulseSnapshot()
             clearStaleDevPortsSnapshot()
             clearStaleEgressAtlasSnapshot()
+            if case .paused(let reason) = next, reason != .occluded {
+                currentAssessment = AttentionAssessment()
+                updateStatusIcon()
+            }
             return
         }
+        if case .paused = prevDecision, let startedNs = pauseStartedMonotonicNs, let reason = pauseStartedReason {
+            let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+            if nowNs > startedNs {
+                let gap = Double(nowNs - startedNs) / 1e9
+                if gap >= EventJournal.minRecordedPauseSeconds {
+                    pendingResumeInfo = (gapSeconds: gap, reason: reason)
+                }
+            }
+        }
+        pauseStartedMonotonicNs = nil
+        pauseStartedReason = nil
         let gen = generation
         let onBattery = state.isOnBattery
         let procMod = onBattery ? max(1, 9_000 / max(1, interval)) : max(1, 4_000 / max(1, interval))
@@ -772,13 +1082,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add("Recovered to built-in Workstation after unclean exit", nil)
         }
 
+        let cachedRunaways = activeRunaways(verifyAlive: false)
         let culprits = activeRunaways(verifyAlive: true)
-        if culprits.isEmpty && lastStatusDot != .none {
-            clearStaleProcessSnapshot()
+        if cachedRunaways.count != culprits.count {
+            let aliveKeys = Set(culprits.map(\.key))
+            for stale in cachedRunaways where !aliveKeys.contains(stale.key) {
+                removeRunawayFromLastFrame(stale.key)
+            }
         }
-        if !culprits.isEmpty {
+        let nonRunawaySignals = currentAssessment.signals.filter { $0.sourceKey != "sys:runaway" && $0.sourceKey != "sys:wakeups" }
+        if !culprits.isEmpty || !nonRunawaySignals.isEmpty {
             menu.addItem(.separator())
-            add("Needs Attention", nil)
+            add(currentAssessment.level == .needsYou ? "Needs Attention" : "Active Highlights", nil)
             let cores = Double(lastFrame?.logicalCoreCount ?? max(1, ProcessInfo.processInfo.processorCount))
             func populateCulpritActions(_ target: NSMenu, row: ProcessRow) {
                 let canQuit = Self.canSafelySignal(row: row)
@@ -810,7 +1125,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 add("● \(row.name) · \(formatRunawayTag(row))", nil)
                 add(String(format: "   PID %d · %.2fc (%.1f%% Mac) · %@", row.key.pid, coresVal, macPct, memStr), nil)
                 populateCulpritActions(menu, row: row)
-            } else {
+            } else if culprits.count > 1 {
                 for row in culprits.prefix(3) {
                     let macPct = row.cpuPercent / cores
                     let title = String(format: "● %@ · %@ (%.1f%% Mac)", row.name, formatRunawayTag(row), macPct)
@@ -823,7 +1138,47 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     menu.addItem(item)
                 }
             }
+            for sig in nonRunawaySignals.prefix(4) {
+                let marker = sig.level == .needsYou ? "●" : "◦"
+                let item = NSMenuItem(title: "\(marker) \(sig.title)", action: #selector(copyTextItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = "\(sig.title) — \(sig.detail)"
+                item.toolTip = "Why: \(sig.detail)\nClick to copy."
+                menu.addItem(item)
+            }
         }
+        menu.addItem(.separator())
+
+        let recentCount = eventJournal.events.count
+        let recentTitle = recentCount > 0 ? "Recent Events (\(recentCount))" : "Recent Events"
+        let recentItem = NSMenuItem(title: recentTitle, action: nil, keyEquivalent: "")
+        let recentMenu = NSMenu(title: "Recent Events")
+        if eventJournal.events.isEmpty {
+            addTo(recentMenu, "No notable events yet", nil)
+        } else {
+            for event in eventJournal.events.suffix(12).reversed() {
+                let line = event.formattedLine()
+                let item = NSMenuItem(title: line, action: #selector(copyTextItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = event.detail.map { "\(line) — \($0)" } ?? line
+                var tipParts: [String] = []
+                if let detail = event.detail, !detail.isEmpty { tipParts.append("Why: \(detail)") }
+                if let bm = event.bookmark {
+                    var snap = "CPU \(bm.cpuPercent)% · MEM \(bm.memoryPercent)% (\(bm.memoryPressure.label))"
+                    if let name = bm.topCulpritName, let cpu = bm.topCulpritCpuPct {
+                        snap += " · Top: \(name) \(Int(cpu.rounded()))%"
+                    }
+                    tipParts.append(snap)
+                }
+                tipParts.append("Click to copy.")
+                item.toolTip = tipParts.joined(separator: "\n")
+                recentMenu.addItem(item)
+            }
+            recentMenu.addItem(.separator())
+            addTo(recentMenu, "Clear Recent Events", #selector(clearEventJournal))
+        }
+        recentItem.submenu = recentMenu
+        menu.addItem(recentItem)
         menu.addItem(.separator())
 
         let descriptors = packStore.allDescriptors()
@@ -926,6 +1281,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let settingsMenu = NSMenu(title: "Settings")
+        addTo(settingsMenu, "Calm Mode (Dim Nominal Panels)", #selector(toggleQuietMode), checked: config.quietMode, toolTip: "Softens nominal panels via leaf colors while keeping alerts vivid. Automatically bypassed when macOS Increase Contrast is enabled.")
         addTo(settingsMenu, "Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
         addTo(settingsMenu, "Show AI Quotas as Remaining (% Left)", #selector(toggleAIQuotasDisplay), checked: config.aiQuotasDisplay == .remaining, toolTip: "Switch AI Quotas table bars and percentages between % Used and % Left.")
         addTo(settingsMenu, "Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
@@ -1010,6 +1366,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleHidden() { state.isHidden.toggle(); rebuildDisplays() }
     @objc func toggleLowPower() { config.pauseOnLowPower.toggle(); save(); reschedule() }
+    @objc func toggleQuietMode() {
+        config.quietMode.toggle()
+        save()
+        rerenderLastFrame()
+    }
+    @objc func clearEventJournal() {
+        eventJournal.clear()
+    }
+    @objc func copyTextItem(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
     @objc func toggleAIQuotasDisplay() {
         config.aiQuotasDisplay = (config.aiQuotasDisplay == .used) ? .remaining : .used
         save()
@@ -1124,13 +1494,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if ignoredRunaways.count > 64 {
             ignoredRunaways = ignoredRunaways.filter { DarwinProcessProbe.verifyStartAbstime(pid: $0.pid, expected: $0.startAbstime) }
         }
-        updateStatusIcon()
         if let existing = lastFrame {
             let updated = frameWithIgnored(existing)
             lastFrame = updated
+            currentAssessment = evaluatePacksAndFoldJournal(frame: updated)
+            updateStatusIcon()
+            let quiet = effectiveQuietMode
             for controller in controllers where !controller.isOccluded {
-                record(controller.render(frame: updated, force: true), for: controller)
+                let evaluated = lastEvaluatedByPack[controller.pack.id]
+                record(controller.render(frame: updated, evaluated: evaluated, quietMode: quiet, force: true), for: controller)
             }
+        } else {
+            updateStatusIcon()
         }
     }
 
@@ -1151,7 +1526,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "activePacks": controllers.map { "\($0.pack.id):\($0.mode.rawValue)" },
                 "ticks": ticks, "blits": blits, "skippedUnchanged": skipped,
                 "avgRenderUs": sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count),
-                "p95RenderUs": sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))],
+                "p95RenderUs": nearestRankPercentile(sorted, fraction: 0.95),
+                "attention": currentAssessment.level.shortKey,
+                "journalEvents": eventJournal.events.count,
+                "quietMode": effectiveQuietMode,
                 "lastQuantized": quantized
             ]
             if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),

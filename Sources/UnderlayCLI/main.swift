@@ -82,10 +82,45 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
 
             // Warm baseline so recorded snapshots carry real deltas immediately.
             _ = recEngine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: recCaps)
+            // Stream directly to a 0600 temp file (or stdout for `-`) so long traces stay O(1) memory
+            // and never lose recorded frames on early termination.
             let startedNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
             let deadlineNs: UInt64? = recDurationSec.map { startedNs &+ UInt64(($0 * 1e9).rounded()) }
-            var recorded: [TelemetrySnapshot] = []
-            recorded.reserveCapacity(min(effectiveCount, 1024))
+            var outURL: URL? = nil
+            var tmpURL: URL? = nil
+            var outFD: Int32 = -1
+            if target != "-" {
+                let resolved = URL(fileURLWithPath: (target as NSString).expandingTildeInPath)
+                let dir = resolved.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let temp = dir.appendingPathComponent(".underlay-trace-\(UUID().uuidString).tmp")
+                let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+                guard fd >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                outURL = resolved
+                tmpURL = temp
+                outFD = fd
+            }
+            defer {
+                if outFD >= 0 { close(outFD) }
+                if let tmpURL { try? FileManager.default.removeItem(at: tmpURL) }
+            }
+            func writeAll(_ data: Data, to fd: Int32) throws {
+                try data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var written = 0
+                    while written < raw.count {
+                        let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        written += n
+                    }
+                }
+            }
+            var recordedCount = 0
             var lastPurgeNs: UInt64 = 0
             for idx in 0..<effectiveCount {
                 let waitMs: UInt64 = (idx == 0) ? min(recIntervalMs, 400) : recIntervalMs
@@ -110,25 +145,26 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 let needPurge = (lastPurgeNs == 0 || (t > lastPurgeNs && t - lastPurgeNs >= 30_000_000_000))
                 if needPurge { lastPurgeNs = t }
                 let snap = recEngine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? recFullCaps : recCaps)
+                let line = try TelemetryTraceCodec.encodeLine(snap)
                 if target == "-" {
-                    print(try TelemetryTraceCodec.encodeLine(snap))
+                    print(line)
                     fflush(stdout)
                 } else {
-                    recorded.append(snap)
+                    try writeAll(Data((line + "\n").utf8), to: outFD)
                 }
+                recordedCount += 1
             }
-            if target != "-" {
-                let outURL = URL(fileURLWithPath: (target as NSString).expandingTildeInPath)
-                let dir = outURL.deletingLastPathComponent()
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let tmpURL = dir.appendingPathComponent(".underlay-trace-\(UUID().uuidString).tmp")
-                defer { try? FileManager.default.removeItem(at: tmpURL) }
-                let data = try TelemetryTraceCodec.encodeNDJSON(recorded)
-                try data.write(to: tmpURL, options: .withoutOverwriting)
-                guard rename(tmpURL.path, outURL.path) == 0 else {
+            if let outURL, let tmpPath = tmpURL?.path {
+                guard recordedCount > 0 else {
+                    throw TelemetryTraceError("Trace contains no snapshot records")
+                }
+                close(outFD)
+                outFD = -1
+                guard rename(tmpPath, outURL.path) == 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                fputs("Recorded \(recorded.count) samples to \(outURL.path)\n", stderr)
+                tmpURL = nil
+                fputs("Recorded \(recordedCount) samples to \(outURL.path)\n", stderr)
             }
         } else if command == "replay" {
             guard let tracePath = options.first, !tracePath.hasPrefix("--") else {
@@ -171,11 +207,38 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 let transitions: [[String: Any]] = result.ruleTransitions.map {
                     ["frameIndex": $0.frameIndex, "monotonicNs": $0.monotonicNs, "panel": $0.panelID, "chrome": $0.chrome.rawValue, "entered": $0.entered]
                 }
+                let lastSnap = snapshots.last
+                let provenance: [[String: Any]] = result.finalProvenance.map { p in
+                    [
+                        "panel": p.panelID ?? "global",
+                        "metric": p.metric.rawValue,
+                        "level": p.attentionLevel.shortKey,
+                        "consecutiveSamples": p.consecutiveSamples,
+                        "onsetObservedAfterResume": p.onsetObservedAfterResume,
+                        "explanation": p.explanation(nowMonotonicNs: lastSnap?.monotonicNs, nowWallUnixSeconds: lastSnap?.wallUnixSeconds),
+                    ]
+                }
+                let events: [[String: Any]] = result.journalEvents.map { ev in
+                    var dict: [String: Any] = [
+                        "id": ev.id,
+                        "monotonicNs": ev.monotonicNs,
+                        "kind": ev.kind.rawValue,
+                        "level": ev.level.shortKey,
+                        "sourceKey": ev.sourceKey,
+                        "summary": ev.summary,
+                        "repeatCount": ev.repeatCount,
+                    ]
+                    if let detail = ev.detail { dict["detail"] = detail }
+                    return dict
+                }
                 try printJSON([
                     "pack": pack.id,
                     "mode": replayMode.rawValue,
                     "theme": (theme ?? PackTheme.default).id.rawValue,
                     "frameCount": result.frameCount,
+                    "attention": result.finalAttention.shortKey,
+                    "provenance": provenance,
+                    "events": events,
                     "ruleActivations": result.ruleActivations,
                     "ruleTransitions": transitions,
                     "collapseTransitions": result.collapseTransitions,
@@ -185,13 +248,29 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     "p95EvalUs": result.p95EvalUs,
                 ])
             } else {
-                print(String(format: "Replay %@ [%@/%@] frames=%d transitions=%d collapses=%d rows=%d avg=%.1fµs p95=%.1fµs",
+                print(String(format: "Replay %@ [%@/%@] attention=%@ frames=%d transitions=%d events=%d collapses=%d rows=%d avg=%.1fµs p95=%.1fµs",
                              pack.id, (theme ?? PackTheme.default).id.rawValue, replayMode.rawValue,
-                             result.frameCount, result.ruleTransitions.count, result.collapseTransitions,
+                             result.finalAttention.shortKey,
+                             result.frameCount, result.ruleTransitions.count, result.journalEvents.count, result.collapseTransitions,
                              result.projectedTableRows, result.avgEvalUs, result.p95EvalUs))
                 for t in result.ruleTransitions {
                     let verb = t.entered ? "ENTER" : "EXIT"
                     print("  #\(t.frameIndex) \(verb) panel=\(t.panelID) chrome=\(t.chrome.rawValue)")
+                }
+                if !result.finalProvenance.isEmpty {
+                    let lastSnap = snapshots.last
+                    print("  Why highlighted:")
+                    for p in result.finalProvenance {
+                        let scope = p.panelID ?? "global"
+                        let why = p.explanation(nowMonotonicNs: lastSnap?.monotonicNs, nowWallUnixSeconds: lastSnap?.wallUnixSeconds)
+                        print("    [\(p.attentionLevel.shortKey)] \(scope): \(why)")
+                    }
+                }
+                if !result.journalEvents.isEmpty {
+                    print("  Journal:")
+                    for ev in result.journalEvents {
+                        print("    [\(ev.level.shortKey)] \(ev.formattedLine())")
+                    }
                 }
             }
         } else if command == "bench" {
@@ -216,7 +295,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     guard let m = PackMode(rawValue: val.lowercased()) else { throw PackValidationError("Invalid --mode '\(val)'") }
                     benchMode = m
                 case "--iterations":
-                    guard let n = Int(val), n > 0 else { throw PackValidationError("Invalid --iterations") }
+                    guard let n = Int(val), n > 0, n <= 100_000 else { throw PackValidationError("Invalid --iterations (1..100000)") }
                     benchIters = n
                 default:
                     throw PackValidationError("Unknown bench option '\(tok)'")
@@ -244,7 +323,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                 allFrameTimesUs.sort()
                 let totalFrames = allFrameTimesUs.count
                 let avgFrameUs = allFrameTimesUs.isEmpty ? 0 : allFrameTimesUs.reduce(0, +) / Double(totalFrames)
-                let p95FrameUs = allFrameTimesUs.isEmpty ? 0 : allFrameTimesUs[min(totalFrames - 1, Int(ceil(Double(totalFrames) * 0.95)) - 1)]
+                let p95FrameUs = nearestRankPercentile(allFrameTimesUs, fraction: 0.95)
                 if asJSON {
                     try printJSON([
                         "kind": "trace-replay",

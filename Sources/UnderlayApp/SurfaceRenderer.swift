@@ -342,11 +342,14 @@ final class DisplaySurfaceController {
     let plan: ResolvedDisplayPlan
     let hiddenPanels: Set<String>
     private let scale: CGFloat
-    private let evaluator = RuleEvaluator()
+    private let evaluator: RuleEvaluator
+    private let quietThemeStyle: ThemeStyle
+    var currentThemeStyle: ThemeStyle
     private var panelNodes: [PanelNode] = []
-    private var lastText: [Int: (String, RGBA8, RGBA8)] = [:]
+    private var lastText: [Int: (String, RGBA8, RGBA8, Bool)] = [:]
     private var lastSignature: String?
     private var lastEvaluated: EvaluatedRules?
+    private var lastQuietMode: Bool?
 
     var isOccluded: Bool { plan.panels.isEmpty ? false : !window.occlusionState.contains(.visible) }
     var requiredGroups: MetricGroup { plan.requiredGroups }
@@ -377,7 +380,8 @@ final class DisplaySurfaceController {
         screen: NSScreen, pack: CompiledPack, mode: PackMode, hideInScreenCapture: Bool,
         plan resolvedPlan: ResolvedDisplayPlan? = nil,
         aggregateBudgetUsed: ResourceEstimate = ResourceEstimate(),
-        hiddenPanels: Set<String> = []
+        hiddenPanels: Set<String> = [],
+        evaluator: RuleEvaluator = RuleEvaluator()
     ) {
         guard let identity = DisplayIdentity(screen: screen) else { return nil }
         let visible = screen.visibleFrame
@@ -399,6 +403,9 @@ final class DisplaySurfaceController {
         self.plan = plan
         self.hiddenPanels = hiddenPanels.intersection(plan.collapsiblePanelIDs)
         self.scale = screen.backingScaleFactor
+        self.evaluator = evaluator
+        self.quietThemeStyle = pack.themeStyle.quieted()
+        self.currentThemeStyle = pack.themeStyle
 
         let wb = plan.windowBounds
         let winFrame = plan.panels.isEmpty
@@ -672,15 +679,29 @@ final class DisplaySurfaceController {
         try png.write(to: url, options: .atomic)
     }
 
-    func advanceRules(for frame: RenderFrame) {
-        _ = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) {
+    func advanceRules(for frame: RenderFrame, isPostPauseResume: Bool = false) {
+        _ = evaluator.evaluate(
+            rules: pack.rules,
+            sampleMonotonicNs: frame.snapshot.monotonicNs,
+            wallUnixSeconds: frame.snapshot.wallUnixSeconds,
+            isPostPauseResume: isPostPauseResume
+        ) {
             frame.resolveMetric($0)
         }
     }
 
-    func render(frame: RenderFrame, force: Bool = false) -> Double? {
+    func render(
+        frame: RenderFrame,
+        evaluated evaluatedOverride: EvaluatedRules? = nil,
+        quietMode: Bool = false,
+        force: Bool = false
+    ) -> Double? {
         guard !plan.panels.isEmpty else { return nil }
-        let evaluated = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) { frame.resolveMetric($0) }
+        let evaluated = evaluatedOverride ?? evaluator.evaluate(
+            rules: pack.rules,
+            sampleMonotonicNs: frame.snapshot.monotonicNs,
+            wallUnixSeconds: frame.snapshot.wallUnixSeconds
+        ) { frame.resolveMetric($0) }
         let q = frame.snapshot.quantized
         let coreSig = requiredGroups.contains(.perCore) ? frame.snapshot.cpu.perCoreBusy.map { Int(($0 * 16).rounded()) }.description : ""
         let procSig = requiredGroups.contains(.processes) ? (frame.snapshot.processes.map {
@@ -790,17 +811,23 @@ final class DisplaySurfaceController {
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
         let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(agentSig)-\(devSig)-\(portsSig)-\(atlasSig)-\(seriesSig)"
-        guard force || sig != lastSignature || evaluated != lastEvaluated else { return nil }
+        guard force || sig != lastSignature || evaluated != lastEvaluated || quietMode != lastQuietMode else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
 
         withDisabledActions {
             var widgetIndex = 0
+            defer { currentThemeStyle = pack.themeStyle }
             for pNode in panelNodes {
-                let eff = evaluated.effectivePanel(pNode.base)
-                pNode.chromeView.apply(effectivePanel: eff)
+                let rawEff = evaluated.effectivePanel(pNode.base)
+                let panelAttention = evaluated.attention(for: pNode.base.id)
+                let isPanelQuiet = quietMode && panelAttention == .nominal && rawEff == pNode.base
+                let activeStyle = isPanelQuiet ? quietThemeStyle : pack.themeStyle
+                currentThemeStyle = activeStyle
+                let eff = isPanelQuiet ? pack.themeStyle.quietedPanel(rawEff) : rawEff
+                pNode.chromeView.apply(effectivePanel: eff, palette: activeStyle.palette)
 
-                let accentOverride = (eff.accent != pNode.base.accent) ? eff.accent : nil
+                let accentOverride: RGBA8? = (eff.accent != pNode.base.accent) ? eff.accent : nil
 
                 for node in pNode.widgets {
                     defer { widgetIndex += 1 }
@@ -808,13 +835,23 @@ final class DisplaySurfaceController {
                     case .text(let w, let slot):
                         guard let tmpl = w.template else { continue }
                         let rendered = tmpl.render { frame.resolveMetric($0) }
-                        let color = (w.color == pNode.base.accent ? (accentOverride ?? w.color) : w.color)
-                        if !force, let prev = lastText[widgetIndex], prev.0 == rendered && prev.1 == color && prev.2 == eff.accent { continue }
-                        lastText[widgetIndex] = (rendered, color, eff.accent)
+                        let color: RGBA8
+                        if w.color == pNode.base.accent {
+                            color = accentOverride ?? w.color
+                        } else if isPanelQuiet && w.color == pack.themeStyle.palette.ink {
+                            color = activeStyle.palette.ink
+                        } else if isPanelQuiet && w.color == pack.themeStyle.palette.muted {
+                            color = activeStyle.palette.muted
+                        } else {
+                            color = w.color
+                        }
+                        if !force, let prev = lastText[widgetIndex],
+                           prev.0 == rendered && prev.1 == color && prev.2 == eff.accent && prev.3 == isPanelQuiet { continue }
+                        lastText[widgetIndex] = (rendered, color, eff.accent, isPanelQuiet)
                         renderThemedText(widget: w, slot: slot, rendered: rendered, color: color, panelAccent: eff.accent, chromeLayout: pNode.chromeLayout)
 
                     case .plot(let w, let plotSlot, let axisSlot, let axisState):
-                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: accentOverride)
+                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: accentOverride, isQuiet: isPanelQuiet)
 
                     case .arc(let w, _, let sweep):
                         guard let metric = w.bind.first, case .number(let n) = frame.resolveMetric(metric) else { continue }
@@ -824,7 +861,7 @@ final class DisplaySurfaceController {
 
                     case .segments(let w, let segs):
                         guard let metric = w.bind.first else { continue }
-                        let pal = pack.themeStyle.palette
+                        let pal = themeStyle.palette
                         let primary = accentOverride ?? w.color
                         let offColor = cgColor(RGBA8(r: pal.ink.r, g: pal.ink.g, b: pal.ink.b, a: 22))
                         if metric == .memorySegments {
@@ -927,12 +964,13 @@ final class DisplaySurfaceController {
 
         lastSignature = sig
         lastEvaluated = evaluated
+        lastQuietMode = quietMode
         return Double(DispatchTime.now().uptimeNanoseconds - start) / 1000
     }
 
     private func renderPlot(
         widget w: CompiledWidget, plotSlot: SurfaceSlot, axisSlot: SurfaceSlot?,
-        axisState: PlotAxisState, frame: RenderFrame, accentOverride: RGBA8?
+        axisState: PlotAxisState, frame: RenderFrame, accentOverride: RGBA8?, isQuiet: Bool
     ) {
         let primary = accentOverride ?? w.color
         let secondary = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11)
@@ -985,11 +1023,12 @@ final class DisplaySurfaceController {
                 }
             }
             let bindTag = w.bind.map(\.rawValue).joined(separator: ",")
-            let modeKey = isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isMs ? (isMirror ? "msm-\(Int(maxV))" : "ms-\(Int(maxV))") : (isRate ? (isMirror ? "rm-\(bindTag)-\(Int(maxV))" : "rs-\(bindTag)-\(Int(maxV))") : (isMirror ? "pm" : "ps"))))
+            let qTag = isQuiet ? "q" : "v"
+            let modeKey = "\(qTag)-" + (isSignedWatts ? "wm-\(Int(maxV))" : (isSystemWatts ? (isMirror ? "w2m-\(Int(maxV))" : "ws-\(Int(maxV))") : (isMs ? (isMirror ? "msm-\(Int(maxV))" : "ms-\(Int(maxV))") : (isRate ? (isMirror ? "rm-\(bindTag)-\(Int(maxV))" : "rs-\(bindTag)-\(Int(maxV))") : (isMirror ? "pm" : "ps")))))
             if axisState.lastAxisKey != modeKey {
                 axisState.lastAxisKey = modeKey
-                let atlas = GlyphAtlasCache.shared.atlas(size: 9.5, scale: axisSlot.scale, fontStyle: pack.themeStyle.bodyFont)
-                let muted = pack.themeStyle.palette.muted
+                let atlas = GlyphAtlasCache.shared.atlas(size: 9.5, scale: axisSlot.scale, fontStyle: themeStyle.bodyFont)
+                let muted = themeStyle.palette.muted
                 let topLabel: String
                 let midLabel: String
                 let botLabel: String
@@ -1052,12 +1091,12 @@ final class DisplaySurfaceController {
 
     private func renderTable(widget w: CompiledWidget, slot: SurfaceSlot, frame: RenderFrame, panelAccent: RGBA8) {
         let s = slot.scale
-        let bodyFont = pack.themeStyle.bodyFont
-        let pal = pack.themeStyle.palette
+        let bodyFont = themeStyle.bodyFont
+        let pal = themeStyle.palette
         let atlas = GlyphAtlasCache.shared.atlas(size: CGFloat(w.fontSize), scale: s, fontStyle: bodyFont)
         let hdrAtlas = GlyphAtlasCache.shared.atlas(size: max(9.5, CGFloat(w.fontSize) - 1.5), scale: s, fontStyle: bodyFont, bold: true)
-        let pillAtlas = GlyphAtlasCache.shared.atlas(size: max(9.0, CGFloat(w.fontSize) - 1.5), scale: s, fontStyle: bodyFont, bold: pack.themeStyle.pillStyle == .lcarsPill || pack.themeStyle.pillStyle == .crtReverseVideo)
-        let normalInk = w.color
+        let pillAtlas = GlyphAtlasCache.shared.atlas(size: max(9.0, CGFloat(w.fontSize) - 1.5), scale: s, fontStyle: bodyFont, bold: themeStyle.pillStyle == .lcarsPill || themeStyle.pillStyle == .crtReverseVideo)
+        let normalInk = (w.color == pack.themeStyle.palette.ink) ? pal.ink : w.color
         let mutedInk = pal.muted
         let dividerCol = RGBA8(r: pal.hairline.r, g: pal.hairline.g, b: pal.hairline.b, a: max(32, min(140, pal.hairline.a)))
         let accent = w.secondaryColor ?? panelAccent

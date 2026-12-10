@@ -9,7 +9,7 @@ import Testing
         let defaults = UnderlayConfig()
         #expect(defaults.intervalAcMs == 2_000)
         #expect(defaults.intervalBatteryMs == 3_000)
-        #expect(defaults.pauseOnLowPower && !defaults.hideInScreenCapture)
+        #expect(defaults.pauseOnLowPower && !defaults.hideInScreenCapture && defaults.quietMode)
         #expect(defaults.builtInAssignment == .pack(id: "workstation", mode: .full))
         #expect(defaults.externalAssignment == .pack(id: "workstation", mode: .full))
         #expect(defaults.theme == .terminal)
@@ -19,6 +19,7 @@ import Testing
             interval_battery_ms = 999999
             pause_on_low_power = NO
             hide_in_screen_capture = 1
+            quiet_mode = false
             theme = bladerunner
             layout.built-in = CANVAS
             layout.external = off
@@ -29,7 +30,7 @@ import Testing
             display.external = invalid
             """)
         #expect(parsed.intervalAcMs == 500 && parsed.intervalBatteryMs == 120_000)
-        #expect(!parsed.pauseOnLowPower && parsed.hideInScreenCapture)
+        #expect(!parsed.pauseOnLowPower && parsed.hideInScreenCapture && !parsed.quietMode)
         #expect(parsed.theme == .bladerunner)
         #expect(parsed.builtInAssignment == .pack(id: "overview", mode: .full))
         #expect(parsed.externalAssignment == .off)
@@ -1885,5 +1886,237 @@ import Testing
         // Collapsing rule-active aiQuotas panel on frame 2 emits EXIT
         #expect(eval1.ruleTransitions.contains { $0.panelID == "aiQuotas" && $0.frameIndex == 0 && $0.entered })
         #expect(eval1.ruleTransitions.contains { $0.panelID == "aiQuotas" && $0.frameIndex == 2 && !$0.entered })
+        #expect(eval1.journalEvents == eval2.journalEvents)
+        #expect(!eval1.journalEvents.isEmpty)
+        #expect(eval1.finalAttention == .nominal)
+        #expect(eval1.finalProvenance.isEmpty)
+    }
+
+    @Test func attentionSpineProvenanceAndEventJournal() throws {
+        func makeFrame(
+            ns: UInt64,
+            wall: Double,
+            cpuBusy: Double = 0.2,
+            pressure: MemoryPressureLevel = .normal,
+            thermal: ThermalLevel = .nominal,
+            topCpu: [ProcessRow] = [],
+            topMem: [ProcessRow] = [],
+            runaways: [ProcessRow] = [],
+            linkState: NetworkLinkState = .online,
+            tunnelMode: NetworkTunnelMode = .direct,
+            vpnIface: String? = nil
+        ) -> TelemetryFrame {
+            let giB: UInt64 = 1_073_741_824
+            let cpu = CPUSnapshot(totalBusy: cpuBusy, user: cpuBusy, system: 0, idle: max(0, 1 - cpuBusy), perCoreBusy: [cpuBusy], perfLevels: [])
+            let mem = MemorySnapshot(pressure: pressure, totalBytes: 32 * giB, usedBytes: 18 * giB, appBytes: 12 * giB, wiredBytes: 4 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 4 * giB, swapUsedBytes: 1 * giB, swapTotalBytes: 2 * giB, pageSize: 16_384, usedFraction: 0.56)
+            let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 1000, txBytesPerSec: 500, isBaseline: false)
+            let quant = QuantizedTelemetry(cpuPercent: Int((cpuBusy * 100).rounded()), memoryPercent: 56, memoryPressure: pressure, networkInterface: "en0", rxKBPerSec: 1, txKBPerSec: 1)
+            let procs = ProcessSnapshot(
+                topCpu: topCpu, topMem: topMem, deniedCount: 0, otherCpuPercent: nil, isBaseline: false,
+                runaways: runaways, observedCount: max(1, topCpu.count + topMem.count),
+                status: DomainStatus(freshness: .live, updatedMonotonicNs: ns)
+            )
+            let power = PowerSnapshot(
+                source: .battery, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+                batteryFraction: 0.70, batteryWatts: -18, systemWatts: 18, thermalLevel: thermal,
+                sleepAssertions: [], totalSleepAssertionCount: 0, assertionsAvailable: true,
+                status: DomainStatus(freshness: .live, updatedMonotonicNs: ns)
+            )
+            let route = NetworkRouteSnapshot(
+                linkState: linkState, interfaceName: "en0", hardwareKind: "Wi-Fi",
+                tunnelMode: tunnelMode, vpnInterface: vpnIface,
+                status: DomainStatus(freshness: .live, updatedMonotonicNs: ns)
+            )
+            let snap = TelemetrySnapshot(
+                monotonicNs: ns, wallUnixSeconds: wall, cpu: cpu, memory: mem, network: net,
+                quantized: quant, processes: procs, power: power, networkRoute: route
+            )
+            return TelemetryFrame(snapshot: snap, cpuHistory: [cpuBusy], memoryHistory: [0.56], netRxHistory: [1000], netTxHistory: [500], packError: nil)
+        }
+
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
+        let evaluator = RuleEvaluator()
+        var journal = EventJournal(capacity: 4, coalesceWindowSeconds: 60)
+
+        let swiftProc = ProcessRow(key: ProcessKey(pid: 420, startAbstime: 10), name: "swift-frontend", cpuPercent: 612, footprintBytes: 16 * 1_073_741_824)
+        let baseWall = 1_765_000_000.0
+
+        // 1. Post-pause resume with critical memory + thermal serious -> records pause gap + onsetObservedAfterResume + causal culprit!
+        let f1 = makeFrame(
+            ns: 10_000_000_000, wall: baseWall + 10, cpuBusy: 0.90,
+            pressure: .critical, thermal: .serious,
+            topCpu: [swiftProc], topMem: [swiftProc]
+        )
+        let e1 = evaluator.evaluate(
+            rules: pack.rules, sampleMonotonicNs: f1.snapshot.monotonicNs,
+            wallUnixSeconds: f1.snapshot.wallUnixSeconds, isPostPauseResume: true
+        ) { f1.resolveMetric($0) }
+        #expect(e1.maxAttention == .needsYou)
+        #expect(e1.attention(for: "memDisk") == .needsYou)
+        #expect(e1.attention(for: "cpu") == .needsYou)
+        #expect(e1.attention(for: "agents") == .nominal)
+        let memProv = try #require(e1.provenance(for: "memDisk").first { $0.metric == .memoryPressure })
+        #expect(memProv.onsetObservedAfterResume)
+        #expect(memProv.consecutiveSamples == 1)
+        #expect(memProv.explanation(nowMonotonicNs: 10_000_000_000, nowWallUnixSeconds: baseWall + 10).contains("first observed on resume"))
+
+        let emitted1 = journal.fold(
+            frame: f1, evaluated: e1,
+            isPostPauseResume: true, pauseGapSeconds: 240, pauseReason: .sleeping
+        )
+        #expect(emitted1.contains { $0.kind == .samplingPaused && $0.summary.contains("4m") && $0.summary.contains("Sleeping") })
+        #expect(emitted1.contains { $0.summary.contains("Thermal serious") && $0.summary.contains("swift-frontend 612%") })
+        #expect(emitted1.contains { $0.summary.contains("Memory pressure critical") && $0.summary.contains("swift-frontend 16.0G") })
+
+        // 2. Sustained sample (tick 2): no duplicate journal entries, consecutiveSamples increments to 2
+        let f2 = makeFrame(
+            ns: 12_000_000_000, wall: baseWall + 12, cpuBusy: 0.91,
+            pressure: .critical, thermal: .serious,
+            topCpu: [swiftProc], topMem: [swiftProc]
+        )
+        let e2 = evaluator.evaluate(
+            rules: pack.rules, sampleMonotonicNs: f2.snapshot.monotonicNs,
+            wallUnixSeconds: f2.snapshot.wallUnixSeconds, isPostPauseResume: false
+        ) { f2.resolveMetric($0) }
+        let memProv2 = try #require(e2.provenance(for: "memDisk").first { $0.metric == .memoryPressure })
+        #expect(memProv2.consecutiveSamples == 2)
+        let emitted2 = journal.fold(frame: f2, evaluated: e2)
+        #expect(emitted2.isEmpty)
+
+        // 3. Recovery + VPN route change -> logs resolved + route change + enforces bounded ring capacity (<= 4)
+        let f3 = makeFrame(
+            ns: 20_000_000_000, wall: baseWall + 20, cpuBusy: 0.25,
+            pressure: .normal, thermal: .nominal,
+            linkState: .online, tunnelMode: .tunnel, vpnIface: "utun4"
+        )
+        // Advance past memDisk holdTicks=2 so critical memory clears cleanly
+        _ = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: 14_000_000_000, wallUnixSeconds: baseWall + 14) { f3.resolveMetric($0) }
+        _ = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: 16_000_000_000, wallUnixSeconds: baseWall + 16) { f3.resolveMetric($0) }
+        let e3 = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: f3.snapshot.monotonicNs, wallUnixSeconds: f3.snapshot.wallUnixSeconds) { f3.resolveMetric($0) }
+        #expect(e3.maxAttention == .nominal)
+        let emitted3 = journal.fold(frame: f3, evaluated: e3, sentinelSource: "route")
+        #expect(emitted3.contains { $0.kind == .attentionCleared })
+        #expect(emitted3.contains { $0.kind == .sentinelTrigger && $0.summary.contains("utun4") })
+        #expect(journal.events.count <= 4)
+
+        // 4. Opposite VPN connect/disconnect within 60s stay distinct; repeating the same route target coalesces.
+        var coalJournal = EventJournal(capacity: 16, coalesceWindowSeconds: 60)
+        let fRouteA = makeFrame(ns: 1_000_000_000, wall: baseWall + 1, tunnelMode: .direct)
+        let fRouteB = makeFrame(ns: 5_000_000_000, wall: baseWall + 5, tunnelMode: .tunnel, vpnIface: "utun4")
+        let fRouteC = makeFrame(ns: 10_000_000_000, wall: baseWall + 10, tunnelMode: .direct)
+        let fRouteD = makeFrame(ns: 15_000_000_000, wall: baseWall + 15, tunnelMode: .tunnel, vpnIface: "utun4")
+        _ = coalJournal.fold(frame: fRouteA, evaluated: EvaluatedRules())
+        _ = coalJournal.fold(frame: fRouteB, evaluated: EvaluatedRules())
+        _ = coalJournal.fold(frame: fRouteC, evaluated: EvaluatedRules())
+        #expect(coalJournal.events.count == 2)
+        #expect(coalJournal.events[0].summary.contains("utun4"))
+        #expect(coalJournal.events[0].repeatCount == 1)
+        #expect(coalJournal.events[1].summary.contains("Direct"))
+        #expect(coalJournal.events[1].repeatCount == 1)
+        _ = coalJournal.fold(frame: fRouteD, evaluated: EvaluatedRules())
+        #expect(coalJournal.events.count == 2)
+        #expect(coalJournal.events[0].summary.contains("utun4"))
+        #expect(coalJournal.events[0].repeatCount == 2)
+
+        // 5. Duplicate sourceKey across two packs (workstation + overview) and overlapping rules never traps.
+        let overviewPack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "overview")!.json5.utf8)).get()
+        let fHotCpu = makeFrame(ns: 30_000_000_000, wall: baseWall + 30, cpuBusy: 0.92, topCpu: [swiftProc])
+        let evalWork = RuleEvaluator().evaluate(rules: pack.rules, sampleMonotonicNs: fHotCpu.snapshot.monotonicNs, wallUnixSeconds: fHotCpu.snapshot.wallUnixSeconds) { fHotCpu.resolveMetric($0) }
+        let evalOver = RuleEvaluator().evaluate(rules: overviewPack.rules, sampleMonotonicNs: fHotCpu.snapshot.monotonicNs, wallUnixSeconds: fHotCpu.snapshot.wallUnixSeconds) { fHotCpu.resolveMetric($0) }
+        let mergedTwoPacks = EvaluatedRules(
+            global: evalWork.global,
+            perPanel: evalWork.perPanel,
+            provenance: evalWork.provenance + evalOver.provenance,
+            panelAttention: evalWork.panelAttention,
+            maxAttention: max(evalWork.maxAttention, evalOver.maxAttention)
+        )
+        var multiPackJournal = EventJournal(capacity: 16)
+        let multiEmitted = multiPackJournal.fold(frame: fHotCpu, evaluated: mergedTwoPacks)
+        #expect(multiEmitted.contains { $0.sourceKey == "rule:cpu:cpu.total" })
+        #expect(multiPackJournal.currentActiveSignals.filter { $0.sourceKey == "rule:cpu:cpu.total" }.count == 1)
+
+        // 6. Huge finite rule threshold (`cpu.total < 1e20`) never traps Int conversion.
+        let hugeRule = CompiledRule(
+            scope: "cpu", metric: .cpuTotal, op: .lt,
+            numericValue: 1e20, clearNumericValue: nil, stateValue: nil,
+            holdTicks: 0, set: RuleOverride(border: RGBA8(r: 255, g: 0, b: 0))
+        )
+        let hugeEval = RuleEvaluator().evaluate(rules: [hugeRule], sampleMonotonicNs: 1_000_000_000, wallUnixSeconds: baseWall) { _ in .number(0.25) }
+        #expect(hugeEval.provenance.count == 1)
+        #expect(hugeEval.provenance[0].thresholdSummary == "< --")
+
+        // 7. Baseline process sample still resolves memory culprit (topMem needs no delta) and omits bogus 0% CPU bookmark.
+        let baselineMemProc = ProcessRow(key: ProcessKey(pid: 1, startAbstime: 1), name: "Xcode", cpuPercent: 0, footprintBytes: 12 * 1_073_741_824)
+        let baselineProcs = ProcessSnapshot(
+            topCpu: [baselineMemProc], topMem: [baselineMemProc], deniedCount: 0, otherCpuPercent: nil, isBaseline: true,
+            observedCount: 1, status: DomainStatus(freshness: .baseline, updatedMonotonicNs: 40_000_000_000)
+        )
+        let baseSnap = TelemetrySnapshot(
+            monotonicNs: 40_000_000_000, wallUnixSeconds: baseWall + 40,
+            cpu: f1.snapshot.cpu, memory: f1.snapshot.memory, network: f1.snapshot.network,
+            quantized: f1.snapshot.quantized, processes: baselineProcs
+        )
+        let baselineFrame = TelemetryFrame(snapshot: baseSnap, cpuHistory: [0.2], memoryHistory: [0.56], netRxHistory: [0], netTxHistory: [0], packError: nil)
+        #expect(AttentionAssessment.topMemoryCulprit(frame: baselineFrame) == "Xcode 12.0G")
+        let bm = JournalSnapshotBookmark.from(frame: baselineFrame)
+        #expect(bm.topCulpritName == nil)
+
+        // 8. Partial occluded Sentinel probe (`observedGroups`) preserves unsampled AI quota alerts without false "Resolved".
+        var sentinelJournal = EventJournal(capacity: 16)
+        let aiCrit = AIQuotaSnapshot(
+            providers: [AIQuotaProviderRow(id: "c", name: "Claude", window: "5h", usedFraction: 1.0, elapsedFraction: 0.5, paceDelta: 0.5, paceLevel: .critical, resetInSeconds: 600, status: .exhausted)],
+            burnState: .critical, maxUsedFraction: 1.0,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 50_000_000_000)
+        )
+        var snapWithAI = f3.snapshot
+        snapWithAI.monotonicNs = 50_000_000_000
+        snapWithAI.aiQuotas = aiCrit
+        let frameWithAI = TelemetryFrame(snapshot: snapWithAI, cpuHistory: [0.2], memoryHistory: [0.5], netRxHistory: [0], netTxHistory: [0], packError: nil)
+        _ = sentinelJournal.fold(frame: frameWithAI, evaluated: EvaluatedRules())
+        #expect(sentinelJournal.currentActiveSignals.contains { $0.sourceKey == "sys:ai-quota" })
+        // Now fold an occluded Sentinel probe that did NOT sample `.aiQuotas` (`aiQuotas == nil`).
+        var partialSnap = f3.snapshot
+        partialSnap.monotonicNs = 55_000_000_000
+        partialSnap.aiQuotas = nil
+        let partialFrame = TelemetryFrame(snapshot: partialSnap, cpuHistory: [0.2], memoryHistory: [0.5], netRxHistory: [0], netTxHistory: [0], packError: nil)
+        let partialEmitted = sentinelJournal.fold(
+            frame: partialFrame,
+            evaluated: EvaluatedRules(),
+            sentinelSource: "route",
+            observedGroups: [.coreFast, .processes, .power, .networkRoute]
+        )
+        #expect(!partialEmitted.contains { $0.kind == .attentionCleared })
+        #expect(sentinelJournal.currentActiveSignals.contains { $0.sourceKey == "sys:ai-quota" })
+    }
+
+    @Test func quietLeafPalettesPreserveContrastAndScrimAcrossAllThemes() throws {
+        let darkWall = RGBA8(r: 12, g: 14, b: 18)
+        let midWall = RGBA8(r: 96, g: 102, b: 112)
+        for theme in PackTheme.all {
+            let pal = theme.style.palette
+            let quiet = pal.quieted()
+            // Never alter scrim or alert severity colors
+            #expect(quiet.bg == pal.bg)
+            #expect(quiet.stripBg == pal.stripBg)
+            #expect(quiet.warn == pal.warn)
+            #expect(quiet.crit == pal.crit)
+            // Soften nominal hairline alpha
+            #expect(quiet.hairline.a <= pal.hairline.a)
+            // Strictly meet WCAG legibility on both dark and mid-tone wallpapers
+            let darkBg = quiet.bg.composited(over: darkWall)
+            let midBg = quiet.bg.composited(over: midWall)
+            #expect(quiet.ink.composited(over: darkBg).contrastRatio(against: darkBg) >= 7.0)
+            #expect(quiet.ink.composited(over: midBg).contrastRatio(against: midBg) >= 7.0)
+            #expect(quiet.muted.composited(over: darkBg).contrastRatio(against: darkBg) >= 4.5)
+            #expect(quiet.muted.composited(over: midBg).contrastRatio(against: midBg) >= 4.5)
+
+            // quietedPanel keeps scrim & geometry intact while softening border alpha
+            let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8), theme: theme).get()
+            let samplePanel = try #require(pack.panels["cpu"])
+            let qPanel = pack.themeStyle.quietedPanel(samplePanel)
+            #expect(qPanel.scrim == samplePanel.scrim)
+            #expect(qPanel.chrome == samplePanel.chrome)
+            #expect(qPanel.border.a <= samplePanel.border.a)
+        }
     }
 }

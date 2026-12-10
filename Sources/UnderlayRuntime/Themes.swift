@@ -146,6 +146,59 @@ public struct ThemePalette: Equatable, Hashable, Sendable {
             hairline: tokens["hairline"] ?? fallback.hairline
         )
     }
+
+    /// Computes a calm leaf-level palette for nominal panels in Quiet Mode without
+    /// ever using container `CALayer.opacity`. Keeps `warn`/`crit` vivid and enforces
+    /// WCAG >= 4.5:1 legibility for `ink` and `muted` over the panel scrim.
+    public func quieted() -> ThemePalette {
+        func blend(_ a: RGBA8, _ b: RGBA8, t: Double) -> RGBA8 {
+            let k = min(1.0, max(0.0, t))
+            return RGBA8(
+                r: UInt8((Double(a.r) * (1.0 - k) + Double(b.r) * k).rounded()),
+                g: UInt8((Double(a.g) * (1.0 - k) + Double(b.g) * k).rounded()),
+                b: UInt8((Double(a.b) * (1.0 - k) + Double(b.b) * k).rounded()),
+                a: a.a
+            )
+        }
+        let darkBackdrop = bg.composited(over: RGBA8(r: 12, g: 14, b: 18))
+        let midBackdrop = bg.composited(over: RGBA8(r: 96, g: 102, b: 112))
+        func ensureContrast(_ candidate: RGBA8, minRatio: Double, fallback: RGBA8) -> RGBA8 {
+            let cDark = candidate.composited(over: darkBackdrop).contrastRatio(against: darkBackdrop)
+            let cMid = candidate.composited(over: midBackdrop).contrastRatio(against: midBackdrop)
+            if cDark >= minRatio && cMid >= minRatio { return candidate }
+            for step in stride(from: 0.25, through: 1.0, by: 0.25) {
+                let lifted = blend(candidate, fallback, t: step)
+                if lifted.composited(over: darkBackdrop).contrastRatio(against: darkBackdrop) >= minRatio
+                    && lifted.composited(over: midBackdrop).contrastRatio(against: midBackdrop) >= minRatio {
+                    return lifted
+                }
+            }
+            return fallback
+        }
+
+        let calmInk = ensureContrast(blend(ink, darkBackdrop, t: 0.14), minRatio: 7.0, fallback: ink)
+        let calmMuted = ensureContrast(blend(muted, darkBackdrop, t: 0.08), minRatio: 4.5, fallback: muted)
+        let calmAnchor = blend(calmMuted, darkBackdrop, t: 0.28)
+        let calmHairline = RGBA8(
+            r: hairline.r,
+            g: hairline.g,
+            b: hairline.b,
+            a: UInt8(max(18, Int((Double(hairline.a) * 0.62).rounded())))
+        )
+        return ThemePalette(
+            bg: bg,
+            stripBg: stripBg,
+            ink: calmInk,
+            muted: calmMuted,
+            ok: blend(ok, calmAnchor, t: 0.30),
+            sky: blend(sky, calmAnchor, t: 0.30),
+            violet: blend(violet, calmAnchor, t: 0.30),
+            slate: blend(slate, calmAnchor, t: 0.28),
+            warn: warn,
+            crit: crit,
+            hairline: calmHairline
+        )
+    }
 }
 
 public struct ThemeStyle: Equatable, Sendable {
@@ -169,6 +222,33 @@ public struct ThemeStyle: Equatable, Sendable {
         var copy = self
         copy.palette = ThemePalette.fromTokens(tokens, fallback: palette)
         return copy
+    }
+
+    public func quieted() -> ThemeStyle {
+        var copy = self
+        copy.palette = palette.quieted()
+        return copy
+    }
+
+    /// Returns a leaf-dimmed copy of a nominal panel (never mutating scrim opacity or layout geometry).
+    public func quietedPanel(_ panel: CompiledPanel) -> CompiledPanel {
+        let q = palette.quieted()
+        func blend(_ a: RGBA8, _ b: RGBA8, t: Double) -> RGBA8 {
+            RGBA8(
+                r: UInt8((Double(a.r) * (1.0 - t) + Double(b.r) * t).rounded()),
+                g: UInt8((Double(a.g) * (1.0 - t) + Double(b.g) * t).rounded()),
+                b: UInt8((Double(a.b) * (1.0 - t) + Double(b.b) * t).rounded()),
+                a: a.a
+            )
+        }
+        var out = panel
+        let softBorder = blend(panel.border, q.muted, t: 0.22)
+        out.border = RGBA8(
+            r: softBorder.r, g: softBorder.g, b: softBorder.b,
+            a: UInt8(max(20, Int((Double(panel.border.a) * 0.65).rounded())))
+        )
+        out.accent = blend(panel.accent, q.muted, t: 0.30)
+        return out
     }
 }
 

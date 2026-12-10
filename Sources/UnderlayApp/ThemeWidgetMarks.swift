@@ -81,7 +81,7 @@ func applyBakedScanlinesCG(ctx: CGContext, width: CGFloat, height: CGFloat, alph
 // MARK: - Theme-Aware Rendering Marks on DisplaySurfaceController
 
 extension DisplaySurfaceController {
-    var themeStyle: ThemeStyle { pack.themeStyle }
+    var themeStyle: ThemeStyle { currentThemeStyle }
 
     func themedTonePalette(_ tone: TableTone, normalInk: RGBA8, accent: RGBA8) -> (text: RGBA8, fill: RGBA8, border: RGBA8) {
         let pal = themeStyle.palette

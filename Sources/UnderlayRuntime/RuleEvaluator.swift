@@ -3,9 +3,22 @@ import Foundation
 public struct EvaluatedRules: Equatable, Sendable {
     public var global: RuleOverride
     public var perPanel: [String: RuleOverride]
-    public init(global: RuleOverride = RuleOverride(), perPanel: [String: RuleOverride] = [:]) {
+    public var provenance: [RuleProvenance]
+    public var panelAttention: [String: AttentionLevel]
+    public var maxAttention: AttentionLevel
+
+    public init(
+        global: RuleOverride = RuleOverride(),
+        perPanel: [String: RuleOverride] = [:],
+        provenance: [RuleProvenance] = [],
+        panelAttention: [String: AttentionLevel] = [:],
+        maxAttention: AttentionLevel = .nominal
+    ) {
         self.global = global
         self.perPanel = perPanel
+        self.provenance = provenance
+        self.panelAttention = panelAttention
+        self.maxAttention = maxAttention
     }
 
     public func effectivePanel(_ panel: CompiledPanel) -> CompiledPanel {
@@ -20,28 +33,74 @@ public struct EvaluatedRules: Equatable, Sendable {
         if let scoped = perPanel[panel.id] { apply(scoped) }
         return out
     }
+
+    public func attention(for panelID: String) -> AttentionLevel {
+        var level = panelAttention[panelID] ?? .nominal
+        if global != RuleOverride() {
+            let globalMax = provenance
+                .filter { $0.panelID == nil }
+                .map(\.attentionLevel)
+                .max() ?? .notice
+            level = max(level, globalMax)
+        }
+        return level
+    }
+
+    public func provenance(for panelID: String) -> [RuleProvenance] {
+        provenance.filter { $0.panelID == nil || $0.panelID == panelID }
+    }
 }
 
 public final class RuleEvaluator {
     private struct RuleState {
         var active = false
         var holdRemaining = 0
+        var onsetMonotonicNs: UInt64 = 0
+        var onsetWallUnixSeconds: Double?
+        var onsetObservedAfterResume = false
+        var consecutiveSamples = 0
+        var lastTriggerValueSummary = "--"
     }
     private var states: [RuleState] = []
+    private var lastRules: [CompiledRule] = []
     private var lastSampleMonotonicNs: UInt64?
 
     public init() {}
 
     public func reset() {
         states.removeAll()
+        lastRules.removeAll()
         lastSampleMonotonicNs = nil
     }
 
     public func evaluate(rules: [CompiledRule], resolve: (MetricID) -> MetricValue) -> EvaluatedRules {
-        evaluateInternal(rules: rules, advanceHold: true, resolve: resolve)
+        evaluateInternal(
+            rules: rules,
+            advanceHold: true,
+            sampleMonotonicNs: 0,
+            wallUnixSeconds: nil,
+            isPostPauseResume: false,
+            resolve: resolve
+        )
     }
 
     public func evaluate(rules: [CompiledRule], sampleMonotonicNs: UInt64, resolve: (MetricID) -> MetricValue) -> EvaluatedRules {
+        evaluate(
+            rules: rules,
+            sampleMonotonicNs: sampleMonotonicNs,
+            wallUnixSeconds: nil,
+            isPostPauseResume: false,
+            resolve: resolve
+        )
+    }
+
+    public func evaluate(
+        rules: [CompiledRule],
+        sampleMonotonicNs: UInt64,
+        wallUnixSeconds: Double?,
+        isPostPauseResume: Bool = false,
+        resolve: (MetricID) -> MetricValue
+    ) -> EvaluatedRules {
         let advanceHold: Bool
         if let prev = lastSampleMonotonicNs {
             advanceHold = sampleMonotonicNs != prev
@@ -49,32 +108,65 @@ public final class RuleEvaluator {
             advanceHold = true
         }
         lastSampleMonotonicNs = sampleMonotonicNs
-        return evaluateInternal(rules: rules, advanceHold: advanceHold, resolve: resolve)
+        return evaluateInternal(
+            rules: rules,
+            advanceHold: advanceHold,
+            sampleMonotonicNs: sampleMonotonicNs,
+            wallUnixSeconds: wallUnixSeconds,
+            isPostPauseResume: isPostPauseResume,
+            resolve: resolve
+        )
     }
 
-    private func evaluateInternal(rules: [CompiledRule], advanceHold: Bool, resolve: (MetricID) -> MetricValue) -> EvaluatedRules {
-        if states.count != rules.count {
+    private func evaluateInternal(
+        rules: [CompiledRule],
+        advanceHold: Bool,
+        sampleMonotonicNs: UInt64,
+        wallUnixSeconds: Double?,
+        isPostPauseResume: Bool,
+        resolve: (MetricID) -> MetricValue
+    ) -> EvaluatedRules {
+        if states.count != rules.count || lastRules != rules {
             states = Array(repeating: RuleState(), count: rules.count)
+            lastRules = rules
         }
         var global = RuleOverride()
         var perPanel: [String: RuleOverride] = [:]
+        var provenance: [RuleProvenance] = []
+        var panelAttention: [String: AttentionLevel] = [:]
+        var maxAttention: AttentionLevel = .nominal
 
         for (i, rule) in rules.enumerated() {
             let value = resolve(rule.metric)
             let entered = matchesEnter(rule: rule, value: value)
             let cleared = matchesClear(rule: rule, value: value)
+            let valueText = Self.formatMetricValue(metric: rule.metric, value: value)
+
             if entered {
-                states[i].active = true
+                if !states[i].active {
+                    states[i].active = true
+                    states[i].onsetMonotonicNs = sampleMonotonicNs
+                    states[i].onsetWallUnixSeconds = wallUnixSeconds
+                    states[i].onsetObservedAfterResume = isPostPauseResume
+                    states[i].consecutiveSamples = 1
+                } else if advanceHold {
+                    states[i].consecutiveSamples += 1
+                }
                 states[i].holdRemaining = rule.holdTicks
+                states[i].lastTriggerValueSummary = valueText
             } else if states[i].active {
                 if advanceHold {
                     if states[i].holdRemaining > 0 {
                         states[i].holdRemaining -= 1
+                        states[i].consecutiveSamples += 1
                     } else if cleared {
-                        states[i].active = false
+                        states[i] = RuleState()
+                    } else {
+                        states[i].consecutiveSamples += 1
+                        states[i].lastTriggerValueSummary = valueText
                     }
                 } else if rule.holdTicks == 0 && cleared {
-                    states[i].active = false
+                    states[i] = RuleState()
                 }
             }
             guard states[i].active else { continue }
@@ -83,8 +175,95 @@ public final class RuleEvaluator {
             } else {
                 global = merge(global, with: rule.set)
             }
+            let level = Self.attentionLevel(for: rule)
+            maxAttention = max(maxAttention, level)
+            if let scope = rule.scope {
+                panelAttention[scope] = max(panelAttention[scope] ?? .nominal, level)
+            }
+            provenance.append(RuleProvenance(
+                panelID: rule.scope,
+                metric: rule.metric,
+                op: rule.op,
+                thresholdSummary: Self.formatThreshold(for: rule),
+                triggerValueSummary: states[i].lastTriggerValueSummary,
+                attentionLevel: level,
+                onsetMonotonicNs: states[i].onsetMonotonicNs,
+                onsetWallUnixSeconds: states[i].onsetWallUnixSeconds,
+                onsetObservedAfterResume: states[i].onsetObservedAfterResume,
+                consecutiveSamples: states[i].consecutiveSamples,
+                holdRemaining: states[i].holdRemaining
+            ))
         }
-        return EvaluatedRules(global: global, perPanel: perPanel)
+        return EvaluatedRules(
+            global: global,
+            perPanel: perPanel,
+            provenance: provenance,
+            panelAttention: panelAttention,
+            maxAttention: maxAttention
+        )
+    }
+
+    public static func attentionLevel(for rule: CompiledRule) -> AttentionLevel {
+        if rule.set.chrome == .hazard { return .needsYou }
+        if let state = rule.stateValue?.lowercased() {
+            switch (rule.metric, state) {
+            case (.memoryPressure, "critical"),
+                 (.powerThermalState, "serious"), (.powerThermalState, "critical"),
+                 (.procSentinelState, "runaway"),
+                 (.diskHeadroomState, "critical"),
+                 (.aiQuotaState, "critical"),
+                 (.netLinkState, "offline"),
+                 (.procAgentState, "stalled"),
+                 (.netEgressState, "anomaly"):
+                return .needsYou
+            default:
+                return .notice
+            }
+        }
+        if rule.metric == .cpuTotal, let threshold = rule.numericValue, threshold >= 0.80,
+           rule.op == .gt || rule.op == .gte {
+            return .needsYou
+        }
+        return .notice
+    }
+
+    private static func formatThreshold(for rule: CompiledRule) -> String {
+        let opSym: String
+        switch rule.op {
+        case .gt: opSym = ">"
+        case .gte: opSym = ">="
+        case .lt: opSym = "<"
+        case .lte: opSym = "<="
+        case .eq: opSym = "="
+        }
+        if let state = rule.stateValue {
+            return "\(opSym) \(state.lowercased())"
+        }
+        if let num = rule.numericValue {
+            return "\(opSym) \(formatNumber(metric: rule.metric, value: num))"
+        }
+        return opSym
+    }
+
+    private static func formatMetricValue(metric: MetricID, value: MetricValue) -> String {
+        switch value {
+        case .state(let s): return s
+        case .string(let s): return s
+        case .unavailable: return "--"
+        case .number(let n): return formatNumber(metric: metric, value: n)
+        }
+    }
+
+    private static func formatNumber(metric: MetricID, value: Double) -> String {
+        switch metric {
+        case .cpuTotal, .cpuUser, .cpuSystem, .memoryUsedFraction, .diskUsedFraction,
+             .diskFreeFraction, .diskAvailableFraction, .powerBatteryFraction,
+             .powerBatteryHealth, .aiMaxUsedFraction, .aiCacheHitFraction, .netLossFraction:
+            let pct = formatFixed(value * 100, digits: 0)
+            return pct == "--" ? "--" : pct + "%"
+        default:
+            return formatFixed(value, digits: value == value.rounded() ? 0 : 1)
+        }
     }
 
     private func matchesEnter(rule: CompiledRule, value: MetricValue) -> Bool {

@@ -90,6 +90,7 @@ interval_ac_ms = 2000
 interval_battery_ms = 3000
 pause_on_low_power = true
 hide_in_screen_capture = false
+quiet_mode = true
 ai_quotas_display = used
 theme = terminal
 display.built-in = workstation:full
@@ -98,7 +99,7 @@ display.external = workstation:full
 # display.<DISPLAY-UUID> = netwatch:full
 ```
 
-Set `ai_quotas_display = remaining` (or toggle **Settings -> Show AI Quotas as Remaining (% Left)** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
+Set `quiet_mode = false` (or toggle **Settings -> Calm Mode (Dim Nominal Panels)**) to render nominal panels at full theme contrast. Underlay bypasses Calm Mode automatically when macOS Increase Contrast is enabled. Set `ai_quotas_display = remaining` (or toggle **Settings -> Show AI Quotas as Remaining (% Left)** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
 
 ### Custom views (JSON5 packs)
 
