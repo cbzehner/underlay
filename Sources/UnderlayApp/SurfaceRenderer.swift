@@ -145,6 +145,7 @@ final class SurfaceSlot {
     let layer = CALayer()
     let width: Int, height: Int
     let scale: CGFloat
+    let retainedRasterBytes: Int
     private var surfaces: [IOSurfaceRef]
     private var index = 0
     static let rgbCS = CGColorSpaceCreateDeviceRGB()
@@ -154,6 +155,7 @@ final class SurfaceSlot {
         self.width = max(1, pixelWidth)
         self.height = max(1, pixelHeight)
         let row = (self.width * 4 + 63) & ~63
+        self.retainedRasterBytes = row * self.height * 2
         let properties: [CFString: Any] = [
             kIOSurfaceWidth: self.width, kIOSurfaceHeight: self.height,
             kIOSurfaceBytesPerElement: 4, kIOSurfaceBytesPerRow: row,
@@ -336,7 +338,8 @@ private struct PanelNode {
 
 final class DisplaySurfaceController {
     let identity: DisplayIdentity
-    let window: DesktopWindow
+    let window: DesktopWindow?
+    let rootLayer: CALayer
     let pack: CompiledPack
     let mode: PackMode
     let plan: ResolvedDisplayPlan
@@ -351,7 +354,10 @@ final class DisplaySurfaceController {
     private var lastEvaluatedVisualState: EvaluatedRules.VisualState?
     private var lastQuietMode: Bool?
 
-    var isOccluded: Bool { plan.panels.isEmpty ? false : !window.occlusionState.contains(.visible) }
+    var isOccluded: Bool {
+        guard let window else { return false }
+        return plan.panels.isEmpty ? false : !window.occlusionState.contains(.visible)
+    }
     var requiredGroups: MetricGroup { plan.requiredGroups }
 
     enum InitFailure: Error { case invalidLayout, budgetExceeded }
@@ -416,14 +422,15 @@ final class DisplaySurfaceController {
                 width: wb.width,
                 height: wb.height
             )
-        window = DesktopWindow(contentRect: winFrame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
-        window.ignoresMouseEvents = true
-        window.hasShadow = false
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
-        window.sharingType = hideInScreenCapture ? .none : .readOnly
+        let desktopWin = DesktopWindow(contentRect: winFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+        desktopWin.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        desktopWin.ignoresMouseEvents = true
+        desktopWin.hasShadow = false
+        desktopWin.isOpaque = false
+        desktopWin.backgroundColor = .clear
+        desktopWin.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        desktopWin.sharingType = hideInScreenCapture ? .none : .readOnly
+        self.window = desktopWin
 
         let view = NSView(frame: NSRect(origin: .zero, size: winFrame.size))
         let root = CALayer()
@@ -437,8 +444,58 @@ final class DisplaySurfaceController {
         view.layer = root
         view.wantsLayer = true
         view.layerContentsRedrawPolicy = .never
-        window.contentView = view
+        desktopWin.contentView = view
+        self.rootLayer = root
 
+        buildPanelNodes(into: root)
+        if plan.panels.isEmpty {
+            desktopWin.orderOut(nil)
+        } else {
+            desktopWin.orderFrontRegardless()
+        }
+    }
+
+    /// Embedded initializer that mounts the compiled pack canvas directly into an existing `CALayer`
+    /// (used by `PeekHUDController` to reuse the exact theme & widget renderer without a desktop window).
+    init?(
+        embeddedIn parentLayer: CALayer,
+        origin: CGPoint = .zero,
+        screen: NSScreen,
+        pack: CompiledPack,
+        mode: PackMode,
+        plan: ResolvedDisplayPlan,
+        hiddenPanels: Set<String> = [],
+        evaluator: RuleEvaluator = RuleEvaluator()
+    ) {
+        guard let identity = DisplayIdentity(screen: screen) else { return nil }
+        guard plan.windowBounds.width > 0 && plan.windowBounds.height > 0 else { return nil }
+        self.identity = identity
+        self.window = nil
+        self.pack = pack
+        self.mode = mode
+        self.plan = plan
+        self.hiddenPanels = hiddenPanels.intersection(plan.collapsiblePanelIDs)
+        self.scale = screen.backingScaleFactor
+        self.evaluator = evaluator
+        self.quietThemeStyle = pack.themeStyle.quieted()
+        self.currentThemeStyle = pack.themeStyle
+
+        let wb = plan.windowBounds
+        let root = CALayer()
+        withDisabledActions {
+            root.frame = CGRect(x: origin.x, y: origin.y, width: wb.width, height: wb.height)
+            root.isOpaque = false
+            root.backgroundColor = nil
+            root.allowsGroupOpacity = false
+            disableActions(root)
+            parentLayer.addSublayer(root)
+        }
+        self.rootLayer = root
+        buildPanelNodes(into: root)
+    }
+
+    private func buildPanelNodes(into root: CALayer) {
+        let wb = plan.windowBounds
         func toLocal(_ r: PackRect, in parent: PackRect) -> CGRect {
             CGRect(x: r.x - parent.x, y: parent.height - (r.y - parent.y) - r.height, width: r.width, height: r.height)
         }
@@ -598,15 +655,13 @@ final class DisplaySurfaceController {
                 panelNodes.append(PanelNode(base: p, chromeLayout: placed.chromeLayout, chromeView: chromeView, widgets: nodes))
             }
         }
-        if plan.panels.isEmpty {
-            window.orderOut(nil)
-        } else {
-            window.orderFrontRegardless()
-        }
     }
 
     func teardown() {
-        window.orderOut(nil)
+        window?.orderOut(nil)
+        if window == nil {
+            rootLayer.removeFromSuperlayer()
+        }
         panelNodes.removeAll()
     }
 
@@ -624,9 +679,7 @@ final class DisplaySurfaceController {
                 }
             }
         }
-        guard let root = window.contentView?.layer else {
-            throw NSError(domain: "UnderlayScreenshot", code: 1)
-        }
+        let root = rootLayer
         let wPt = max(1, Int(plan.windowBounds.width.rounded()))
         let hPt = max(1, Int(plan.windowBounds.height.rounded()))
         let outScale: CGFloat = 1.0
@@ -835,6 +888,11 @@ final class DisplaySurfaceController {
                     if widgetColor == pNode.base.accent { return eff.accent }
                     return pack.themeStyle.quietedColor(widgetColor, quietPalette: quietThemeStyle.palette)
                 }
+                func resolveWidgetSecondary(_ secondary: RGBA8?, fallback: RGBA8) -> RGBA8 {
+                    guard let explicit = secondary else { return fallback }
+                    guard isPanelQuiet else { return explicit }
+                    return pack.themeStyle.quietedColor(explicit, quietPalette: quietThemeStyle.palette)
+                }
 
                 for node in pNode.widgets {
                     defer { widgetIndex += 1 }
@@ -860,13 +918,20 @@ final class DisplaySurfaceController {
                         renderThemedText(widget: w, slot: slot, rendered: rendered, color: color, panelAccent: eff.accent, chromeLayout: pNode.chromeLayout)
 
                     case .plot(let w, let plotSlot, let axisSlot, let axisState):
-                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: resolveWidgetPrimary(w.color), isQuiet: isPanelQuiet)
+                        let secColor = resolveWidgetSecondary(w.secondaryColor, fallback: RGBA8(r: 245, g: 158, b: 11))
+                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: resolveWidgetPrimary(w.color), secondaryColor: secColor, isQuiet: isPanelQuiet)
 
-                    case .arc(let w, _, let sweep):
+                    case .arc(let w, let track, let sweep):
                         guard let metric = w.bind.first, case .number(let n) = frame.resolveMetric(metric) else { continue }
                         let clamped = min(1, max(0, n))
                         sweep.strokeEnd = CGFloat((clamped * 200).rounded() / 200)
-                        sweep.strokeColor = cgColor(resolveWidgetPrimary(w.color) ?? w.color)
+                        let arcPrimary = resolveWidgetPrimary(w.color) ?? w.color
+                        sweep.strokeColor = cgColor(arcPrimary)
+                        let trackColor = resolveWidgetSecondary(
+                            w.secondaryColor,
+                            fallback: RGBA8(r: arcPrimary.r, g: arcPrimary.g, b: arcPrimary.b, a: 48)
+                        )
+                        track.strokeColor = cgColor(trackColor)
 
                     case .segments(let w, let segs):
                         guard let metric = w.bind.first else { continue }
@@ -880,7 +945,7 @@ final class DisplaySurfaceController {
                             let wirEnd = appEnd + Int((Double(m.wiredBytes) / total * Double(segs.count)).rounded())
                             let cmpEnd = wirEnd + Int((Double(m.compressedBytes) / total * Double(segs.count)).rounded())
                             let cApp = cgColor(primary)
-                            let cWir = cgColor(w.secondaryColor ?? pal.sky)
+                            let cWir = cgColor(resolveWidgetSecondary(w.secondaryColor, fallback: pal.sky))
                             let cCmp = cgColor(pal.violet)
                             for (i, seg) in segs.enumerated() {
                                 if i < appEnd { seg.backgroundColor = cApp }
@@ -895,7 +960,7 @@ final class DisplaySurfaceController {
                                 let cUsed = cgColor(primary)
                                 if d.purgeableBytes != nil {
                                     let nonPurgeEnd = min(usedEnd, Int((Double(d.nonPurgeableUsedBytes) / total * Double(segs.count)).rounded()))
-                                    let cPurge = cgColor(w.secondaryColor ?? pal.warn)
+                                    let cPurge = cgColor(resolveWidgetSecondary(w.secondaryColor, fallback: pal.warn))
                                     for (i, seg) in segs.enumerated() {
                                         if i < nonPurgeEnd { seg.backgroundColor = cUsed }
                                         else if i < usedEnd { seg.backgroundColor = cPurge }
@@ -911,7 +976,7 @@ final class DisplaySurfaceController {
                             }
                         } else if case .number(let val) = frame.resolveMetric(metric) {
                             let lit = Int((min(1, max(0, val)) * Double(segs.count)).rounded())
-                            let hot = w.secondaryColor ?? pal.warn
+                            let hot = resolveWidgetSecondary(w.secondaryColor, fallback: pal.warn)
                             for (i, seg) in segs.enumerated() {
                                 if i < lit {
                                     let frac = Double(i) / Double(max(1, segs.count - 1))
@@ -926,7 +991,8 @@ final class DisplaySurfaceController {
                         renderThemedCoreMatrix(widget: w, slot: slot, cores: frame.snapshot.cpu.perCoreBusy, accentOverride: resolveWidgetPrimary(w.color))
 
                     case .table(let w, let slot):
-                        renderTable(widget: w, slot: slot, frame: frame, panelAccent: eff.accent)
+                        let tableAccent = resolveWidgetSecondary(w.secondaryColor, fallback: eff.accent)
+                        renderTable(widget: w, slot: slot, frame: frame, panelAccent: tableAccent)
 
                     case .hazard(let w, let layer):
                         switch w.bind.first {
@@ -979,10 +1045,10 @@ final class DisplaySurfaceController {
 
     private func renderPlot(
         widget w: CompiledWidget, plotSlot: SurfaceSlot, axisSlot: SurfaceSlot?,
-        axisState: PlotAxisState, frame: RenderFrame, accentOverride: RGBA8?, isQuiet: Bool
+        axisState: PlotAxisState, frame: RenderFrame, accentOverride: RGBA8?, secondaryColor: RGBA8, isQuiet: Bool
     ) {
         let primary = accentOverride ?? w.color
-        let secondary = w.secondaryColor ?? RGBA8(r: 245, g: 158, b: 11)
+        let secondary = secondaryColor
         let style = w.style ?? (w.kind == .trace ? .line : .braille)
         let maxSamples = min(256, max(48, w.columns))
         let isSignedWatts = (w.bind.count == 1 && w.bind[0] == .powerWattsHistory)
@@ -1108,7 +1174,7 @@ final class DisplaySurfaceController {
         let normalInk = (w.color == pack.themeStyle.palette.ink) ? pal.ink : w.color
         let mutedInk = pal.muted
         let dividerCol = RGBA8(r: pal.hairline.r, g: pal.hairline.g, b: pal.hairline.b, a: max(32, min(140, pal.hairline.a)))
-        let accent = w.secondaryColor ?? panelAccent
+        let accent = panelAccent
 
         let projected = TableProjector.project(widget: w, availableWidthPt: Double(slot.width) / Double(s), frame: frame)
         let leftPad = max(2, Int((4 * s).rounded()))
@@ -1140,12 +1206,18 @@ final class DisplaySurfaceController {
                 }
                 hdrAtlas.drawText(label, x: lx, y: 0, color: mutedInk, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
             }
-            let divY = hdrAtlas.cellH + Int(3 * s)
+            let rowLayout = TableProjector.computeRowLayout(
+                slotPixelHeight: slot.height,
+                scale: Double(s),
+                rows: w.rows,
+                hdrCellHeightPx: hdrAtlas.cellH,
+                bodyCellHeightPx: atlas.cellH
+            )
+            let divY = rowLayout.divY
             fillRectBGRA(ptr, bpr: bpr, bufW: slot.width, bufH: slot.height, x: 0, y: divY, w: slot.width, h: max(1, Int(s * 0.5)), color: dividerCol)
 
-            let bodyTop = divY + Int(5 * s)
-            let availH = max(1, slot.height - bodyTop)
-            let rowH = max(atlas.cellH + Int(4 * s), min(Int(24 * s), availH / max(1, w.rows)))
+            let bodyTop = rowLayout.bodyTop
+            let rowH = rowLayout.rowHeightPx
             let barW = max(2, Int((2.0 * s).rounded()))
             let pillPadX = max(3, Int((4 * s).rounded()))
             let pillH = min(rowH - max(1, Int(s)), pillAtlas.cellH + max(2, Int((2 * s).rounded())))

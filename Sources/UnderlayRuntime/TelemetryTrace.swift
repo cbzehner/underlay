@@ -128,6 +128,7 @@ public struct TelemetryTraceEvalResult: Equatable, Sendable {
     public var journalEvents: [JournalEvent]
     public var finalAttention: AttentionLevel
     public var finalProvenance: [RuleProvenance]
+    public var finalHitMap: PeekHitMap
 
     public init(
         frameCount: Int,
@@ -141,7 +142,8 @@ public struct TelemetryTraceEvalResult: Equatable, Sendable {
         frameTimesUs: [Double] = [],
         journalEvents: [JournalEvent] = [],
         finalAttention: AttentionLevel = .nominal,
-        finalProvenance: [RuleProvenance] = []
+        finalProvenance: [RuleProvenance] = [],
+        finalHitMap: PeekHitMap = PeekHitMap()
     ) {
         self.frameCount = frameCount
         self.ruleActivations = ruleActivations
@@ -155,6 +157,7 @@ public struct TelemetryTraceEvalResult: Equatable, Sendable {
         self.journalEvents = journalEvents
         self.finalAttention = finalAttention
         self.finalProvenance = finalProvenance
+        self.finalHitMap = finalHitMap
     }
 }
 
@@ -286,6 +289,8 @@ public struct TelemetryTraceReplayer {
 
         var journal = EventJournal()
         var lastAssessment = AttentionAssessment()
+        var lastFrame: TelemetryFrame?
+        var lastRuleEval = EvaluatedRules()
         var ruleActivations: [String: Int] = [:]
         var previousActiveStyle: [String: ActivePanelStyle] = [:]
         var ruleTransitions: [TelemetryTraceRuleTransition] = []
@@ -335,6 +340,8 @@ public struct TelemetryTraceReplayer {
             }
             _ = journal.fold(frame: frame, evaluated: ruleEval)
             lastAssessment = AttentionAssessment.assess(frame: frame, evaluated: ruleEval)
+            lastFrame = frame
+            lastRuleEval = ruleEval
 
             for placed in plan.panels {
                 let eff = ruleEval.effectivePanel(placed.panel)
@@ -388,6 +395,7 @@ public struct TelemetryTraceReplayer {
         let sorted = evalTimesUs.sorted()
         let avg = sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count)
         let p95 = nearestRankPercentile(sorted, fraction: 0.95)
+        let finalHitMap = lastFrame.map { PeekHitMap.build(plan: plan, frame: $0, evaluated: lastRuleEval, backingScale: backingScale) } ?? PeekHitMap()
         return TelemetryTraceEvalResult(
             frameCount: snapshots.count,
             ruleActivations: ruleActivations,
@@ -400,7 +408,8 @@ public struct TelemetryTraceReplayer {
             frameTimesUs: evalTimesUs,
             journalEvents: journal.events,
             finalAttention: lastAssessment.level,
-            finalProvenance: lastAssessment.provenance
+            finalProvenance: lastAssessment.provenance,
+            finalHitMap: finalHitMap
         )
     }
 }

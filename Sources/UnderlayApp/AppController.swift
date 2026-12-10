@@ -92,6 +92,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pauseStartedMonotonicNs: UInt64?
     private var pauseStartedReason: PauseReason?
     private var pendingResumeInfo: (gapSeconds: Double, reason: PauseReason)?
+    private var pendingPostPauseHoldExpiry = false
+    private let hotkeyMonitor = HotkeyMonitor()
+    private let peekController = PeekHUDController()
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var routeStore: SCDynamicStore?
     private var routeRunLoopSource: CFRunLoopSource?
@@ -190,6 +193,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(occlusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         installSentinelPushListeners()
+        configurePeekHUD()
 
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         watcher = ConfigDirectoryWatcher(configURL: configURL) { [weak self] next in
@@ -202,13 +206,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     || next.theme != self.config.theme
                 let needsRepaint = next.aiQuotasDisplay != self.config.aiQuotasDisplay
                     || next.quietMode != self.config.quietMode
+                let hotkeyChanged = next.peekHotkey != self.config.peekHotkey
+                let captureChanged = next.hideInScreenCapture != self.config.hideInScreenCapture
                 self.config = next
+                if hotkeyChanged {
+                    _ = self.hotkeyMonitor.register(next.peekHotkey)
+                }
+                if captureChanged {
+                    self.peekController.hideInScreenCapture = next.hideInScreenCapture
+                }
                 let targetTheme = PackTheme.theme(for: self.themeOverride ?? next.theme)
                 if self.packStore.activeTheme != targetTheme {
                     self.packStore.setTheme(targetTheme)
                 }
                 if needsRebuild {
                     self.rebuildDisplays()
+                    self.peekController.invalidateCanvas()
                 } else {
                     self.reschedule()
                     if needsRepaint { self.rerenderLastFrame() }
@@ -217,7 +230,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         watcher?.start()
         packStore.startWatching { [weak self] in
-            DispatchQueue.main.async { self?.rebuildDisplays() }
+            DispatchQueue.main.async {
+                self?.rebuildDisplays()
+                self?.peekController.invalidateCanvas()
+            }
         }
         rebuildDisplays()
         if let duration = options.duration {
@@ -237,6 +253,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.routeRunLoopSource = nil
         }
         routeStore = nil
+        hotkeyMonitor.unregister()
+        peekController.teardown()
         watcher?.stop(); packStore.stopWatching()
         packStore.clearLoadingSentinel()
         if let powerSource {
@@ -258,6 +276,144 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let created = RuleEvaluator()
         packEvaluators[packID] = created
         return created
+    }
+
+    private func configurePeekHUD() {
+        peekController.hideInScreenCapture = config.hideInScreenCapture
+        peekController.resolvePackForScreen = { [weak self] screen in
+            guard let self else {
+                let fallback = (try? PackCompiler.compileTarget("builtin:\(BuiltInPacks.defaultID)", theme: .default))
+                    ?? PackStore(packsDirectory: FileManager.default.temporaryDirectory, sentinelDirectory: FileManager.default.temporaryDirectory).fallbackPack
+                return (fallback, .compact)
+            }
+            if let identity = DisplayIdentity(screen: screen) {
+                if let matched = self.controllers.first(where: { $0.identity.displayID == identity.displayID }) {
+                    return (matched.pack, matched.mode)
+                }
+                let assignment = self.assignmentOverride ?? self.config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
+                if case .pack(let packID, let mode) = assignment {
+                    let resolved = self.packStore.resolveDescriptor(for: packID, bootFallback: self.bootFallbackTriggered).pack
+                    return (resolved, mode)
+                }
+            }
+            if let first = self.controllers.first {
+                return (first.pack, first.mode)
+            }
+            return (self.packStore.fallbackPack, .compact)
+        }
+        peekController.aggregateDesktopBudget = { [weak self] in
+            guard let self else { return ResourceEstimate() }
+            return PackCompiler.aggregateResources(self.controllers.map(\.plan))
+        }
+        peekController.onCanvasChanged = { [weak self] in
+            self?.updateActiveCapabilities()
+        }
+        peekController.onVisibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            self.state.isPeeking = visible
+            self.updateActiveCapabilities()
+            self.reschedule()
+            if visible {
+                self.pushUpdateToPeek(frame: self.lastFrame)
+            }
+        }
+        peekController.onExecuteAction = { [weak self] action in
+            self?.executePeekAction(action)
+        }
+        hotkeyMonitor.onKeyDown = { [weak self] in
+            self?.peekController.handleHotkeyDown()
+        }
+        hotkeyMonitor.onKeyUp = { [weak self] in
+            self?.peekController.handleHotkeyUp()
+        }
+        _ = hotkeyMonitor.register(config.peekHotkey)
+    }
+
+    private func pushUpdateToPeek(frame: RenderFrame?) {
+        guard peekController.isVisible else { return }
+        let eval: EvaluatedRules
+        if let packID = peekController.activePack?.id, let found = lastEvaluatedByPack[packID] {
+            eval = found
+        } else {
+            eval = EvaluatedRules()
+        }
+        peekController.update(
+            frame: frame,
+            evaluated: eval,
+            journalEvents: eventJournal.events,
+            quietMode: effectiveQuietMode
+        )
+    }
+
+    private func executePeekAction(_ action: PeekAction) -> String? {
+        switch action {
+        case .copy(_, let text):
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            return "Copied: \(text.prefix(48))"
+        case .openLocalURL(_, let urlString):
+            guard let url = PeekAction.validatedLocalURL(from: urlString) else {
+                return "Blocked non-local URL"
+            }
+            NSWorkspace.shared.open(url)
+            return "Opened \(url.absoluteString)"
+        case .revealPath(_, let path):
+            guard let validPath = PeekAction.validatedRevealPath(from: path),
+                  FileManager.default.fileExists(atPath: validPath) else {
+                return "Path not found"
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: validPath)])
+            return "Revealed in Finder"
+        case .ignoreRunaway(let key, let name):
+            ignoreRunaway(key: key)
+            return "Ignored \(name) for this run"
+        case .terminateProcess(let key, let name):
+            // Resolve the live ProcessRow and verify safety BEFORE dismissing Peek, because
+            // dismissing Peek over an occluded/hidden desktop clears lastFrame process snapshots.
+            guard let row = resolveProcessRow(for: key, fallbackName: name) else {
+                return "\(name) no longer active"
+            }
+            let canSignal = Self.canSafelySignal(row: row)
+            peekController.dismissForModalAction()
+            guard canSignal else {
+                let info = NSAlert()
+                info.alertStyle = .informational
+                info.messageText = "Cannot quit \"\(row.name)\""
+                info.informativeText = "Owned by another user or protected macOS system process."
+                info.addButton(withTitle: "OK")
+                NSApp.activate(ignoringOtherApps: true)
+                info.runModal()
+                return nil
+            }
+            presentQuitConfirmation(for: row)
+            return nil
+        }
+    }
+
+    private func resolveProcessRow(for key: ProcessKey, fallbackName: String) -> ProcessRow? {
+        let livePath = DarwinProcessProbe().executablePath(pid: key.pid)
+        if let procs = lastFrame?.snapshot.processes {
+            let pools = [procs.runaways, procs.topCpu, procs.topMem, procs.topWakeups, procs.topDisk]
+            for pool in pools {
+                if var match = pool.first(where: { $0.key == key }) {
+                    if let livePath, !livePath.isEmpty { match.executablePath = livePath }
+                    return match
+                }
+            }
+        }
+        if let agent = lastFrame?.snapshot.codingAgents?.agents.first(where: { $0.key == key }) {
+            let liveName = DarwinProcessProbe().name(pid: key.pid) ?? agent.agent.displayName
+            return ProcessRow(
+                key: agent.key,
+                name: liveName,
+                cpuPercent: agent.cpuPercent,
+                footprintBytes: agent.footprintBytes,
+                flag: agent.state == .stalled ? .highCpu : .none,
+                executablePath: livePath
+            )
+        }
+        return nil
     }
 
     private func installSentinelPushListeners() {
@@ -412,7 +568,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return state.isOnBattery
     }
     func updatePower() { state.isOnBattery = readIsOnBattery(); reschedule() }
-    @objc func sleeping() { state.isSleeping = true; reschedule() }
+    @objc func sleeping() { peekController.dismiss(); state.isSleeping = true; reschedule() }
     @objc func waking() {
         state.isSleeping = false
         tickQueue.async { [weak self] in
@@ -430,7 +586,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         reschedule()
     }
-    @objc func locked() { state.isScreenLocked = true; reschedule() }
+    @objc func locked() { peekController.dismiss(); state.isScreenLocked = true; reschedule() }
     @objc func unlocked() {
         state.isScreenLocked = false
         tickQueue.async { [weak self] in
@@ -475,7 +631,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func screensChanged() {
         screenWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.rebuildDisplays() }
+        let work = DispatchWorkItem { [weak self] in
+            self?.rebuildDisplays()
+            self?.peekController.invalidateCanvas()
+        }
         screenWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
     @objc func occlusionChanged(_ note: Notification) {
@@ -492,8 +651,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateActiveCapabilities() {
         var caps: SampleCapabilities = [.coreFast]
-        for c in controllers where !c.isOccluded {
-            let g = c.requiredGroups
+        func absorb(_ g: MetricGroup) {
             if g.contains(.perCore) { caps.insert(.perCore) }
             if g.contains(.network) { caps.insert(.network) }
             if g.contains(.processes) { caps.insert(.processes) }
@@ -507,6 +665,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.devPorts) { caps.insert(.devPorts) }
             if g.contains(.egressAtlas) { caps.insert(.egressAtlas) }
         }
+        for c in controllers where !c.isOccluded { absorb(c.requiredGroups) }
+        if peekController.isVisible { absorb(peekController.requiredGroups) }
         let prev = setActiveCapabilities(caps)
         let anyProcDomainActive = !caps.intersection([.processes, .codingAgents, .devPulse]).isEmpty
         if prev.contains(.processes) && !caps.contains(.processes) {
@@ -611,6 +771,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let evaluated = lastEvaluatedByPack[ctrl.pack.id]
             record(ctrl.render(frame: updated, evaluated: evaluated, quietMode: quiet, force: true), for: ctrl)
         }
+        pushUpdateToPeek(frame: updated)
     }
 
     private func clearStaleProcessSnapshot() {
@@ -743,7 +904,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.hasActiveDisplays = !controllers.isEmpty
         state.allSurfacesOccluded = !controllers.isEmpty && controllers.allSatisfy(\.isOccluded)
         updateActiveCapabilities()
-        let activePackIDs = Set(controllers.map(\.pack.id))
+        var activePackIDs = Set(controllers.map(\.pack.id))
+        if peekController.isVisible, let peekPackID = peekController.activePack?.id {
+            activePackIDs.insert(peekPackID)
+        }
         packEvaluators = packEvaluators.filter { activePackIDs.contains($0.key) }
         lastEvaluatedByPack = lastEvaluatedByPack.filter { activePackIDs.contains($0.key) }
         if let existing = lastFrame {
@@ -754,6 +918,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let evaluated = lastEvaluatedByPack[controller.pack.id]
                 record(controller.render(frame: frame, evaluated: evaluated, quietMode: quiet, force: true), for: controller)
             }
+            pushUpdateToPeek(frame: frame)
         }
         reschedule()
     }
@@ -785,8 +950,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observedGroups: MetricGroup? = nil
     ) -> AttentionAssessment {
         let resumeInfo = (sentinelSource == nil) ? pendingResumeInfo : nil
-        if sentinelSource == nil { pendingResumeInfo = nil }
-        let isResume = resumeInfo != nil
+        let shouldExpireHolds = (sentinelSource == nil) ? pendingPostPauseHoldExpiry : false
+        if sentinelSource == nil {
+            pendingResumeInfo = nil
+            pendingPostPauseHoldExpiry = false
+        }
+        let isLongPauseResume = (resumeInfo != nil)
 
         var seenPacks = Set<String>()
         var combinedProvenance: [RuleProvenance] = []
@@ -795,16 +964,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var combinedPerPanel: [String: RuleOverride] = [:]
         var maxEvalLevel: AttentionLevel = .nominal
 
-        for ctrl in controllers {
-            let pid = ctrl.pack.id
+        var packsToEvaluate: [CompiledPack] = controllers.map(\.pack)
+        if peekController.isVisible, let peekPack = peekController.activePack {
+            packsToEvaluate.append(peekPack)
+        }
+
+        for pack in packsToEvaluate {
+            let pid = pack.id
             guard seenPacks.insert(pid).inserted else { continue }
             // Advance the persistent pack evaluator while keeping unsampled-domain rule states
             // intact when `observedGroups` is restricted (e.g. partial occluded Sentinel probes).
             let eval = evaluator(for: pid).evaluate(
-                rules: ctrl.pack.rules,
+                rules: pack.rules,
                 sampleMonotonicNs: frame.snapshot.monotonicNs,
                 wallUnixSeconds: frame.snapshot.wallUnixSeconds,
-                isPostPauseResume: isResume,
+                isPostPauseResume: isLongPauseResume,
+                expireHolds: shouldExpireHolds,
                 observedGroups: observedGroups
             ) { frame.resolveMetric($0) }
             lastEvaluatedByPack[pid] = eval
@@ -827,7 +1002,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = eventJournal.fold(
             frame: frame,
             evaluated: mergedEval,
-            isPostPauseResume: isResume,
+            isPostPauseResume: isLongPauseResume,
             pauseGapSeconds: resumeInfo?.gapSeconds,
             pauseReason: resumeInfo?.reason,
             sentinelSource: sentinelSource,
@@ -836,7 +1011,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let assessment = AttentionAssessment.assess(
             frame: frame,
             evaluated: mergedEval,
-            isPostPauseResume: isResume
+            isPostPauseResume: isLongPauseResume
         )
         if observedGroups != nil {
             let activeSignals = eventJournal.currentActiveSignals
@@ -986,6 +1161,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let evaluated = self.lastEvaluatedByPack[controller.pack.id]
                 self.record(controller.render(frame: frame, evaluated: evaluated, quietMode: quiet), for: controller)
             }
+            self.pushUpdateToPeek(frame: frame)
         }
     }
 
@@ -1015,6 +1191,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleDevPortsSnapshot()
             clearStaleEgressAtlasSnapshot()
             if case .paused(let reason) = next, reason != .occluded {
+                // Immediately reset persistent evaluators on entering any non-occluded pause so a
+                // screenLocked -> occluded -> active transition never carries stale pre-lock hold state.
+                packEvaluators.values.forEach { $0.reset() }
+                lastEvaluatedByPack.removeAll()
                 currentAssessment = AttentionAssessment()
                 updateStatusIcon()
             }
@@ -1026,6 +1206,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 packEvaluators.values.forEach { $0.reset() }
                 lastEvaluatedByPack.removeAll()
             }
+            pendingPostPauseHoldExpiry = true
             if sentinelTouchedEngine {
                 sentinelTouchedEngine = false
                 let activeCaps = getActiveCapabilities()
@@ -1094,6 +1275,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusLine = String(format: "Starting telemetry · %.0f MiB", impact.0)
         }
         add(statusLine, nil)
+        let peekTitle: String
+        let peekTip: String
+        switch hotkeyMonitor.status {
+        case .registered(let spec):
+            peekTitle = peekController.isVisible ? "Hide Peek HUD (\(spec.displayString))" : "Peek HUD (\(spec.displayString))"
+            peekTip = "Hold \(spec.displayString) to glance without stealing focus; tap \(spec.displayString) to lock open with keyboard navigation and Rewind."
+        case .conflict(let spec, let status):
+            peekTitle = peekController.isVisible ? "Hide Peek HUD (Shortcut Unavailable)" : "Peek HUD (Shortcut Unavailable: \(spec.displayString))"
+            peekTip = "Could not register \(spec.displayString) (OSStatus \(status)). Change peek_hotkey in ~/.config/underlay/config."
+        case .disabled:
+            peekTitle = peekController.isVisible ? "Hide Peek HUD" : "Peek HUD"
+            peekTip = "Global shortcut disabled (peek_hotkey = off). Click to open interactive HUD."
+        }
+        add(peekTitle, #selector(togglePeekHUD), toolTip: peekTip)
         if let err = packStore.lastErrorSummary() {
             add("⚠ Pack Error: \(err.prefix(64))", nil)
         }
@@ -1332,7 +1527,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !values[0].isEmpty { config.setAssignment(parsed, forDisplayUUID: values[0]) }
         else if values[1] == "1" { config.builtInAssignment = parsed }
         else { config.externalAssignment = parsed }
-        save(); rebuildDisplays()
+        save(); rebuildDisplays(); peekController.invalidateCanvas()
     }
 
     @objc func selectTheme(_ sender: NSMenuItem) {
@@ -1343,6 +1538,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         packStore.setTheme(PackTheme.theme(for: parsed))
         save()
         rebuildDisplays()
+        peekController.invalidateCanvas()
     }
 
     @objc func duplicateCurrentPack() {
@@ -1361,6 +1557,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 save()
             }
             rebuildDisplays()
+            peekController.invalidateCanvas()
             NSWorkspace.shared.activateFileViewerSelecting([url])
             NSWorkspace.shared.open(url)
         } catch {
@@ -1380,10 +1577,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         config.externalAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full)
         config.displayAssignments.removeAll()
         packStore.setTheme(.default)
-        save(); rebuildDisplays()
+        save(); rebuildDisplays(); peekController.invalidateCanvas()
     }
 
     @objc func toggleHidden() { state.isHidden.toggle(); rebuildDisplays() }
+    @objc func togglePeekHUD() { peekController.toggleLatched() }
     @objc func toggleLowPower() { config.pauseOnLowPower.toggle(); save(); reschedule() }
     @objc func toggleQuietMode() {
         config.quietMode.toggle()
@@ -1404,7 +1602,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         save()
         rerenderLastFrame()
     }
-    @objc func toggleCapture() { config.hideInScreenCapture.toggle(); save(); rebuildDisplays() }
+    @objc func toggleCapture() {
+        config.hideInScreenCapture.toggle()
+        peekController.hideInScreenCapture = config.hideInScreenCapture
+        save()
+        rebuildDisplays()
+    }
     @objc func openConfig() { if !FileManager.default.fileExists(atPath: configURL.path) { save() }; NSWorkspace.shared.open(configURL) }
 
     func selfImpact(sinceLaunch: Bool = false) -> (Double, Double) {
@@ -1431,16 +1634,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static func canSafelySignal(row: ProcessRow) -> Bool {
         guard row.key.pid > 1, row.key.pid != getpid() else { return false }
         if protectedProcessNames.contains(row.name) { return false }
-        if let path = row.executablePath {
-            let base = (path as NSString).lastPathComponent
-            if protectedProcessNames.contains(base) || path.hasPrefix("/System/Library/CoreServices/") { return false }
-        }
         guard let owner = DarwinProcessProbe.ownerUID(pid: row.key.pid), owner == getuid() else { return false }
+        guard DarwinProcessProbe.verifyStartAbstime(pid: row.key.pid, expected: row.key.startAbstime) else { return false }
+        // Fail closed: always verify the live executable path so unflagged rows without a
+        // cached path cannot bypass `/System/Library/CoreServices/` or basename protection.
+        guard let livePath = DarwinProcessProbe().executablePath(pid: row.key.pid), !livePath.isEmpty else {
+            return false
+        }
+        for path in [livePath, row.executablePath].compactMap({ $0 }) {
+            let base = (path as NSString).lastPathComponent
+            if protectedProcessNames.contains(base) || path.hasPrefix("/System/Library/CoreServices/") {
+                return false
+            }
+        }
         return true
     }
 
     @objc func confirmQuitProcess(_ sender: NSMenuItem) {
         guard let row = sender.representedObject as? ProcessRow else { return }
+        presentQuitConfirmation(for: row)
+    }
+
+    private func presentQuitConfirmation(for row: ProcessRow) {
         let cores = Double(lastFrame?.logicalCoreCount ?? max(1, ProcessInfo.processInfo.processorCount))
         let macPct = row.cpuPercent / cores
         let coresVal = row.cpuPercent / 100.0
@@ -1509,7 +1724,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func ignoreRunawayProcess(_ sender: NSMenuItem) {
         guard let row = sender.representedObject as? ProcessRow else { return }
-        ignoredRunaways.insert(row.key)
+        ignoreRunaway(key: row.key)
+    }
+
+    private func ignoreRunaway(key: ProcessKey) {
+        ignoredRunaways.insert(key)
         if ignoredRunaways.count > 64 {
             ignoredRunaways = ignoredRunaways.filter { DarwinProcessProbe.verifyStartAbstime(pid: $0.pid, expected: $0.startAbstime) }
         }
@@ -1526,6 +1745,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let evaluated = lastEvaluatedByPack[controller.pack.id]
                 record(controller.render(frame: updated, evaluated: evaluated, quietMode: quiet, force: true), for: controller)
             }
+            pushUpdateToPeek(frame: updated)
         } else {
             updateStatusIcon()
         }
@@ -1538,10 +1758,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let impact = selfImpact(sinceLaunch: true), sorted = renderTimes.sorted()
             let quantized: Any = lastFrame.flatMap { try? JSONEncoder().encode($0.snapshot.quantized) }.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? NSNull()
             let aggregate = PackCompiler.aggregateResources(controllers.map(\.plan))
+            let peekBytes = peekController.retainedRasterBytes
+            let totalRasterBytes = aggregate.ownedRasterBytes + peekBytes
             let summary: [String: Any] = [
                 "physFootprintMB": impact.0, "avgCpuPct": impact.1,
-                "ownedRasterBytes": aggregate.ownedRasterBytes,
-                "ownedRasterMB": Double(aggregate.ownedRasterBytes) / 1_048_576.0,
+                "ownedRasterBytes": totalRasterBytes,
+                "ownedRasterMB": Double(totalRasterBytes) / 1_048_576.0,
+                "peekRasterMB": Double(peekBytes) / 1_048_576.0,
                 "budgetDowngradedDisplays": budgetDowngradedDisplays,
                 "budgetSkippedDisplays": budgetSkippedDisplays,
                 "configuredDisplays": controllers.count, "displaysRendered": renderedDisplayIDs.count,
@@ -1552,6 +1775,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "attention": currentAssessment.level.shortKey,
                 "journalEvents": eventJournal.events.count,
                 "quietMode": effectiveQuietMode,
+                "peekHotkey": {
+                    switch hotkeyMonitor.status {
+                    case .registered(let s): return "registered:\(s.serialized)"
+                    case .conflict(let s, let st): return "conflict:\(s.serialized):\(st)"
+                    case .disabled: return "disabled"
+                    }
+                }(),
                 "lastQuantized": quantized
             ]
             if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),

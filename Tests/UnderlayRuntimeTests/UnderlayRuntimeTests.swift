@@ -2152,4 +2152,347 @@ import Testing
             #expect(qPanel.border.a <= samplePanel.border.a)
         }
     }
+
+    @Test func ruleEvaluatorObservedGroupsPreservesUnsampledDomains() throws {
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.25, user: 0.2, system: 0.05, idle: 0.75, perCoreBusy: Array(repeating: 0.25, count: 8), perfLevels: [])
+        let memWarn = MemorySnapshot(pressure: .critical, totalBytes: 16 * giB, usedBytes: 14 * giB, appBytes: 10 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: giB, swapTotalBytes: 2 * giB, pageSize: 16_384, usedFraction: 0.88)
+        let memNorm = MemorySnapshot(pressure: .normal, totalBytes: 16 * giB, usedBytes: 6 * giB, appBytes: 4 * giB, wiredBytes: 1 * giB, compressedBytes: 1 * giB, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.375)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false)
+        let aiCrit = AIQuotaSnapshot(
+            providers: [AIQuotaProviderRow(id: "c", name: "Claude", window: "5h", usedFraction: 1.0, elapsedFraction: 0.5, paceDelta: 0.5, paceLevel: .critical, resetInSeconds: 600, status: .exhausted)],
+            burnState: .critical, maxUsedFraction: 1.0,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 1_000_000_000)
+        )
+        let frame1 = TelemetryFrame(
+            snapshot: TelemetrySnapshot(
+                monotonicNs: 1_000_000_000, wallUnixSeconds: 1_750_000_000,
+                cpu: cpu, memory: memWarn, network: net,
+                quantized: QuantizedTelemetry(cpuPercent: 25, memoryPercent: 75, memoryPressure: .warning, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0),
+                aiQuotas: aiCrit
+            ),
+            cpuHistory: [0.25], memoryHistory: [0.75], netRxHistory: [0], netTxHistory: [0], packError: nil
+        )
+        let eval = RuleEvaluator()
+        let fullRes = eval.evaluate(rules: pack.rules, sampleMonotonicNs: 1_000_000_000, wallUnixSeconds: 1_750_000_000) { frame1.resolveMetric($0) }
+        #expect(fullRes.provenance.contains { $0.metric == .aiQuotaState })
+        #expect(fullRes.provenance.contains { $0.metric == .memoryPressure })
+
+        // Partial occluded Sentinel probe: memory returns to normal while `.aiQuotas` is NOT observed (`aiQuotas == nil`).
+        let frame2 = TelemetryFrame(
+            snapshot: TelemetrySnapshot(
+                monotonicNs: 5_000_000_000, wallUnixSeconds: 1_750_000_005,
+                cpu: cpu, memory: memNorm, network: net,
+                quantized: QuantizedTelemetry(cpuPercent: 25, memoryPercent: 38, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0),
+                aiQuotas: nil
+            ),
+            cpuHistory: [0.25], memoryHistory: [0.38], netRxHistory: [0], netTxHistory: [0], packError: nil
+        )
+        // Advance enough ticks for memory rule hold to clear while keeping `.aiQuotas` untouched.
+        var partialRes = EvaluatedRules()
+        for step in 1...6 {
+            let t = UInt64(step) * 2_000_000_000 + 5_000_000_000
+            partialRes = eval.evaluate(
+                rules: pack.rules,
+                sampleMonotonicNs: t,
+                wallUnixSeconds: 1_750_000_000 + Double(step * 2 + 5),
+                observedGroups: [.coreFast, .processes, .power, .networkRoute]
+            ) { frame2.resolveMetric($0) }
+        }
+        #expect(!partialRes.provenance.contains { $0.metric == .memoryPressure })
+        #expect(partialRes.provenance.contains { $0.metric == .aiQuotaState })
+    }
+
+    @Test func peekHotkeyParseSerializeAndConfigRoundTrip() {
+        #expect(PeekHotkeySpec.defaultHotkey.serialized == "ctrl+opt+u")
+        #expect(PeekHotkeySpec.defaultHotkey.displayString == "⌃⌥U")
+
+        guard case .hotkey(let parsed) = PeekHotkeySpec.parse("OPTION + Shift + Space") else {
+            Issue.record("Expected valid hotkey")
+            return
+        }
+        #expect(parsed.serialized == "opt+shift+space")
+        #expect(parsed.displayString == "⌥⇧Space")
+        #expect(parsed.keyCode == 0x31)
+
+        #expect(PeekHotkeySpec.parse("off") == .disabled)
+        #expect(PeekHotkeySpec.parse("none") == .disabled)
+        // Bare key without modifiers must be rejected so typing is never hijacked.
+        #expect(PeekHotkeySpec.parse("u") == nil)
+        #expect(PeekHotkeySpec.parse("space") == nil)
+        #expect(PeekHotkeySpec.parse("ctrl+opt") == nil)
+        #expect(PeekHotkeySpec.parse("ctrl+a+b") == nil)
+        #expect(PeekHotkeySpec.parse("ctrl+boguskey") == nil)
+
+        var cfg = UnderlayConfig.parse("peek_hotkey = cmd+shift+p\n")
+        #expect(cfg.peekHotkey?.serialized == "shift+cmd+p")
+        let roundTrip = UnderlayConfig.parse(cfg.serialize())
+        #expect(roundTrip.peekHotkey == cfg.peekHotkey)
+
+        cfg = UnderlayConfig.parse("peek_hotkey = off\n")
+        #expect(cfg.peekHotkey == nil)
+        #expect(UnderlayConfig.parse(cfg.serialize()).peekHotkey == nil)
+    }
+
+    @Test func peekGestureStateMachineHoldVsTapAndPowerPolicy() {
+        var sm = PeekGestureStateMachine(holdThresholdNs: 250_000_000)
+        #expect(sm.mode == .closed)
+
+        // Hold >= 250ms: glance on down, dismiss on up.
+        #expect(sm.keyDown(nowNs: 1_000_000_000) == .showGlancing)
+        #expect(sm.mode == .glancing)
+        #expect(sm.keyDown(nowNs: 1_100_000_000) == .none) // key repeat ignored
+        #expect(sm.keyUp(nowNs: 1_300_000_000) == .dismiss)
+        #expect(sm.mode == .closed)
+
+        // Quick tap < 250ms: glance on down, latch interactive on up.
+        #expect(sm.keyDown(nowNs: 2_000_000_000) == .showGlancing)
+        #expect(sm.keyUp(nowNs: 2_120_000_000) == .latchInteractive)
+        #expect(sm.mode == .latched)
+
+        // Second press while latched dismisses and suppresses paired keyUp.
+        #expect(sm.keyDown(nowNs: 3_000_000_000) == .dismiss)
+        #expect(sm.mode == .closed)
+        #expect(sm.keyUp(nowNs: 3_080_000_000) == .none)
+        #expect(sm.mode == .closed)
+
+        // Menu toggle opens directly latched and closes on second toggle.
+        #expect(sm.toggleLatched() == .latchInteractive)
+        #expect(sm.mode == .latched)
+        #expect(sm.toggleLatched() == .dismiss)
+        #expect(sm.mode == .closed)
+
+        // PowerPolicy wakes occluded/hidden/LPM desktop while peeking, but still pauses on sleep/lock.
+        let cfg = UnderlayConfig()
+        var state = RuntimeState(isHidden: true, isLowPowerMode: true, allSurfacesOccluded: true, hasActiveDisplays: false, isPeeking: true)
+        #expect(PowerPolicy.decide(state: state, config: cfg) == .active(intervalMs: 2_000, leewayMs: 500))
+        state.isScreenLocked = true
+        #expect(PowerPolicy.decide(state: state, config: cfg) == .paused(.screenLocked))
+        state.isSleeping = true
+        #expect(PowerPolicy.decide(state: state, config: cfg) == .paused(.sleeping))
+    }
+
+    @Test func peekActionClosedVerbValidationAndHitMapNavigation() throws {
+        // Strict local URL validation: allow localhost / loopback with explicit port; reject everything else.
+        #expect(PeekAction.validatedLocalURL(from: "http://localhost:3000") != nil)
+        #expect(PeekAction.validatedLocalURL(from: "http://127.0.0.1:8080/health") != nil)
+        #expect(PeekAction.validatedLocalURL(from: "https://[::1]:8443") != nil)
+        #expect(PeekAction.validatedLocalURL(from: "https://example.com:443") == nil)
+        #expect(PeekAction.validatedLocalURL(from: "http://localhost") == nil)
+        #expect(PeekAction.validatedLocalURL(from: "http://user:pass@localhost:3000") == nil)
+        #expect(PeekAction.validatedLocalURL(from: "file:///etc/passwd") == nil)
+        #expect(PeekAction.validatedLocalURL(from: "javascript:alert(1)") == nil)
+
+        #expect(PeekAction.validatedRevealPath(from: "/usr/bin/swift") == "/usr/bin/swift")
+        #expect(PeekAction.validatedRevealPath(from: "relative/path") == nil)
+        #expect(PeekAction.validatedRevealPath(from: "/") == nil)
+
+        // Build HitMap on workstation:full with runaway process, dev port, and active rule provenance.
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
+        let fixture = PackCompiler.standardDisplayFixtures[0]
+        let plan = try PackCompiler.resolveLayout(
+            pack: pack, mode: .full,
+            displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale
+        )
+        let giB: UInt64 = 1_073_741_824
+        let cpu = CPUSnapshot(totalBusy: 0.92, user: 0.80, system: 0.12, idle: 0.08, perCoreBusy: Array(repeating: 0.92, count: 8), perfLevels: [])
+        let mem = MemorySnapshot(pressure: .warning, totalBytes: 16 * giB, usedBytes: 13 * giB, appBytes: 9 * giB, wiredBytes: 2 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 0, swapUsedBytes: giB, swapTotalBytes: 2 * giB, pageSize: 16_384, usedFraction: 0.81)
+        let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 12_000, txBytesPerSec: 4_000, isBaseline: false)
+        let runaway = ProcessRow(
+            key: ProcessKey(pid: 4242, startAbstime: 999),
+            name: "swift-frontend",
+            cpuPercent: 520.0,
+            footprintBytes: 2 * giB,
+            flag: .highCpu,
+            executablePath: "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend"
+        )
+        let procs = ProcessSnapshot(
+            topCpu: [runaway], topMem: [runaway], deniedCount: 0, otherCpuPercent: nil, isBaseline: false,
+            runaways: [runaway], topWakeups: [runaway], observedCount: 1,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let ports = DevPortsSnapshot(
+            listeners: [DevPortRow(pid: 5151, processName: "next-dev", port: 3000, bindLabel: "127.0.0.1", isLanExposed: false, clientCount: 2, footprintBytes: 256 * 1_048_576)],
+            totalListenerCount: 1, lanExposedCount: 0, totalClientCount: 2, state: .local,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let snap = TelemetrySnapshot(
+            monotonicNs: 10_000_000_000, wallUnixSeconds: 1_750_000_000,
+            cpu: cpu, memory: mem, network: net,
+            quantized: QuantizedTelemetry(cpuPercent: 92, memoryPercent: 81, memoryPressure: .warning, networkInterface: "en0", rxKBPerSec: 12, txKBPerSec: 4),
+            processes: procs, devPorts: ports
+        )
+        let frame = TelemetryFrame(snapshot: snap, cpuHistory: [0.92], memoryHistory: [0.81], netRxHistory: [12_000], netTxHistory: [4_000], packError: nil)
+        let eval = RuleEvaluator().evaluate(rules: pack.rules, sampleMonotonicNs: 10_000_000_000, wallUnixSeconds: 1_750_000_000) { frame.resolveMetric($0) }
+        let hitMap = PeekHitMap.build(plan: plan, frame: frame, evaluated: eval)
+
+        #expect(!hitMap.targets.isEmpty)
+        let runawayTarget = try #require(hitMap.targets.first { $0.kind == .row && $0.title.contains("swift-frontend") })
+        #expect(runawayTarget.attentionLevel == .needsYou)
+        #expect(runawayTarget.actions.contains { if case .copy(_, let text) = $0 { return text == "kill 4242" }; return false })
+        #expect(runawayTarget.actions.contains { if case .revealPath = $0 { return true }; return false })
+        #expect(runawayTarget.actions.contains { if case .terminateProcess(let k, _) = $0 { return k == runaway.key }; return false })
+        #expect(runawayTarget.actions.contains { if case .ignoreRunaway(let k, _) = $0 { return k == runaway.key }; return false })
+
+        // Hit-test inside row rect prefers the row over its enclosing panel.
+        let midRow = PeekPoint(x: runawayTarget.rect.x + runawayTarget.rect.width * 0.5, y: runawayTarget.rect.y + runawayTarget.rect.height * 0.5)
+        let hit = hitMap.hitTest(point: midRow)
+        #expect(hit?.id == runawayTarget.id)
+
+        // Default selection prioritizes the highest-attention target (`needsYou`).
+        let defIdx = try #require(hitMap.defaultSelectionIndex())
+        #expect(hitMap.targets[defIdx].attentionLevel == .needsYou)
+
+        // Wrap-around keyboard traversal.
+        #expect(hitMap.indexAfter(0, delta: -1) == hitMap.targets.count - 1)
+        #expect(hitMap.indexAfter(hitMap.targets.count - 1, delta: 1) == 0)
+
+        // Netwatch pack produces localhost openLocalURL actions for Dev Ports.
+        let netPack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "netwatch")!.json5.utf8)).get()
+        let netPlan = try PackCompiler.resolveLayout(pack: netPack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+        let netHitMap = PeekHitMap.build(plan: netPlan, frame: frame, evaluated: EvaluatedRules())
+        let portTarget = try #require(netHitMap.targets.first { $0.kind == .row && $0.title.contains(":3000") })
+        #expect(portTarget.actions.contains(.openLocalURL(label: "Open :3000", urlString: "http://localhost:3000")))
+
+        // Rewind cursor preserves stable JournalEvent.id across coalescing and eviction.
+        let ev1 = JournalEvent(id: 10, monotonicNs: 1_000, wallUnixSeconds: 1_750_000_001, kind: .attentionEntered, level: .notice, sourceKey: "a", summary: "First")
+        let ev2 = JournalEvent(id: 20, monotonicNs: 2_000, wallUnixSeconds: 1_750_000_002, kind: .attentionEntered, level: .needsYou, sourceKey: "b", summary: "Second")
+        let ev3 = JournalEvent(id: 30, monotonicNs: 3_000, wallUnixSeconds: 1_750_000_003, kind: .routeChanged, level: .nominal, sourceKey: "c", summary: "Third")
+        let events = [ev1, ev2, ev3]
+
+        var cursor: PeekRewindCursor = .live
+        cursor = cursor.stepBackward(in: events)
+        #expect(cursor == .event(id: 30))
+        cursor = cursor.stepBackward(in: events)
+        #expect(cursor == .event(id: 20))
+        cursor = cursor.stepBackward(in: events)
+        #expect(cursor == .event(id: 10))
+        cursor = cursor.stepBackward(in: events)
+        #expect(cursor == .event(id: 10))
+        #expect(cursor.selectedPosition(in: events)?.position == 1)
+
+        // When event 10 coalesces and moves to the tail, the cursor stays pinned to id=10!
+        let reordered = [ev2, ev3, ev1]
+        #expect(cursor.reconciled(with: reordered) == .event(id: 10))
+        #expect(cursor.selectedEvent(in: reordered)?.summary == "First")
+        #expect(cursor.selectedPosition(in: reordered)?.position == 3)
+
+        // When event 10 is evicted from the ring, reconcile returns cleanly to .live (never silently switching events).
+        let evicted = [ev2, ev3]
+        #expect(cursor.reconciled(with: evicted) == .live)
+
+        cursor = .event(id: 20)
+        cursor = cursor.stepForward(in: events)
+        #expect(cursor == .event(id: 30))
+        cursor = cursor.stepForward(in: events)
+        #expect(cursor == .live)
+
+        // Shared table row geometry matches clamped tableSurfaceMetrics + computeRowLayout at 1x and 2x on tall flex cells.
+        let sampleTableWidget = try #require(netPack.panels["devPorts"]?.widgets.first { $0.kind == .table })
+        let tallRect = PackRect(x: 10, y: 40, width: 520, height: 600)
+        for scale in [1.0, 2.0] {
+            let tm = PackCompiler.tableSurfaceMetrics(
+                widthPt: tallRect.width, heightPt: tallRect.height,
+                rows: sampleTableWidget.rows, fontSize: sampleTableWidget.fontSize, backingScale: scale
+            )
+            let hdrPx = Int((max(9.5, sampleTableWidget.fontSize - 1.5) * 1.32 * tm.scale).rounded(.up))
+            let bodyPx = Int((sampleTableWidget.fontSize * 1.32 * tm.scale).rounded(.up))
+            let layout = TableProjector.computeRowLayout(
+                slotPixelHeight: tm.pixelHeight, scale: tm.scale,
+                rows: sampleTableWidget.rows, hdrCellHeightPx: hdrPx, bodyCellHeightPx: bodyPx
+            )
+            let rects = PeekHitMap.tableRowRects(
+                widget: sampleTableWidget, widgetRect: tallRect, rowCount: 4, backingScale: scale,
+                tableGlyphHeightsPx: { _, _ in (hdrPx: hdrPx, bodyPx: bodyPx) }
+            )
+            #expect(rects.count == 4)
+            for (idx, r) in rects.enumerated() {
+                let expectedTop = tallRect.y + Double(layout.bodyTop + idx * layout.rowHeightPx) / tm.scale
+                #expect(abs(r.y - expectedTop) < 0.001)
+                #expect(r.y + r.height <= tallRect.y + tm.ptHeight + 0.001)
+            }
+        }
+
+        // Footer-reserved row budgets and sampling/baseline guards produce zero phantom row targets.
+        let threePorts = [
+            DevPortRow(pid: 1, processName: "a", port: 3001, bindLabel: "127.0.0.1", isLanExposed: false, clientCount: 1, footprintBytes: 1_048_576),
+            DevPortRow(pid: 2, processName: "b", port: 3002, bindLabel: "127.0.0.1", isLanExposed: false, clientCount: 1, footprintBytes: 1_048_576),
+            DevPortRow(pid: 3, processName: "c", port: 3003, bindLabel: "127.0.0.1", isLanExposed: false, clientCount: 1, footprintBytes: 1_048_576),
+        ]
+        var threeRowPortsWidget = sampleTableWidget
+        threeRowPortsWidget.rows = 3
+        let truncPortsSnap = DevPortsSnapshot(
+            listeners: threePorts, totalListenerCount: 3, lanExposedCount: 0, totalClientCount: 3,
+            state: .partial, truncated: true, status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let baselineProcSnap = ProcessSnapshot(
+            topCpu: [runaway], topMem: [runaway], deniedCount: 0, otherCpuPercent: nil, isBaseline: true,
+            runaways: [runaway], topWakeups: [runaway], observedCount: 1,
+            status: DomainStatus(freshness: .baseline, updatedMonotonicNs: 10_000_000_000)
+        )
+        let samplingAgents = CodingAgentSnapshot(
+            agents: [CodingAgentRow(key: ProcessKey(pid: 77, startAbstime: 7), agent: .claude, worktree: "underlay", state: .active, cpuPercent: 160, footprintBytes: 128 * 1_048_576)],
+            totalAgentCount: 1, fleetState: .sampling, activeCount: 1,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let liveAgents = CodingAgentSnapshot(
+            agents: [CodingAgentRow(key: ProcessKey(pid: 77, startAbstime: 7), agent: .claude, worktree: "underlay", state: .active, cpuPercent: 160, footprintBytes: 128 * 1_048_576)],
+            totalAgentCount: 1, fleetState: .active, activeCount: 1,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let aiSnap = AIQuotaSnapshot(
+            providers: [AIQuotaProviderRow(id: "c", name: "Claude", window: "5h", usedFraction: 0.80, elapsedFraction: 0.5, paceDelta: 0.3, paceLevel: .hot, resetInSeconds: 600, status: .ok)],
+            burnState: .hot, maxUsedFraction: 0.80, todayCostUsd: 1.5,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let guardedSnap = TelemetrySnapshot(
+            monotonicNs: 10_000_000_000, wallUnixSeconds: 1_750_000_000,
+            cpu: cpu, memory: mem, network: net, quantized: snap.quantized,
+            processes: baselineProcSnap, aiQuotas: aiSnap, codingAgents: samplingAgents, devPorts: truncPortsSnap
+        )
+        let guardedFrame = TelemetryFrame(
+            snapshot: guardedSnap, cpuHistory: [0.92], memoryHistory: [0.81], netRxHistory: [0], netTxHistory: [0],
+            packError: nil, aiQuotasDisplay: .remaining
+        )
+        // Truncated 3-row DevPorts reserves row 3 for footer -> only 2 visible rows!
+        #expect(TableProjector.visibleDevPortRows(widget: threeRowPortsWidget, frame: guardedFrame).count == 2)
+        // Baseline processes & sampling agents produce 0 visible rows (zero phantom HitMap targets).
+        let sentinelWidget = try #require(pack.panels["sentinel"]?.widgets.first { $0.kind == .table })
+        let agentsWidget = try #require(pack.panels["agents"]?.widgets.first { $0.kind == .table })
+        #expect(TableProjector.visibleProcessRows(widget: sentinelWidget, collection: .procSentinel, frame: guardedFrame).isEmpty)
+        #expect(TableProjector.visibleCodingAgentRows(widget: agentsWidget, frame: guardedFrame).isEmpty)
+
+        // Live agents subtitle uses machine-wide CPU% (160% / 8 cores = 20.0% Mac) and aiQuotas respects .remaining ("20% left").
+        var liveRemSnap = guardedSnap
+        liveRemSnap.codingAgents = liveAgents
+        let liveRemFrame = TelemetryFrame(
+            snapshot: liveRemSnap, cpuHistory: [0.92], memoryHistory: [0.81], netRxHistory: [0], netTxHistory: [0],
+            packError: nil, aiQuotasDisplay: .remaining
+        )
+        let remHitMap = PeekHitMap.build(plan: plan, frame: liveRemFrame, evaluated: EvaluatedRules())
+        let agentTarget = try #require(remHitMap.targets.first { $0.kind == .row && $0.title.contains("claude") })
+        #expect(agentTarget.subtitle?.contains("20.0% Mac") == true)
+        let aiTarget = try #require(remHitMap.targets.first { $0.kind == .row && $0.title.contains("Claude") })
+        #expect(aiTarget.subtitle?.contains("20% left") == true)
+
+        // Row IDs are derived from ProcessKey (not row index), so selection survives rank swaps.
+        let pA = ProcessRow(key: ProcessKey(pid: 101, startAbstime: 5001), name: "alpha", cpuPercent: 90, footprintBytes: 128 * 1_048_576, pkgWakeupsPerSec: 120)
+        let pB = ProcessRow(key: ProcessKey(pid: 202, startAbstime: 6002), name: "beta", cpuPercent: 40, footprintBytes: 128 * 1_048_576, pkgWakeupsPerSec: 60)
+        let procsRank1 = ProcessSnapshot(
+            topCpu: [pA, pB], topMem: [pA, pB], deniedCount: 0, otherCpuPercent: nil, isBaseline: false,
+            topWakeups: [pA, pB], observedCount: 2, status: DomainStatus(freshness: .live, updatedMonotonicNs: 11_000_000_000)
+        )
+        let procsRank2 = ProcessSnapshot(
+            topCpu: [pB, pA], topMem: [pB, pA], deniedCount: 0, otherCpuPercent: nil, isBaseline: false,
+            topWakeups: [pB, pA], observedCount: 2, status: DomainStatus(freshness: .live, updatedMonotonicNs: 13_000_000_000)
+        )
+        var sRank1 = snap; sRank1.processes = procsRank1
+        var sRank2 = snap; sRank2.processes = procsRank2
+        let hm1 = PeekHitMap.build(plan: plan, frame: TelemetryFrame(snapshot: sRank1, cpuHistory: [0.5], memoryHistory: [0.5], netRxHistory: [0], netTxHistory: [0], packError: nil))
+        let hm2 = PeekHitMap.build(plan: plan, frame: TelemetryFrame(snapshot: sRank2, cpuHistory: [0.5], memoryHistory: [0.5], netRxHistory: [0], netTxHistory: [0], packError: nil))
+        let alpha1 = try #require(hm1.targets.first { $0.kind == .row && $0.title.contains("alpha") })
+        let alpha2Idx = try #require(hm2.indexOf(targetID: alpha1.id))
+        #expect(hm2.targets[alpha2Idx].title.contains("alpha"))
+    }
 }

@@ -47,6 +47,7 @@ Every view also includes a **Compact** strip mode (small corner bar) and adapts 
 - **Local dev ports and egress atlas:** Lists your listening TCP ports (flagging wildcard/LAN binds first) and maps active public egress flows onto an offline dot-matrix world map using a bundled CIDR table. Zero reverse DNS, zero outgoing pings.
 - **Power, thermals, and storage:** Signed battery/system Watts from `AppleSmartBattery`, `ProcessInfo.thermalState`, active sleep assertions, physical NVMe throughput/IOPS, and APFS free vs. purgeable headroom.
 - **Optional local JSON feeds:** Reads `~/.config/underlay/feeds/` for AI quotas (`ai-quotas.json`), RTT (`net-rtt.json`), and container/worktree counts (`dev-pulse.json`). If `ai-quotas.json` is missing, the AI Quotas panel collapses automatically and neighboring panels reclaim the space.
+- **HUD Peek and Rewind:** Hold `⌃⌥U` (configurable via `peek_hotkey`) to glance at a floating overlay over any regular or fullscreen app without stealing focus. Tap `⌃⌥U` (or click **Peek HUD** in the menu bar) to latch the overlay open, navigate rows and panels with arrow keys or the pointer, inspect active highlight provenance, run safe zero-TCC actions (copy PID or command, open `localhost` dev ports, reveal binaries in Finder, or confirm `SIGTERM`), and press `[` / `]` to rewind through recent `EventJournal` bookmarks.
 
 ## Build and run
 
@@ -73,6 +74,7 @@ swift run underlay-cli list-packs
 swift run underlay-cli list-themes
 swift run underlay-cli validate-pack builtin:workstation --theme bladerunner --all-aspects
 swift run underlay-cli simulate builtin:workstation --theme quake cpu.total=0.92 memory.pressure=critical
+swift run underlay-cli replay <trace.ndjson> --hitmap
 ```
 
 Run the test suite (via `devenv` if installed, or `swift test` directly):
@@ -91,6 +93,7 @@ interval_battery_ms = 3000
 pause_on_low_power = true
 hide_in_screen_capture = false
 quiet_mode = true
+peek_hotkey = ctrl+opt+u
 ai_quotas_display = used
 theme = terminal
 display.built-in = workstation:full
@@ -100,6 +103,8 @@ display.external = workstation:full
 ```
 
 Set `quiet_mode = false` (or toggle **Settings -> Calm Mode (Dim Nominal Panels)**) to render nominal panels at full theme contrast. Underlay bypasses Calm Mode automatically when macOS Increase Contrast is enabled.
+
+Set `peek_hotkey = off` to disable the global Peek shortcut, or bind any modifier combination such as `opt+shift+space` or `cmd+shift+u`. Underlay uses Carbon `RegisterEventHotKey` for this shortcut and requires no Accessibility or Input Monitoring permissions.
 
 Set `ai_quotas_display = remaining` (or toggle **Settings -> Show AI Quotas as Remaining (% Left)** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
 

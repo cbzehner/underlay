@@ -11,7 +11,7 @@ Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [
        underlay-cli validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]
        underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]
        underlay-cli record <path|-> [--interval-ms N] [--count N] [--duration-s N]
-       underlay-cli replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--json]
+       underlay-cli replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--hitmap] [--json]
        underlay-cli bench [--trace <trace.ndjson>] [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--iterations N] [--json]
   --once       Sample twice and print a summary (default; interval 500 ms)
   --watch      Print each sample (default interval 2000 ms; count 0 runs forever)
@@ -168,15 +168,17 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
             }
         } else if command == "replay" {
             guard let tracePath = options.first, !tracePath.hasPrefix("--") else {
-                throw PackValidationError("Expected replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--json]")
+                throw PackValidationError("Expected replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--hitmap] [--json]")
             }
             var packTarget = "builtin:\(BuiltInPacks.defaultID)"
             var theme: PackTheme? = nil
             var replayMode = PackMode.full
+            var showHitMap = false
             var i = 1
             while i < options.count {
                 let tok = options[i]; i += 1
                 if tok == "--json" { continue }
+                if tok == "--hitmap" { showHitMap = true; continue }
                 guard i < options.count else { throw PackValidationError("Missing value for \(tok)") }
                 let val = options[i]; i += 1
                 switch tok {
@@ -231,7 +233,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     if let detail = ev.detail { dict["detail"] = detail }
                     return dict
                 }
-                try printJSON([
+                var payload: [String: Any] = [
                     "pack": pack.id,
                     "mode": replayMode.rawValue,
                     "theme": (theme ?? PackTheme.default).id.rawValue,
@@ -239,6 +241,7 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     "attention": result.finalAttention.shortKey,
                     "provenance": provenance,
                     "events": events,
+                    "hitMapTargets": result.finalHitMap.targets.count,
                     "ruleActivations": result.ruleActivations,
                     "ruleTransitions": transitions,
                     "collapseTransitions": result.collapseTransitions,
@@ -246,7 +249,23 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     "renderedTexts": result.renderedTexts,
                     "avgEvalUs": result.avgEvalUs,
                     "p95EvalUs": result.p95EvalUs,
-                ])
+                ]
+                if showHitMap {
+                    payload["hitMap"] = result.finalHitMap.targets.map { t -> [String: Any] in
+                        var d: [String: Any] = [
+                            "id": t.id,
+                            "panel": t.panelID,
+                            "kind": t.kind.rawValue,
+                            "title": t.title,
+                            "level": t.attentionLevel.shortKey,
+                            "rect": ["x": t.rect.x, "y": t.rect.y, "w": t.rect.width, "h": t.rect.height],
+                            "actions": t.actions.map(\.label),
+                        ]
+                        if let why = t.whyHighlighted { d["why"] = why }
+                        return d
+                    }
+                }
+                try printJSON(payload)
             } else {
                 print(String(format: "Replay %@ [%@/%@] attention=%@ frames=%d transitions=%d events=%d collapses=%d rows=%d avg=%.1fµs p95=%.1fµs",
                              pack.id, (theme ?? PackTheme.default).id.rawValue, replayMode.rawValue,
@@ -270,6 +289,13 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
                     print("  Journal:")
                     for ev in result.journalEvents {
                         print("    [\(ev.level.shortKey)] \(ev.formattedLine())")
+                    }
+                }
+                if showHitMap {
+                    print("  HitMap (\(result.finalHitMap.targets.count) targets):")
+                    for t in result.finalHitMap.targets {
+                        let acts = t.actions.map(\.label).joined(separator: ", ")
+                        print("    [\(t.kind.rawValue)/\(t.attentionLevel.shortKey)] \(t.title) @ (\(Int(t.rect.x)),\(Int(t.rect.y)) \(Int(t.rect.width))x\(Int(t.rect.height))) -> \(acts)")
                     }
                 }
             }

@@ -50,6 +50,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var pauseOnLowPower: Bool
     public var hideInScreenCapture: Bool
     public var quietMode: Bool
+    public var peekHotkey: PeekHotkeySpec?
     public var aiQuotasDisplay: AIQuotasDisplayMode
     public var theme: PackThemeID
     public var builtInAssignment: DisplayAssignment
@@ -62,6 +63,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         pauseOnLowPower: Bool = true,
         hideInScreenCapture: Bool = false,
         quietMode: Bool = true,
+        peekHotkey: PeekHotkeySpec? = .defaultHotkey,
         aiQuotasDisplay: AIQuotasDisplayMode = .used,
         theme: PackThemeID = .terminal,
         builtInAssignment: DisplayAssignment = .pack(id: BuiltInPacks.defaultID, mode: .full),
@@ -73,6 +75,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         self.pauseOnLowPower = pauseOnLowPower
         self.hideInScreenCapture = hideInScreenCapture
         self.quietMode = quietMode
+        self.peekHotkey = peekHotkey
         self.aiQuotasDisplay = aiQuotasDisplay
         self.theme = theme
         self.builtInAssignment = builtInAssignment
@@ -139,6 +142,13 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
                 if let boolean = parseBool(value) { config.hideInScreenCapture = boolean }
             case "quiet_mode":
                 if let boolean = parseBool(value) { config.quietMode = boolean }
+            case "peek_hotkey":
+                if let parsed = PeekHotkeySpec.parse(value) {
+                    switch parsed {
+                    case .disabled: config.peekHotkey = nil
+                    case .hotkey(let spec): config.peekHotkey = spec
+                    }
+                }
             case "ai_quotas_display":
                 if let mode = AIQuotasDisplayMode.parse(value) { config.aiQuotasDisplay = mode }
             case "theme":
@@ -176,6 +186,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             "pause_on_low_power = \(pauseOnLowPower)",
             "hide_in_screen_capture = \(hideInScreenCapture)",
             "quiet_mode = \(quietMode)",
+            "peek_hotkey = \(peekHotkey?.serialized ?? "off")",
             "ai_quotas_display = \(aiQuotasDisplay.rawValue)",
             "theme = \(theme.rawValue)",
             "display.built-in = \(builtInAssignment.serialized)",

@@ -56,7 +56,7 @@ enum DemoScreenshot {
         ) else {
             throw NSError(domain: "UnderlayScreenshot", code: 10)
         }
-        ctrl.window.orderOut(nil)
+        ctrl.window?.orderOut(nil)
         if let snapshots {
             var replayer = TelemetryTraceReplayer(historyCapacity: 256)
             var finalFrame: RenderFrame?

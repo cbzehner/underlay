@@ -6,10 +6,12 @@ public struct RuntimeState: Equatable, Sendable {
     public var isOnBattery: Bool
     public var allSurfacesOccluded: Bool
     public var hasActiveDisplays: Bool
+    public var isPeeking: Bool
 
     public init(isHidden: Bool = false, isSleeping: Bool = false, isScreenLocked: Bool = false,
                 isLowPowerMode: Bool = false, isOnBattery: Bool = false,
-                allSurfacesOccluded: Bool = false, hasActiveDisplays: Bool = true) {
+                allSurfacesOccluded: Bool = false, hasActiveDisplays: Bool = true,
+                isPeeking: Bool = false) {
         self.isHidden = isHidden
         self.isSleeping = isSleeping
         self.isScreenLocked = isScreenLocked
@@ -17,6 +19,7 @@ public struct RuntimeState: Equatable, Sendable {
         self.isOnBattery = isOnBattery
         self.allSurfacesOccluded = allSurfacesOccluded
         self.hasActiveDisplays = hasActiveDisplays
+        self.isPeeking = isPeeking
     }
 }
 
@@ -42,6 +45,12 @@ public enum ScheduleDecision: Equatable, Sendable {
 
 public enum PowerPolicy {
     public static func decide(state: RuntimeState, config: UnderlayConfig) -> ScheduleDecision {
+        if state.isPeeking {
+            if state.isSleeping { return .paused(.sleeping) }
+            if state.isScreenLocked { return .paused(.screenLocked) }
+            let interval = state.isOnBattery ? config.intervalBatteryMs : config.intervalAcMs
+            return .active(intervalMs: interval, leewayMs: min(500, max(50, interval / 4)))
+        }
         if state.isHidden { return .paused(.hidden) }
         if state.isSleeping { return .paused(.sleeping) }
         if state.isScreenLocked { return .paused(.screenLocked) }

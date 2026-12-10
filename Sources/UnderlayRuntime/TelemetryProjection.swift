@@ -802,6 +802,124 @@ public enum TableProjector {
         return bestIdx
     }
 
+    /// Pixel-exact vertical geometry shared between `SurfaceRenderer.renderTable` and `PeekHitMap`.
+    public struct TableRowLayout: Equatable, Sendable {
+        public var divY: Int
+        public var bodyTop: Int
+        public var rowHeightPx: Int
+        public var bodyCellHeightPx: Int
+        public init(divY: Int, bodyTop: Int, rowHeightPx: Int, bodyCellHeightPx: Int) {
+            self.divY = divY
+            self.bodyTop = bodyTop
+            self.rowHeightPx = rowHeightPx
+            self.bodyCellHeightPx = bodyCellHeightPx
+        }
+    }
+
+    public static func computeRowLayout(
+        slotPixelHeight: Int,
+        scale: Double,
+        rows: Int,
+        hdrCellHeightPx: Int,
+        bodyCellHeightPx: Int
+    ) -> TableRowLayout {
+        let divY = hdrCellHeightPx + Int(3.0 * scale)
+        let bodyTop = divY + Int(5.0 * scale)
+        let availH = max(1, slotPixelHeight - bodyTop)
+        let rowH = max(bodyCellHeightPx + Int(4.0 * scale), min(Int(24.0 * scale), availH / max(1, rows)))
+        return TableRowLayout(divY: divY, bodyTop: bodyTop, rowHeightPx: rowH, bodyCellHeightPx: bodyCellHeightPx)
+    }
+
+    // MARK: - Shared Visible Row Slices (Renderer & HitMap Single Source of Truth)
+
+    public static func visibleProcessRows(widget: CompiledWidget, collection: CollectionID, frame: TelemetryFrame) -> [ProcessRow] {
+        guard let procs = frame.snapshot.processes,
+              procs.status.freshness == .live || procs.status.freshness == .stale,
+              !procs.isBaseline else { return [] }
+        let isStale = procs.status.freshness == .stale
+        let showOther = (collection == .procTopCpu) && (procs.otherCpuPercent ?? 0) >= 0.5
+        let rowBudget = max(1, widget.rows - (showOther ? 1 : 0) - (isStale ? 1 : 0))
+        let activeRunaways = frame.activeRunaways
+        switch collection {
+        case .procTopCpu:
+            var seen = Set<ProcessKey>()
+            var combined: [ProcessRow] = []
+            for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
+            for r in procs.topCpu where seen.insert(r.key).inserted { combined.append(r) }
+            return Array(combined.prefix(rowBudget))
+        case .procTopMem:
+            return Array(procs.topMem.prefix(rowBudget))
+        case .procTopWakeups:
+            return Array(procs.topWakeups.prefix(rowBudget))
+        case .procTopDisk:
+            return Array(procs.topDisk.prefix(rowBudget))
+        case .procRunaways:
+            return Array(activeRunaways.prefix(rowBudget))
+        case .procSentinel:
+            var seen = Set<ProcessKey>()
+            var combined: [ProcessRow] = []
+            for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
+            for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
+            return Array(combined.prefix(rowBudget))
+        default:
+            return []
+        }
+    }
+
+    public static func visibleSleepAssertions(widget: CompiledWidget, frame: TelemetryFrame) -> [SleepAssertionRow] {
+        guard let power = frame.snapshot.power,
+              power.status.freshness != .unavailable,
+              power.assertionsAvailable else { return [] }
+        let isStale = power.status.freshness == .stale
+        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        return Array(power.sleepAssertions.prefix(rowBudget))
+    }
+
+    public static func visibleAIQuotaRows(widget: CompiledWidget, frame: TelemetryFrame) -> [AIQuotaProviderRow] {
+        guard let quotas = frame.snapshot.aiQuotas,
+              quotas.status.freshness == .live || quotas.status.freshness == .stale else { return [] }
+        let isStale = quotas.status.freshness == .stale
+        let hasFooter = isStale || quotas.todayCostUsd != nil || quotas.todayTokens != nil || quotas.cacheHitFraction != nil
+        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
+        return Array(quotas.providers.prefix(rowBudget))
+    }
+
+    public static func visibleCodingAgentRows(widget: CompiledWidget, frame: TelemetryFrame) -> [CodingAgentRow] {
+        guard let fleet = frame.snapshot.codingAgents,
+              fleet.status.freshness == .live || fleet.status.freshness == .stale,
+              fleet.fleetState != .sampling else { return [] }
+        let isStale = fleet.status.freshness == .stale
+        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        return Array(fleet.agents.prefix(rowBudget))
+    }
+
+    public static func visibleDevBuildRows(widget: CompiledWidget, frame: TelemetryFrame) -> [DevBuildRow] {
+        guard let pulse = frame.snapshot.devPulse,
+              pulse.status.freshness == .live || pulse.status.freshness == .stale,
+              pulse.buildState != .sampling else { return [] }
+        let isStale = pulse.status.freshness == .stale
+        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        return Array(pulse.builds.prefix(rowBudget))
+    }
+
+    public static func visibleDevPortRows(widget: CompiledWidget, frame: TelemetryFrame) -> [DevPortRow] {
+        guard let ports = frame.snapshot.devPorts,
+              ports.status.freshness != .unavailable else { return [] }
+        let isStale = ports.status.freshness == .stale
+        let hasFooter = isStale || ports.truncated
+        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
+        return Array(ports.listeners.prefix(rowBudget))
+    }
+
+    public static func visibleEgressFlowRows(widget: CompiledWidget, frame: TelemetryFrame) -> [EgressFlowRow] {
+        guard let atlas = frame.snapshot.egressAtlas,
+              atlas.status.freshness != .unavailable else { return [] }
+        let isStale = atlas.status.freshness == .stale
+        let hasFooter = isStale || atlas.truncated
+        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
+        return Array(atlas.flows.prefix(rowBudget))
+    }
+
     public static func project(widget: CompiledWidget, availableWidthPt: Double, frame: TelemetryFrame) -> ProjectedTable {
         let collection = widget.bind.first?.collectionID ?? .procTopCpu
         let columns = widget.tableColumns ?? defaultColumns(for: collection, availableWidthPt: availableWidthPt)
@@ -844,35 +962,7 @@ public enum TableProjector {
         let isStale = procs.status.freshness == .stale
         let hasFlagColumn = columns.contains { $0.field == .flag }
         let showOther = (collection == .procTopCpu) && (procs.otherCpuPercent ?? 0) >= 0.5
-        let reserveStale = isStale ? 1 : 0
-        let rowBudget = max(1, widget.rows - (showOther ? 1 : 0) - reserveStale)
-        let activeRunaways = frame.activeRunaways
-
-        let ordered: [ProcessRow]
-        switch collection {
-        case .procTopCpu:
-            var seen = Set<ProcessKey>()
-            var combined: [ProcessRow] = []
-            for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
-            for r in procs.topCpu where seen.insert(r.key).inserted { combined.append(r) }
-            ordered = Array(combined.prefix(rowBudget))
-        case .procTopMem:
-            ordered = Array(procs.topMem.prefix(rowBudget))
-        case .procTopWakeups:
-            ordered = Array(procs.topWakeups.prefix(rowBudget))
-        case .procTopDisk:
-            ordered = Array(procs.topDisk.prefix(rowBudget))
-        case .procRunaways:
-            ordered = Array(activeRunaways.prefix(rowBudget))
-        case .procSentinel:
-            var seen = Set<ProcessKey>()
-            var combined: [ProcessRow] = []
-            for r in activeRunaways where seen.insert(r.key).inserted { combined.append(r) }
-            for r in procs.topWakeups where seen.insert(r.key).inserted { combined.append(r) }
-            ordered = Array(combined.prefix(rowBudget))
-        case .powerSleepAssertions, .aiQuotas, .procAgents, .devBuilds, .netListeners, .netEgressFlows:
-            ordered = []
-        }
+        let ordered = visibleProcessRows(widget: widget, collection: collection, frame: frame)
 
         var projectedRows: [ProjectedTableRow] = []
         for row in ordered {
@@ -978,8 +1068,7 @@ public enum TableProjector {
             return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Sleep assertions unavailable", statusTone: .warning)
         }
         let isStale = power.status.freshness == .stale
-        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
-        let rows = Array(power.sleepAssertions.prefix(rowBudget))
+        let rows = visibleSleepAssertions(widget: widget, frame: frame)
 
         if rows.isEmpty {
             if isStale {
@@ -1065,8 +1154,7 @@ public enum TableProjector {
         let footer: String? = footerParts.isEmpty ? nil : "\(prefix)\(footerParts.joined(separator: " · "))"
         let footerTone: TableTone = isStale ? .warning : .muted
 
-        let rowBudget = max(1, widget.rows - (footer != nil ? 1 : 0))
-        let items = Array(quotas.providers.prefix(rowBudget))
+        let items = visibleAIQuotaRows(widget: widget, frame: frame)
         if items.isEmpty {
             return ProjectedTable(
                 columns: displayColumns, rows: [],
@@ -1195,8 +1283,7 @@ public enum TableProjector {
         }
 
         let isStale = fleet.status.freshness == .stale
-        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
-        let items = Array(fleet.agents.prefix(rowBudget))
+        let items = visibleCodingAgentRows(widget: widget, frame: frame)
         if items.isEmpty {
             if isStale {
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale agent snapshot", statusTone: .warning)
@@ -1274,8 +1361,7 @@ public enum TableProjector {
         }
 
         let isStale = pulse.status.freshness == .stale
-        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
-        let items = Array(pulse.builds.prefix(rowBudget))
+        let items = visibleDevBuildRows(widget: widget, frame: frame)
         if items.isEmpty {
             if isStale {
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale build snapshot", statusTone: .warning)
@@ -1334,8 +1420,7 @@ public enum TableProjector {
 
         let isStale = ports.status.freshness == .stale
         let hasFooter = isStale || ports.truncated
-        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
-        let items = Array(ports.listeners.prefix(rowBudget))
+        let items = visibleDevPortRows(widget: widget, frame: frame)
         if items.isEmpty {
             if isStale {
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale listener snapshot", statusTone: .warning)
@@ -1398,8 +1483,7 @@ public enum TableProjector {
 
         let isStale = atlas.status.freshness == .stale
         let hasFooter = isStale || atlas.truncated
-        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
-        let items = Array(atlas.flows.prefix(rowBudget))
+        let items = visibleEgressFlowRows(widget: widget, frame: frame)
         if items.isEmpty {
             if isStale {
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale egress snapshot", statusTone: .warning)

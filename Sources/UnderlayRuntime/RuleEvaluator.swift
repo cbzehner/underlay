@@ -110,6 +110,7 @@ public final class RuleEvaluator {
         sampleMonotonicNs: UInt64,
         wallUnixSeconds: Double?,
         isPostPauseResume: Bool = false,
+        expireHolds: Bool = false,
         observedGroups: MetricGroup? = nil,
         resolve: (MetricID) -> MetricValue
     ) -> EvaluatedRules {
@@ -126,6 +127,7 @@ public final class RuleEvaluator {
             sampleMonotonicNs: sampleMonotonicNs,
             wallUnixSeconds: wallUnixSeconds,
             isPostPauseResume: isPostPauseResume,
+            expireHolds: expireHolds,
             observedGroups: observedGroups,
             resolve: resolve
         )
@@ -137,6 +139,7 @@ public final class RuleEvaluator {
         sampleMonotonicNs: UInt64,
         wallUnixSeconds: Double?,
         isPostPauseResume: Bool,
+        expireHolds: Bool = false,
         observedGroups: MetricGroup? = nil,
         resolve: (MetricID) -> MetricValue
     ) -> EvaluatedRules {
@@ -186,7 +189,7 @@ public final class RuleEvaluator {
             let cleared = matchesClear(rule: rule, value: value)
             let valueText = Self.formatMetricValue(metric: rule.metric, value: value)
 
-            if isPostPauseResume && states[i].active && !entered {
+            if (isPostPauseResume || expireHolds) && states[i].active && !entered {
                 // Expire pre-pause hold ticks so conditions that resolved while paused do not flash on resume.
                 states[i].holdRemaining = 0
             }
