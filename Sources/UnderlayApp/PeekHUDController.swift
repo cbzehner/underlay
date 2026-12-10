@@ -102,6 +102,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
 
     private var surfaceController: DisplaySurfaceController?
     private var canvasKey: CanvasKey?
+    private var presentingDisplayID: CGDirectDisplayID?
     private var canvasOrigin: CGPoint = .zero
     private var canvasSize: CGSize = .zero
     private var canvasBackingScale: CGFloat = 2.0
@@ -188,7 +189,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         surfaceController?.teardown()
         surfaceController = nil
         canvasKey = nil
-        if isVisible, let screen = screenUnderCursor() {
+        if isVisible, let screen = activePresentingScreen() {
             ensurePanelAndCanvas(on: screen)
             renderCurrentState(forceCanvas: true)
         } else {
@@ -214,7 +215,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
                 among: surfaceController.plan.collapsiblePanelIDs,
                 preserving: surfaceController.hiddenPanels
             )
-            if nextHidden != surfaceController.hiddenPanels, let screen = screenUnderCursor() {
+            if nextHidden != surfaceController.hiddenPanels, let screen = activePresentingScreen() {
                 ensurePanelAndCanvas(on: screen)
                 renderCurrentState(forceCanvas: true)
                 return
@@ -237,6 +238,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         contentView = nil
         hostLayer = nil
         canvasKey = nil
+        presentingDisplayID = nil
     }
 
     // MARK: - NSWindowDelegate
@@ -270,6 +272,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             _ = gesture.dismiss()
             return
         }
+        presentingDisplayID = DisplayIdentity(screen: screen)?.displayID
         let wasVisible = panel?.isVisible ?? false
         rewindCursor = .live
         toastMessage = nil
@@ -313,6 +316,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         toastMessage = nil
         hoveredTargetID = nil
         rewindCursor = .live
+        presentingDisplayID = nil
         let wasVisible = panel?.isVisible ?? false
         if let panel {
             CATransaction.begin()
@@ -334,6 +338,16 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         return NSScreen.screens.first(where: { NSMouseInRect(loc, $0.frame, false) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
+    }
+
+    /// Keeps an already-open HUD pinned to its presenting monitor during in-place
+    /// updates or layout invalidations even if the pointer moves to another display.
+    private func activePresentingScreen() -> NSScreen? {
+        if let targetID = presentingDisplayID,
+           let matched = NSScreen.screens.first(where: { DisplayIdentity(screen: $0)?.displayID == targetID }) {
+            return matched
+        }
+        return screenUnderCursor()
     }
 
     private func ensurePanelAndCanvas(on screen: NSScreen) {
@@ -428,9 +442,18 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             hiddenPanels: resolvedHidden
         )
 
-        guard canvasKey != targetKey || surfaceController == nil else { return }
+        let chromeFitsBudget = !PackCompiler.exceedsAggregateBudget(budgetBaseline)
+        if canvasKey == targetKey, let existing = surfaceController {
+            let cachedFitsBudget = chromeFitsBudget
+                && !PackCompiler.exceedsAggregateBudget(budgetBaseline.adding(existing.plan.resources))
+                && headerSlot != nil
+                && footerSlot != nil
+            if cachedFitsBudget {
+                return
+            }
+        }
 
-        // Rebuild layer hierarchy for new theme/pack/size/hiddenPanels.
+        // Rebuild layer hierarchy for new theme/pack/size/hiddenPanels or changed desktop budget.
         surfaceController?.teardown()
         surfaceController = nil
         headerSlot = nil
@@ -456,7 +479,6 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         // Resolve pack layout inside the HUD canvas bounds while strictly enforcing the aggregate raster budget.
         let visRect = PackRect(x: 0, y: 0, width: Double(canvasAvailW), height: Double(canvasAvailH))
         let dispSize = PackSize(width: Double(canvasAvailW), height: Double(canvasAvailH))
-        let chromeFitsBudget = !PackCompiler.exceedsAggregateBudget(budgetBaseline)
         func tryResolve(_ candidatePack: CompiledPack, mode candidateMode: PackMode) -> (CompiledPack, PackMode, ResolvedDisplayPlan, Set<String>)? {
             guard chromeFitsBudget else { return nil }
             let hidden = lastFrame?.hiddenPanels(for: candidatePack, preserving: priorHidden) ?? priorHidden
@@ -786,8 +808,8 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     }
 
     private func drawHeader() {
-        guard let slot = headerSlot else { return }
         headerHits.removeAll()
+        guard let slot = headerSlot else { return }
         let s = slot.scale
         let pal = activeThemeStyle.palette
         let hdrAtlas = GlyphAtlasCache.shared.atlas(size: 11.0, scale: s, fontStyle: activeThemeStyle.headerFont, bold: true)
@@ -867,8 +889,8 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     }
 
     private func drawFooter() {
-        guard let slot = footerSlot else { return }
         actionHits.removeAll()
+        guard let slot = footerSlot else { return }
         let s = slot.scale
         let pal = activeThemeStyle.palette
         let titleAtlas = GlyphAtlasCache.shared.atlas(size: 11.5, scale: s, fontStyle: activeThemeStyle.headerFont, bold: true)
@@ -894,7 +916,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
                 .copy(label: "Copy Event", text: event.detail.map { "\(event.formattedLine()) — \($0)" } ?? event.formattedLine()),
             ]
             if let pid = event.bookmark?.topCulpritPid {
-                evActions.append(.copy(label: "Copy kill \(pid)", text: "kill \(pid)"))
+                evActions.append(.copy(label: "Copy PID \(pid)", text: "\(pid)"))
             }
             actions = evActions
         } else if let target = selectedTarget() {

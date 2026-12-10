@@ -265,7 +265,7 @@ public final class RuleEvaluator {
                  (.diskHeadroomState, "critical"),
                  (.aiQuotaState, "critical"),
                  (.netLinkState, "offline"),
-                 (.procAgentState, "stalled"),
+                 (.procAgentState, "stalled"), (.procAgentState, "approval"), (.procAgentState, "error"),
                  (.netEgressState, "anomaly"):
                 return .needsYou
             default:

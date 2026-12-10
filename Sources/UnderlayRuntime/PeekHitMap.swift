@@ -571,21 +571,67 @@ public struct PeekHitMap: Equatable, Sendable {
             let rows = TableProjector.visibleCodingAgentRows(widget: widget, frame: frame)
             let rects = tableRowRects(widget: widget, widgetRect: widgetRect, rowCount: rows.count, backingScale: backingScale, tableGlyphHeightsPx: tableGlyphHeightsPx)
             return zip(rows, rects).map { row, rect in
-                let level: AttentionLevel = row.state == .stalled ? .needsYou : .nominal
+                let level: AttentionLevel
+                switch row.state {
+                case .approval, .error, .stalled: level = .needsYou
+                case .input: level = .notice
+                default: level = .nominal
+                }
                 let macPct = row.cpuPercent / coreCount
-                let actions: [PeekAction] = [
-                    .copy(label: "Copy kill", text: "kill \(row.key.pid)"),
-                    .copy(label: "Copy PID", text: "\(row.key.pid)"),
-                    .terminateProcess(key: row.key, name: row.agent.displayName),
-                ]
+                var subParts: [String] = ["[\(row.source.badgeLabel)] \(row.displayPillLabel)"]
+                if let tool = row.hookToolName, !tool.isEmpty {
+                    subParts.append(tool)
+                }
+                if let summary = row.hookSummary, !summary.isEmpty {
+                    subParts.append(summary)
+                }
+                if row.key.pid > 0 {
+                    subParts.append("PID \(row.key.pid)")
+                    subParts.append(String(format: "%.1f%% Mac", macPct))
+                    subParts.append(formatBytes(Double(row.footprintBytes)))
+                }
+                let subtitle = subParts.joined(separator: " · ")
+
+                let why: String?
+                switch row.state {
+                case .approval:
+                    let detail = row.hookSummary ?? row.hookToolName.map { "Approve \($0)" } ?? "Tool approval pending"
+                    why = "Waiting for approval (hook-verified) · \(detail)"
+                case .error:
+                    why = "Agent reported error (hook-verified)" + (row.hookSummary.map { " · \($0)" } ?? "")
+                case .input:
+                    why = "Waiting for user input (hook-verified)" + (row.hookSummary.map { " · \($0)" } ?? "")
+                case .stalled:
+                    why = "Agent sustained high CPU without progress"
+                default:
+                    why = panelWhy
+                }
+
+                var actions: [PeekAction] = []
+                if let wtPath = row.worktreePath, let validPath = PeekAction.validatedRevealPath(from: wtPath) {
+                    actions.append(.revealPath(label: "Reveal Dir", path: validPath))
+                }
+                if row.key.pid > 0 {
+                    actions.append(.copy(label: "Copy kill", text: "kill \(row.key.pid)"))
+                    actions.append(.copy(label: "Copy PID", text: "\(row.key.pid)"))
+                    actions.append(.terminateProcess(key: row.key, name: row.agent.displayName))
+                } else {
+                    actions.append(.copy(label: "Copy status", text: "\(row.displayAgent) (\(row.worktree)) · \(subtitle)"))
+                }
+                let rowID: String
+                if row.key.pid > 0 {
+                    rowID = "row:\(panelID):procAgents:\(row.key.pid):\(row.key.startAbstime)"
+                } else {
+                    rowID = "row:\(panelID):procAgents:session:\(row.sessionId ?? row.worktree)"
+                }
                 return PeekTarget(
-                    id: "row:\(panelID):procAgents:\(row.key.pid):\(row.key.startAbstime)",
+                    id: rowID,
                     panelID: panelID,
                     kind: .row,
                     rect: rect,
                     title: "\(row.displayAgent) · \(row.worktree)",
-                    subtitle: String(format: "%@ · PID %d · %.1f%% Mac · %@", row.state.pillLabel, row.key.pid, macPct, formatBytes(Double(row.footprintBytes))),
-                    whyHighlighted: row.state == .stalled ? "Agent sustained high CPU without progress" : panelWhy,
+                    subtitle: subtitle,
+                    whyHighlighted: why,
                     attentionLevel: level,
                     actions: actions
                 )
@@ -597,8 +643,9 @@ public struct PeekHitMap: Equatable, Sendable {
             return zip(rows, rects).map { row, rect in
                 let macPct = row.cpuPercent / coreCount
                 let summary = String(format: "%@ in %@ · %@ · %.1f%% Mac · %@", row.displayToolchain, row.repo, row.state.pillLabel, macPct, formatBytes(Double(row.footprintBytes)))
+                let distinctGroup = row.groupKey ?? row.repo
                 return PeekTarget(
-                    id: "row:\(panelID):devBuilds:\(row.toolchain):\(row.repo)",
+                    id: "row:\(panelID):devBuilds:\(row.toolchain):\(distinctGroup)",
                     panelID: panelID,
                     kind: .row,
                     rect: rect,

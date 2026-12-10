@@ -104,6 +104,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sentinelFollowUpWork: DispatchWorkItem?
     private var sentinelTouchedEngine = false
     private var lastFrameObservedGroups: MetricGroup? = nil
+    private var feedsWatcherSource: DispatchSourceFileSystemObject?
+    private var feedsParentWatcherSource: DispatchSourceFileSystemObject?
+    private var feedsWatcherDebounce: DispatchWorkItem?
+    private var lastAgentEventsFingerprint: FeedFileFingerprint?
+    private var lastDemandSignature: String?
+    private let feedsDirectoryURL: URL
+    private let demandURL: URL
     var ticks = 0, blits = 0, skipped = 0
     var renderTimes: [Double] = []
     let started = ProcessInfo.processInfo.systemUptime
@@ -154,6 +161,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gap = max(300, Double(max(loaded.intervalAcMs, loaded.intervalBatteryMs)) / 1000 * 2.5)
         let procSampler = ProcessSampler(probe: DarwinProcessProbe(), timebaseNumer: tb.numer, timebaseDenom: tb.denom, maxSampleGapSeconds: gap, topLimit: 16)
         let feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: options.configURL)
+        self.feedsDirectoryURL = feedsDir
+        self.demandURL = FeedDemandStore.defaultDemandURL(configURL: options.configURL)
         self.engine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: feedsDir), historyCapacity: 256, maxSampleGapSeconds: gap, processSampler: procSampler)
         if let tracePath = options.replayTracePath {
             do {
@@ -196,6 +205,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configurePeekHUD()
 
         try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: feedsDirectoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        installFeedsEventWatcher()
         watcher = ConfigDirectoryWatcher(configURL: configURL) { [weak self] next in
             DispatchQueue.main.async {
                 guard let self, next != self.config else { return }
@@ -253,6 +264,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.routeRunLoopSource = nil
         }
         routeStore = nil
+        stopFeedsEventWatcher()
+        writeShutdownFeedDemand()
         hotkeyMonitor.unregister()
         peekController.teardown()
         watcher?.stop(); packStore.stopWatching()
@@ -455,9 +468,150 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private static func sentinelPriority(_ source: String) -> Int {
         switch source {
-        case "memory": return 3
+        case "memory", "agent-events": return 3
         case "thermal": return 2
         default: return 1
+        }
+    }
+
+    private func installFeedsEventWatcher(preserveLastFingerprint: Bool = false) {
+        stopFeedsEventWatcher()
+        let path = feedsDirectoryURL.path
+        let fd = open(path, O_EVTONLY | O_CLOEXEC)
+        if fd >= 0 {
+            if !preserveLastFingerprint {
+                lastAgentEventsFingerprint = currentAgentEventsFingerprint()
+            }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .extend, .attrib],
+                queue: tickQueue
+            )
+            src.setEventHandler { [weak self] in
+                self?.scheduleAgentEventsCheck()
+            }
+            src.setCancelHandler { close(fd) }
+            feedsWatcherSource = src
+            src.resume()
+            return
+        }
+        // Feeds directory does not exist yet: watch its parent until created.
+        let parentPath = feedsDirectoryURL.deletingLastPathComponent().path
+        let pfd = open(parentPath, O_EVTONLY | O_CLOEXEC)
+        guard pfd >= 0 else { return }
+        let psrc = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: pfd,
+            eventMask: [.write, .rename],
+            queue: tickQueue
+        )
+        psrc.setEventHandler { [weak self] in
+            guard let self else { return }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: self.feedsDirectoryURL.path, isDirectory: &isDir), isDir.boolValue {
+                DispatchQueue.main.async { [weak self] in
+                    // Keep the prior fingerprint (nil) so the initial agent-events.json write is not skipped.
+                    self?.installFeedsEventWatcher(preserveLastFingerprint: true)
+                    self?.scheduleAgentEventsCheck()
+                }
+            }
+        }
+        psrc.setCancelHandler { close(pfd) }
+        feedsParentWatcherSource = psrc
+        psrc.resume()
+    }
+
+    private func stopFeedsEventWatcher() {
+        feedsWatcherDebounce?.cancel()
+        feedsWatcherDebounce = nil
+        feedsWatcherSource?.cancel()
+        feedsWatcherSource = nil
+        feedsParentWatcherSource?.cancel()
+        feedsParentWatcherSource = nil
+    }
+
+    private func currentAgentEventsFingerprint() -> FeedFileFingerprint? {
+        let dirFd = open(feedsDirectoryURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard dirFd >= 0 else { return nil }
+        defer { close(dirFd) }
+        var st = stat()
+        guard fstatat(dirFd, DarwinAgentEventFeedProbe.feedFilename, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return nil
+        }
+        return FeedFileFingerprint(stat: st)
+    }
+
+    private func scheduleAgentEventsCheck() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.feedsWatcherDebounce?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let nextFp = self.currentAgentEventsFingerprint()
+                guard nextFp != self.lastAgentEventsFingerprint else { return }
+                self.lastAgentEventsFingerprint = nextFp
+                let currentDecision = PowerPolicy.decide(state: self.state, config: self.config)
+                if case .active = currentDecision, self.getActiveCapabilities().contains(.codingAgents) {
+                    let gen = self.generation
+                    let onBattery = self.state.isOnBattery
+                    self.tickQueue.async { [weak self] in
+                        self?.emitSample(runProcNow: true, allowPurgeable: false, gen: gen, onBattery: onBattery)
+                    }
+                } else if case .paused(.occluded) = currentDecision {
+                    self.triggerOccludedSentinelProbe(source: "agent-events")
+                }
+            }
+            self.feedsWatcherDebounce = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+        }
+    }
+
+    private func updateFeedDemand(decisionOverride: ScheduleDecision? = nil) {
+        guard replaySnapshots == nil else { return }
+        let dec = decisionOverride ?? PowerPolicy.decide(state: state, config: config)
+        let isPaused: Bool
+        if case .active = dec { isPaused = false } else { isPaused = true }
+        var caps = getActiveCapabilities()
+        // When active, report strictly visible-display + Peek capabilities so occluded displays
+        // do not trigger unneeded companion polling. When paused, report all configured displays
+        // alongside `isPaused: true`.
+        if isPaused {
+            for c in controllers {
+                let g = c.requiredGroups
+                if g.contains(.codingAgents) { caps.insert(.codingAgents) }
+                if g.contains(.aiQuotas) { caps.insert(.aiQuotas) }
+                if g.contains(.devPulse) { caps.insert(.devPulse) }
+                if g.contains(.networkRoute) { caps.insert(.networkRoute) }
+            }
+        }
+        let feeds = FeedDemand.activeFeeds(for: caps)
+        let demand = FeedDemand(
+            updatedAtUnixSeconds: Date().timeIntervalSince1970,
+            activeFeeds: feeds,
+            activeDisplayCount: controllers.count,
+            isPeeking: state.isPeeking,
+            isPaused: isPaused
+        )
+        let sig = demand.signature()
+        guard sig != lastDemandSignature else { return }
+        lastDemandSignature = sig
+        let targetURL = demandURL
+        tickQueue.async {
+            try? FeedDemandStore.writeAtomically(demand, to: targetURL)
+        }
+    }
+
+    private func writeShutdownFeedDemand() {
+        guard replaySnapshots == nil else { return }
+        let demand = FeedDemand(
+            updatedAtUnixSeconds: Date().timeIntervalSince1970,
+            activeFeeds: [],
+            activeDisplayCount: 0,
+            isPeeking: false,
+            isPaused: true
+        )
+        let targetURL = demandURL
+        tickQueue.sync {
+            try? FeedDemandStore.writeAtomically(demand, to: targetURL)
         }
     }
 
@@ -502,8 +656,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func runOccludedSentinelSample(source: String, allowCpuFollowUp: Bool) {
         let onBattery = state.isOnBattery
         let gen = generation
-        let sentinelCaps: SampleCapabilities = [.coreFast, .processes, .power, .networkRoute]
-        let sentinelGroups: MetricGroup = [.coreFast, .processes, .power, .networkRoute]
+        var sentinelCaps: SampleCapabilities = [.coreFast, .processes, .power, .networkRoute]
+        var sentinelGroups: MetricGroup = [.coreFast, .processes, .power, .networkRoute]
+        if source == "agent-events" {
+            sentinelCaps.insert(.codingAgents)
+            sentinelGroups.insert(.codingAgents)
+        }
         sentinelTouchedEngine = true
         tickQueue.async { [weak self] in
             guard let self else { return }
@@ -744,6 +902,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearStaleNetworkRouteSnapshot()
             tickQueue.async { [weak self] in self?.engine.resetNetworkRouteBaselines() }
         }
+        updateFeedDemand()
     }
 
     private func replaceLastFrameSnapshot(_ mutate: (inout TelemetrySnapshot) -> Void) {
@@ -1170,6 +1329,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard next != decision || state.isOnBattery != scheduledOnBattery else { return }
         let prevDecision = decision
         decision = next; scheduledOnBattery = state.isOnBattery; generation += 1
+        updateFeedDemand(decisionOverride: next)
         initialBurstWork?.cancel(); initialBurstWork = nil
         pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSource = nil
         sentinelFollowUpWork?.cancel(); sentinelFollowUpWork = nil
@@ -1218,6 +1378,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     } else if !activeCaps.contains(.processes) {
                         self.engine.clearLastProcessSnapshot()
                     }
+                    if !activeCaps.contains(.codingAgents) { self.engine.resetCodingAgentsBaselines() }
                     if !activeCaps.contains(.power) { self.engine.resetPowerBaselines() }
                     if !activeCaps.contains(.networkRoute) { self.engine.resetNetworkRouteBaselines() }
                 }

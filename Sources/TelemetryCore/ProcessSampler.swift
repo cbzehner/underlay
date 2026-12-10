@@ -222,7 +222,9 @@ public final class ProcessSampler {
         hostTicks: [CoreCPUTicks],
         isOnBattery: Bool = false,
         includeCodingAgents: Bool,
-        includeDevBuilds: Bool
+        includeDevBuilds: Bool,
+        hookFeedSample: RawAgentEventFeedSample? = nil,
+        wallUnixSeconds: Double? = nil
     ) -> (processes: ProcessSnapshot, codingAgents: CodingAgentSnapshot?, groupedBuilds: [DevBuildRow]?) {
         let dt: Double? = lastTime.flatMap { monotonicNs > $0 ? Double(monotonicNs - $0) / 1e9 : nil }
         let baseline = dt == nil || dt! > maxGap
@@ -553,16 +555,23 @@ public final class ProcessSampler {
                         state: state,
                         cpuPercent: row.cpuPercent,
                         footprintBytes: row.footprintBytes,
-                        awakeAgeSeconds: row.awakeAgeSeconds
+                        awakeAgeSeconds: row.awakeAgeSeconds,
+                        worktreePath: cwd
                     ),
                     rawCwd: cwd
                 ))
             }
+            var liveStartTimes: [Int32: UInt64] = [:]
+            liveStartTimes.reserveCapacity(rows.count)
+            for r in rows { liveStartTimes[r.key.pid] = r.key.startAbstime }
             agentSnapshot = CodingAgentProbeLogic.summarizeFleet(
                 entries: agentEntries,
                 displayLimit: limit,
                 processStatus: status,
-                isBaseline: baseline
+                isBaseline: baseline,
+                hookFeedSample: hookFeedSample,
+                wallUnixSeconds: wallUnixSeconds,
+                liveProcessStartTimes: liveStartTimes
             )
         }
 
@@ -635,7 +644,8 @@ public final class ProcessSampler {
                     fullCwd: key.fullCwd,
                     row: DevBuildRow(
                         toolchain: key.toolchain, repo: acc.repo, workerCount: acc.workers,
-                        state: st, cpuPercent: acc.cpu, footprintBytes: acc.mem, elapsedSeconds: acc.maxElapsed
+                        state: st, cpuPercent: acc.cpu, footprintBytes: acc.mem, elapsedSeconds: acc.maxElapsed,
+                        groupKey: key.fullCwd.isEmpty ? nil : key.fullCwd
                     )
                 )
             }

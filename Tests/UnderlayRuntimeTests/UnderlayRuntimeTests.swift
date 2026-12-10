@@ -2495,4 +2495,199 @@ import Testing
         let alpha2Idx = try #require(hm2.indexOf(targetID: alpha1.id))
         #expect(hm2.targets[alpha2Idx].title.contains("alpha"))
     }
+
+    @Test func agentEventStoreHooksAttentionDemandAndDistinctDevBuildIDs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("underlay-phase4-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let feedsDir = root.appendingPathComponent("feeds", isDirectory: true)
+        let now = 1_796_845_100.0
+
+        // 1. AgentEventStore writes 0700 dir + 0600 file, upserts sessions, prunes expired & removes done
+        let s1 = RawAgentEventEntry(
+            sessionId: "claude-1", agent: .claude, pid: 5100, startAbstime: 7001,
+            worktree: "/Users/dev/repo-a", state: .waitingApproval, toolName: "Bash",
+            summary: "Approve Bash", updatedAtUnixSeconds: now, ttlSeconds: 600
+        )
+        let sExpired = RawAgentEventEntry(
+            sessionId: "old-1", agent: .codex, worktree: "/Users/dev/old",
+            state: .thinking, updatedAtUnixSeconds: now - 300, ttlSeconds: 60
+        )
+        _ = try AgentEventStore.record(entry: sExpired, feedsDirectory: feedsDir, nowUnixSeconds: now - 300)
+        let afterUpsert = try AgentEventStore.record(entry: s1, feedsDirectory: feedsDir, nowUnixSeconds: now)
+        #expect(afterUpsert.sessions.count == 1)
+        #expect(afterUpsert.sessions[0].sessionId == "claude-1")
+
+        // Verify HardenedFeedReader accepts the written file cleanly
+        let readRes = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: AgentEventStore.feedFilename)
+        guard case .data(let data, _) = readRes,
+              case .success(let parsedFeed) = CodingAgentProbeLogic.parseAgentEventFeed(data: data) else {
+            Issue.record("Expected HardenedFeedReader to accept AgentEventStore output")
+            return
+        }
+        #expect(parsedFeed.sessions.count == 1 && parsedFeed.sessions[0].toolName == "Bash")
+
+        // Recording state=done deletes the session
+        let doneEntry = RawAgentEventEntry(sessionId: "claude-1", agent: .claude, state: .done, updatedAtUnixSeconds: now + 5)
+        let afterDone = try AgentEventStore.record(entry: doneEntry, feedsDirectory: feedsDir, nowUnixSeconds: now + 5)
+        #expect(afterDone.sessions.isEmpty)
+
+        // 2. Claude Code & Codex hook parsers
+        let claudePerm = Data(#"{"session_id":"c-99","cwd":"/tmp/wt-a","hook_event_name":"PermissionRequest","tool_name":"Bash"}"#.utf8)
+        let parsedClaude = try AgentHookParser.parseClaudeHook(data: claudePerm, nowUnixSeconds: now, fallbackPid: 42)
+        #expect(parsedClaude.agent == .claude && parsedClaude.state == .waitingApproval && parsedClaude.toolName == "Bash" && parsedClaude.pid == 42)
+
+        let claudeNotif = Data(#"{"session_id":"c-99","cwd":"/tmp/wt-a","hook_event_name":"Notification","notification_type":"idle_prompt"}"#.utf8)
+        let parsedNotif = try AgentHookParser.parseClaudeHook(data: claudeNotif, nowUnixSeconds: now)
+        #expect(parsedNotif.state == .waitingInput)
+
+        let claudeFail = Data(#"{"session_id":"c-99","hook_event_name":"PostToolUseFailure","tool_name":"Edit"}"#.utf8)
+        let parsedFail = try AgentHookParser.parseClaudeHook(data: claudeFail, nowUnixSeconds: now)
+        #expect(parsedFail.state == .error && parsedFail.toolName == "Edit")
+
+        let codexComplete = Data(#"{"type":"agent-turn-complete","thread-id":"t-7","cwd":"/tmp/wt-b"}"#.utf8)
+        let parsedCodex = try AgentHookParser.parseCodexHook(data: codexComplete, nowUnixSeconds: now)
+        #expect(parsedCodex.agent == .codex && parsedCodex.state == .waitingInput && parsedCodex.sessionId == "t-7")
+
+        // Large (>64 KiB) Claude PostToolUse tool_response payloads must parse cleanly without failing the hook
+        let bigOutput = String(repeating: "x", count: 80_000)
+        let bigPayload = Data(#"{"session_id":"c-big","cwd":"/tmp/wt-a","hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"\#(bigOutput)"}"#.utf8)
+        let parsedBig = try AgentHookParser.parseClaudeHook(data: bigPayload, nowUnixSeconds: now)
+        #expect(parsedBig.state == .thinking && parsedBig.toolName == "Bash")
+
+        // 3. Claude hook installer merges non-destructively and idempotently, preserving sibling commands
+        // and user-authored compound commands, while dry-run preview omits unrelated settings like `env` secrets.
+        let secretSentinel = "sk-ant-secret-sentinel-999"
+        let compoundCommand = "underlay-cli agent-event --from-claude-hook && ./record-event"
+        let existingSettings = Data(#"{"model":"claude-opus","env":{"ANTHROPIC_API_KEY":"\#(secretSentinel)"},"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"echo user-edit"}]},{"matcher":"*","hooks":[{"type":"command","command":"echo sibling-hook"},{"type":"command","command":"\#(compoundCommand)"},{"type":"command","command":"/old/underlay-cli agent-event --from-claude-hook"}]}]}}"#.utf8)
+        let dryRunPreview = try AgentHookInstaller.claudeDryRunPreview(existingData: existingSettings, cliPath: "/Applications/Underlay.app/Contents/MacOS/underlay-cli")
+        let dryRunText = String(decoding: dryRunPreview, as: UTF8.self)
+        #expect(!dryRunText.contains(secretSentinel))
+        #expect(!dryRunText.contains("ANTHROPIC_API_KEY"))
+        #expect(!dryRunText.contains("claude-opus"))
+        #expect(dryRunText.contains("/Applications/Underlay.app/Contents/MacOS/underlay-cli agent-event --from-claude-hook"))
+
+        #expect(AgentHookInstaller.isStandaloneUnderlayClaudeCommand("/old/underlay-cli agent-event --from-claude-hook"))
+        #expect(AgentHookInstaller.isStandaloneUnderlayClaudeCommand("'/Applications/My App/underlay-cli' agent-event --from-claude-hook"))
+        #expect(AgentHookInstaller.isStandaloneUnderlayClaudeCommand("'/tmp/it'\\''s/underlay-cli' agent-event --from-claude-hook"))
+        #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand(compoundCommand))
+        #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand("./pre.sh && underlay-cli agent-event --from-claude-hook"))
+        #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand("FOO=1 underlay-cli agent-event --from-claude-hook"))
+
+        let merged1 = try AgentHookInstaller.mergeClaudeSettings(existingData: existingSettings, cliPath: "/Applications/Underlay.app/Contents/MacOS/underlay-cli")
+        let merged2 = try AgentHookInstaller.mergeClaudeSettings(existingData: merged1, cliPath: "/Applications/Underlay.app/Contents/MacOS/underlay-cli")
+        let rootObj = try #require(try JSONSerialization.jsonObject(with: merged2) as? [String: Any])
+        #expect((rootObj["model"] as? String) == "claude-opus")
+        #expect((rootObj["env"] as? [String: String])?["ANTHROPIC_API_KEY"] == secretSentinel)
+        let hooksObj = try #require(rootObj["hooks"] as? [String: Any])
+        let preTool = try #require(hooksObj["PreToolUse"] as? [[String: Any]])
+        #expect(preTool.count == 3) // Edit group + preserved sibling/compound group + 1 idempotent Underlay group
+        let allPreCommands = preTool.flatMap { ($0["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String } }
+        #expect(allPreCommands.contains("echo user-edit"))
+        #expect(allPreCommands.contains("echo sibling-hook"))
+        #expect(allPreCommands.contains(compoundCommand))
+        #expect(allPreCommands.filter { AgentHookInstaller.isStandaloneUnderlayClaudeCommand($0) }.count == 1)
+
+        // RuleEvaluator maps approval and error agent states to .needsYou even without chrome: .hazard
+        let customApprovalRule = CompiledRule(scope: "agents", metric: .procAgentState, op: .eq, numericValue: nil, clearNumericValue: nil, stateValue: "approval", holdTicks: 0, set: RuleOverride())
+        let customErrorRule = CompiledRule(scope: "agents", metric: .procAgentState, op: .eq, numericValue: nil, clearNumericValue: nil, stateValue: "error", holdTicks: 0, set: RuleOverride())
+        #expect(RuleEvaluator.attentionLevel(for: customApprovalRule) == .needsYou)
+        #expect(RuleEvaluator.attentionLevel(for: customErrorRule) == .needsYou)
+
+        // 4. FeedDemand mapping and atomic 0600 write
+        let demandFeeds = FeedDemand.activeFeeds(for: [.coreFast, .codingAgents, .aiQuotas, .devPulse, .networkRoute])
+        #expect(demandFeeds == ["agent-events", "ai-quotas", "dev-pulse", "net-rtt"])
+        let demandURL = root.appendingPathComponent("demand.json")
+        let demand = FeedDemand(updatedAtUnixSeconds: now, activeFeeds: demandFeeds, activeDisplayCount: 1, isPeeking: false, isPaused: false)
+        try FeedDemandStore.writeAtomically(demand, to: demandURL)
+        let readDemandData = try Data(contentsOf: demandURL)
+        let parsedDemand = try #require(FeedDemandStore.parseJSON(readDemandData))
+        #expect(parsedDemand.activeFeeds == demandFeeds && parsedDemand.activeDisplayCount == 1 && !parsedDemand.isPaused)
+
+        // 5. Calm Attention Spine, TableProjector, PeekHitMap & distinct DevBuildRow IDs
+        let approvalRow = CodingAgentRow(
+            key: ProcessKey(pid: 6100, startAbstime: 8001),
+            agent: .claude, worktree: "underlay", state: .approval,
+            cpuPercent: 16.0, footprintBytes: 200 * 1_048_576,
+            source: .hook, hookToolName: "Bash", hookSummary: "Approve Bash",
+            sessionId: "claude-1", worktreePath: "/Users/dev/underlay"
+        )
+        let remoteInputRow = CodingAgentRow(
+            key: ProcessKey(pid: 0, startAbstime: 0),
+            agent: .codex, worktree: "remote-api", state: .input,
+            cpuPercent: 0, footprintBytes: 0,
+            source: .hook, hookSummary: "Waiting for reply",
+            sessionId: "codex-remote", worktreePath: nil
+        )
+        let agentSnap = CodingAgentSnapshot(
+            agents: [approvalRow, remoteInputRow], totalAgentCount: 2, fleetState: .approval,
+            activeCount: 0, waitingCount: 1, stalledCount: 0, approvalCount: 1, errorCount: 0, hookVerifiedCount: 2,
+            totalBusyCores: 0.16, totalFootprintBytes: 200 * 1_048_576, feedFreshness: .live,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let buildA = DevBuildRow(toolchain: "cargo", repo: "service", workerCount: 2, state: .running, cpuPercent: 120, footprintBytes: 512 * 1_048_576, elapsedSeconds: 30, groupKey: "/a/service")
+        let buildB = DevBuildRow(toolchain: "cargo", repo: "service", workerCount: 1, state: .hot, cpuPercent: 210, footprintBytes: 768 * 1_048_576, elapsedSeconds: 45, groupKey: "/b/service")
+        let devPulseSnap = DevPulseSnapshot(
+            builds: [buildB, buildA], totalBuildJobs: 3, buildState: .hot, totalBuildBusyCores: 3.3,
+            status: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000_000_000)
+        )
+        let snap = TelemetrySnapshot(
+            monotonicNs: 10_000_000_000, wallUnixSeconds: now,
+            cpu: CPUSnapshot(totalBusy: 0.2, user: 0.15, system: 0.05, idle: 0.8, perCoreBusy: Array(repeating: 0.2, count: 8), perfLevels: []),
+            memory: MemorySnapshot(pressure: .normal, totalBytes: 16 * 1_073_741_824, usedBytes: 8 * 1_073_741_824, appBytes: 4 * 1_073_741_824, wiredBytes: 2 * 1_073_741_824, compressedBytes: 2 * 1_073_741_824, cachedFilesBytes: 0, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16384, usedFraction: 0.5),
+            network: NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 0, txBytesPerSec: 0, isBaseline: false),
+            quantized: QuantizedTelemetry(cpuPercent: 20, memoryPercent: 50, memoryPressure: .normal, networkInterface: "en0", rxKBPerSec: 0, txKBPerSec: 0),
+            codingAgents: agentSnap,
+            devPulse: devPulseSnap
+        )
+        let frame = TelemetryFrame(snapshot: snap, cpuHistory: [0.2], memoryHistory: [0.5], netRxHistory: [0], netTxHistory: [0], packError: nil)
+
+        // Pack rule & system attention both fire .needsYou for approval
+        let pack = try PackCompiler.compileTarget("builtin:workstation", theme: .default)
+        let eval = RuleEvaluator().evaluate(rules: pack.rules, sampleMonotonicNs: snap.monotonicNs, wallUnixSeconds: now) { frame.resolveMetric($0) }
+        #expect(eval.attention(for: "agents") == .needsYou)
+        let sysAssess = AttentionAssessment.assess(frame: frame, evaluated: EvaluatedRules())
+        #expect(sysAssess.level == .needsYou)
+        #expect(sysAssess.signals.first?.title.contains("Agent needs approval") == true)
+        #expect(sysAssess.signals.first?.title.contains("Bash") == true)
+
+        // PeekHitMap shows [HOOK], Reveal Dir for approvalRow, no Copy kill for PID-less remoteInputRow
+        let fixture = PackCompiler.standardDisplayFixtures[0]
+        let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+        let hitMap = PeekHitMap.build(plan: plan, frame: frame, evaluated: eval)
+        let claudeTarget = try #require(hitMap.targets.first { $0.kind == .row && $0.title.contains("claude") })
+        #expect(claudeTarget.attentionLevel == .needsYou)
+        #expect(claudeTarget.subtitle?.contains("[HOOK] APPROVAL") == true)
+        #expect(claudeTarget.actions.contains { if case .revealPath(_, let p) = $0 { return p == "/Users/dev/underlay" }; return false })
+        let remoteTarget = try #require(hitMap.targets.first { $0.kind == .row && $0.title.contains("remote-api") })
+        #expect(remoteTarget.attentionLevel == .notice)
+        #expect(remoteTarget.actions.contains { if case .terminateProcess = $0 { return true }; return false } == false)
+
+        // Distinct DevBuildRow groupKey produces distinct PeekHitMap IDs even with identical toolchain + repo basename
+        let devBuildsPack = try PackCompiler.compile(data: Data("""
+        {
+          schemaVersion: 1, id: 'builds-only', name: 'Builds', description: 'Test',
+          tokens: { bg: '#0b0d12cc', ink: '#f2f4f8ff', muted: '#9aa4b5ff', ok: '#4ade80ff', warn: '#f59e0bff', crit: '#fb7185ff', sky: '#38bdf8ff', violet: '#a78bfaff', hairline: '#ffffff20' },
+          panels: { pulse: { module: 'devPulse', rows: 4, accent: '$sky' } },
+          layouts: { full: { regions: [{ anchor: 'fill', inset: 12, gap: 8, cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'pulse', cell: [0, 0, 1, 1] }] }] }, compact: { regions: [{ anchor: 'bottomLeft', inset: 12, gap: 0, width: 400, height: 140, cols: ['1fr'], rows: ['1fr'], cells: [{ panel: 'pulse', cell: [0, 0, 1, 1] }] }] } },
+          rules: []
+        }
+        """.utf8)).get()
+        let buildPlan = try PackCompiler.resolveLayout(pack: devBuildsPack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
+        let buildHitMap = PeekHitMap.build(plan: buildPlan, frame: frame)
+        let buildRowIDs = buildHitMap.targets.filter { $0.kind == .row }.map(\.id)
+        #expect(buildRowIDs.count == 2)
+        #expect(Set(buildRowIDs).count == 2)
+
+        // TableProjector reserves footer row when agent-events.json has permissionDenied
+        var deniedAgents = agentSnap
+        deniedAgents.feedFreshness = .permissionDenied
+        var deniedSnap = snap; deniedSnap.codingAgents = deniedAgents
+        let deniedFrame = TelemetryFrame(snapshot: deniedSnap, cpuHistory: [0.2], memoryHistory: [0.5], netRxHistory: [0], netTxHistory: [0], packError: nil)
+        let twoRowWidget = CompiledWidget(
+            kind: .table, bind: [.procAgents], template: nil, color: RGBA8(r: 255, g: 255, b: 255, a: 255),
+            secondaryColor: nil, fontSize: 11, align: .leading, style: nil, columns: 12, tableColumns: nil,
+            rows: 2, size: .fr(1), aspect: nil, prefix: nil, sweep: nil, lineWidth: 5, dash: nil, radiusScale: 0.9
+        )
+        #expect(TableProjector.visibleCodingAgentRows(widget: twoRowWidget, frame: deniedFrame).count == 1)
+    }
 }

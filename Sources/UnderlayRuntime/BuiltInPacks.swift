@@ -105,6 +105,8 @@ public enum BuiltInPacks {
               },
               rules: [
                 { scope: 'agents', metric: 'proc.agentState', op: 'eq', value: 'stalled', holdTicks: 0, set: { border: '$crit', accent: '$crit', chrome: 'hazard' } },
+                { scope: 'agents', metric: 'proc.agentState', op: 'eq', value: 'approval', holdTicks: 0, set: { border: '$crit', accent: '$crit', chrome: 'hazard' } },
+                { scope: 'agents', metric: 'proc.agentState', op: 'eq', value: 'error', holdTicks: 0, set: { border: '$crit', accent: '$crit', chrome: 'hazard' } },
                 { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'hot', holdTicks: 0, set: { border: '$warn', accent: '$warn' } },
                 { scope: 'aiQuotas', metric: 'ai.quotaState', op: 'eq', value: 'critical', holdTicks: 0, set: { border: '$crit', accent: '$crit', chrome: 'hazard' } },
                 { scope: 'devPorts', metric: 'net.listenerState', op: 'eq', value: 'exposed', holdTicks: 0, set: { border: '$warn', accent: '$warn' } },

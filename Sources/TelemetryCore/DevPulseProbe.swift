@@ -43,14 +43,34 @@ public struct DevBuildRow: Equatable, Codable, Sendable {
     public var cpuPercent: Double
     public var footprintBytes: UInt64
     public var elapsedSeconds: Double
+    /// Distinct full-CWD group key so concurrent builds using the same toolchain in different
+    /// folders with matching basenames never collide on HitMap row IDs.
+    public var groupKey: String?
 
     public init(
         toolchain: String, repo: String, workerCount: Int = 1,
-        state: DevBuildActivityState, cpuPercent: Double, footprintBytes: UInt64, elapsedSeconds: Double
+        state: DevBuildActivityState, cpuPercent: Double, footprintBytes: UInt64, elapsedSeconds: Double,
+        groupKey: String? = nil
     ) {
         self.toolchain = toolchain; self.repo = repo; self.workerCount = workerCount
         self.state = state; self.cpuPercent = cpuPercent; self.footprintBytes = footprintBytes
-        self.elapsedSeconds = elapsedSeconds
+        self.elapsedSeconds = elapsedSeconds; self.groupKey = groupKey
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case toolchain, repo, workerCount, state, cpuPercent, footprintBytes, elapsedSeconds, groupKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.toolchain = try c.decode(String.self, forKey: .toolchain)
+        self.repo = try c.decode(String.self, forKey: .repo)
+        self.workerCount = try c.decodeIfPresent(Int.self, forKey: .workerCount) ?? 1
+        self.state = try c.decode(DevBuildActivityState.self, forKey: .state)
+        self.cpuPercent = try c.decode(Double.self, forKey: .cpuPercent)
+        self.footprintBytes = try c.decode(UInt64.self, forKey: .footprintBytes)
+        self.elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
+        self.groupKey = try c.decodeIfPresent(String.self, forKey: .groupKey)
     }
 
     public var displayToolchain: String {

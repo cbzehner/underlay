@@ -141,7 +141,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .aiQuotaState: return ["nominal", "hot", "critical", "stale", "unavailable"]
         case .netLinkState: return ["online", "degraded", "offline", "unavailable"]
         case .netTunnelMode: return ["direct", "tunnel", "full", "offline", "unavailable"]
-        case .procAgentState: return ["clear", "idle", "waiting", "active", "stalled", "sampling", "unavailable"]
+        case .procAgentState: return ["clear", "idle", "waiting", "active", "stalled", "approval", "error", "sampling", "unavailable"]
         case .devBuildState: return ["idle", "building", "hot", "sampling", "unavailable"]
         case .netListenerState: return ["clear", "local", "exposed", "partial", "unavailable"]
         case .netEgressState: return ["clear", "nominal", "anomaly", "partial", "unavailable"]

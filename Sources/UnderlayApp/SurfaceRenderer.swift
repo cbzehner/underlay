@@ -826,9 +826,9 @@ final class DisplaySurfaceController {
         } ?? "none") : ""
         let agentSig = requiredGroups.contains(.codingAgents) ? (frame.snapshot.codingAgents.map {
             let rows = $0.agents.map { a in
-                "\(a.key.pid):\(a.agent.rawValue):\(a.instanceCount):\(a.worktree):\(a.state.rawValue):\(Int(a.cpuPercent.rounded())):\(a.footprintBytes / 1_048_576)"
+                "\(a.key.pid):\(a.agent.rawValue):\(a.instanceCount):\(a.worktree):\(a.state.rawValue):\(a.source.rawValue):\(a.hookToolName ?? ""):\(Int(a.cpuPercent.rounded())):\(a.footprintBytes / 1_048_576)"
             }.joined(separator: ",")
-            return "\($0.status.freshness.rawValue)-\($0.fleetState.rawValue)-\($0.totalAgentCount)-\($0.activeCount)-\($0.waitingCount)-\($0.stalledCount)-\(Int(($0.totalBusyCores * 10).rounded()))-\($0.totalFootprintBytes / 1_048_576)-\(rows)"
+            return "\($0.status.freshness.rawValue)-\($0.feedFreshness.rawValue)-\($0.fleetState.rawValue)-\($0.totalAgentCount)-\($0.activeCount)-\($0.waitingCount)-\($0.stalledCount)-\($0.approvalCount)-\($0.errorCount)-\(Int(($0.totalBusyCores * 10).rounded()))-\($0.totalFootprintBytes / 1_048_576)-\(rows)"
         } ?? "none") : ""
         let devSig = requiredGroups.contains(.devPulse) ? (frame.snapshot.devPulse.map {
             let rows = $0.builds.map { b -> String in

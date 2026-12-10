@@ -11,6 +11,7 @@ public final class DarwinSystemProbe: SystemProbe {
     private let aiQuotaProbe: DarwinAIQuotaProbe
     private let networkRouteProbe: DarwinNetworkRouteProbe
     private let devPulseFeedProbe: DarwinDevPulseFeedProbe
+    private let agentEventFeedProbe: DarwinAgentEventFeedProbe
     private let socketProbe = DarwinSocketProbe()
     public init(feedsDirectory: URL? = nil) {
         hostPort = mach_host_self()
@@ -19,6 +20,7 @@ public final class DarwinSystemProbe: SystemProbe {
         aiQuotaProbe = DarwinAIQuotaProbe(directoryURL: resolvedFeeds)
         networkRouteProbe = DarwinNetworkRouteProbe(feedsDirectoryURL: resolvedFeeds)
         devPulseFeedProbe = DarwinDevPulseFeedProbe(directoryURL: resolvedFeeds)
+        agentEventFeedProbe = DarwinAgentEventFeedProbe(directoryURL: resolvedFeeds)
         totalMemory = Self.integerSysctl("hw.memsize", as: UInt64.self) ?? 0
         let count = Self.integerSysctl("hw.nperflevels", as: UInt32.self) ?? 0
         perfLevels = (0..<count).map { index in
@@ -64,6 +66,9 @@ public final class DarwinSystemProbe: SystemProbe {
         let devPulseFeed = capabilities.contains(.devPulse)
             ? devPulseFeedProbe.readRawDevPulseFeed()
             : nil
+        let agentEventFeed = capabilities.contains(.codingAgents)
+            ? agentEventFeedProbe.readRawAgentEventFeed()
+            : nil
         let wantListeners = capabilities.contains(.devPorts)
         let wantEgress = capabilities.contains(.egressAtlas)
         let socketScan = (wantListeners || wantEgress)
@@ -80,6 +85,7 @@ public final class DarwinSystemProbe: SystemProbe {
             aiQuotas: aiQuotas,
             networkRoute: networkRoute,
             devPulseFeed: devPulseFeed,
+            agentEventFeed: agentEventFeed,
             socketScan: socketScan
         )
     }

@@ -43,10 +43,10 @@ Every view also includes a **Compact** strip mode (small corner bar) and adapts 
 
 - **CPU and memory:** Host CPU ticks, Apple Silicon P/E cluster traces, per-core bars, macOS memory pressure (`kern.memorystatus_vm_pressure_level`), and swap usage.
 - **Processes and runaway sentinel:** `proc_pid_rusage` scanning with CPU, memory, idle wakeups/s, per-process disk I/O, and runaway/orphan flagging. Includes optional confirmed `SIGTERM` actions in the menu bar for your own processes.
-- **Coding agents and builds:** Detects running `claude`, `codex`, `agy`, `pi`, `opencode`, `aider`, `cursor-agent`, and local compilers (`swift-frontend`, `cargo`, `tsc`, `vite`, etc.) using bounded `KERN_PROCARGS2` argv decoding (never reading `envp`) and kernel-cached `cwd` labels.
+- **Coding agents and builds:** Detects running `claude`, `codex`, `agy`, `pi`, `opencode`, `aider`, `cursor-agent`, and local compilers (`swift-frontend`, `cargo`, `tsc`, `vite`, etc.) using bounded `KERN_PROCARGS2` argv decoding (never reading `envp`) and kernel-cached `cwd` labels. Optional Claude Code and Codex hooks feed exact `APPROVAL`, `INPUT`, `TOOL`, and `ERROR` states into `agent-events.json` so blocked agents surface immediately in the attention spine and HUD Peek.
 - **Local dev ports and egress atlas:** Lists your listening TCP ports (flagging wildcard/LAN binds first) and maps active public egress flows onto an offline dot-matrix world map using a bundled CIDR table. Zero reverse DNS, zero outgoing pings.
 - **Power, thermals, and storage:** Signed battery/system Watts from `AppleSmartBattery`, `ProcessInfo.thermalState`, active sleep assertions, physical NVMe throughput/IOPS, and APFS free vs. purgeable headroom.
-- **Optional local JSON feeds:** Reads `~/.config/underlay/feeds/` for AI quotas (`ai-quotas.json`), RTT (`net-rtt.json`), and container/worktree counts (`dev-pulse.json`). If `ai-quotas.json` is missing, the AI Quotas panel collapses automatically and neighboring panels reclaim the space.
+- **Optional local JSON feeds:** Reads `~/.config/underlay/feeds/` for coding-agent hook events (`agent-events.json`), AI quotas (`ai-quotas.json`), RTT (`net-rtt.json`), and container/worktree counts (`dev-pulse.json`). Underlay writes `~/.config/underlay/demand.json` so optional companion collectors (like `scripts/underlay-feeds.py`) only collect feeds your active displays use. If `ai-quotas.json` is missing, the AI Quotas panel collapses automatically and neighboring panels reclaim the space.
 - **HUD Peek and Rewind:** Hold `⌃⌥U` (configurable via `peek_hotkey`) to glance at a floating overlay over any regular or fullscreen app without stealing focus. Tap `⌃⌥U` (or click **Peek HUD** in the menu bar) to latch the overlay open, navigate rows and panels with arrow keys or the pointer, inspect active highlight provenance, run safe zero-TCC actions (copy PID or command, open `localhost` dev ports, reveal binaries in Finder, or confirm `SIGTERM`), and press `[` / `]` to rewind through recent `EventJournal` bookmarks.
 
 ## Build and run
@@ -75,6 +75,8 @@ swift run underlay-cli list-themes
 swift run underlay-cli validate-pack builtin:workstation --theme bladerunner --all-aspects
 swift run underlay-cli simulate builtin:workstation --theme quake cpu.total=0.92 memory.pressure=critical
 swift run underlay-cli replay <trace.ndjson> --hitmap
+swift run underlay-cli agent install claude
+swift run underlay-cli agent install codex
 ```
 
 Run the test suite (via `devenv` if installed, or `swift test` directly):
@@ -118,9 +120,51 @@ Panels can reuse built-in modules (`agents`, `aiQuotas`, `devPorts`, `devPulse`,
 
 Underlay never stores API keys or makes network requests. To populate optional panels, write JSON files atomically (temp file in the same directory, then `rename`) into `~/.config/underlay/feeds/` (or `UNDERLAY_FEEDS_DIR`).
 
+Underlay writes `~/.config/underlay/demand.json` (`0600`) whenever active displays or pause state change. Run the optional companion script to refresh `dev-pulse.json` and `net-rtt.json` only when an active display demands them:
+
+```sh
+./scripts/underlay-feeds.py --once --repos-dir ~/Developer
+```
+
 Underlay enforces strict file checks before reading any feed:
 - Feeds directory must be owner-only (`chmod 700`) and not a symlink.
 - Each feed file must be a non-group/world-writable regular file (for example `chmod 600`), owned by you, single hardlink, non-symlink, and at most 64 KiB.
+
+**`agent-events.json`** (`schemaVersion: 1`, up to 32 sessions, written atomically by `underlay-cli agent-event`):
+
+Preview or install Claude Code hooks non-destructively (dry-run by default; add `--apply` to write `~/.claude/settings.json`). Claude Code reports `PermissionRequest` before approval and clears it on `PostToolUse`, `Stop`, or `SessionEnd`:
+
+```sh
+underlay-cli agent install claude
+underlay-cli agent install claude --apply
+underlay-cli agent install codex
+```
+
+Emit an event from a custom hook or wrapper:
+
+```sh
+underlay-cli agent-event --agent claude --session work-1 --state waiting_approval --tool Bash --worktree "$PWD"
+```
+
+```json
+{
+  "schemaVersion": 1,
+  "generatedAt": 1765240000,
+  "sessions": [
+    {
+      "sessionId": "work-1",
+      "agent": "claude",
+      "pid": 41234,
+      "worktree": "/Users/you/work/repo",
+      "state": "waiting_approval",
+      "toolName": "Bash",
+      "summary": "Approve Bash",
+      "updatedAt": 1765240000,
+      "ttlSeconds": 600
+    }
+  ]
+}
+```
 
 **`ai-quotas.json`** (`schemaVersion: 1`, `ttlSeconds` 10..86400, up to 16 providers):
 

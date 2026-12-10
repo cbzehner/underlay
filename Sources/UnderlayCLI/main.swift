@@ -13,6 +13,11 @@ Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [
        underlay-cli record <path|-> [--interval-ms N] [--count N] [--duration-s N]
        underlay-cli replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--hitmap] [--json]
        underlay-cli bench [--trace <trace.ndjson>] [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--iterations N] [--json]
+       underlay-cli agent-event --agent <kind> --state <state> [--session ID] [--worktree PATH] [--pid N] [--tool NAME] [--summary TEXT] [--ttl N] [--feeds-dir PATH] [--json]
+       underlay-cli agent-event --from-claude-hook [--feeds-dir PATH] [--json]
+       underlay-cli agent-event --from-codex-hook [JSON] [--feeds-dir PATH] [--json]
+       underlay-cli agent install <claude|codex> [--apply] [--settings PATH] [--cli-path PATH] [--json]
+       underlay-cli agent clear [--feeds-dir PATH] [--json]
   --once       Sample twice and print a summary (default; interval 500 ms)
   --watch      Print each sample (default interval 2000 ms; count 0 runs forever)
   --bench      Measure synchronous sampling (default 1000 iterations)
@@ -39,11 +44,358 @@ func groupName(_ group: MetricGroup) -> String {
     if group.contains(.egressAtlas) { names.append("egressAtlas") }
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
+func readBoundedStdin(maxBytes: Int = AgentHookParser.maxHookInputBytes) throws -> Data {
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = buf.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.read(STDIN_FILENO, base, raw.count)
+        }
+        if n > 0 {
+            if data.count + n > maxBytes {
+                throw AgentEventStoreError("Hook stdin payload exceeds \(maxBytes) byte limit")
+            }
+            data.append(contentsOf: buf[0..<n])
+        } else if n == 0 {
+            break
+        } else {
+            if errno == EINTR { continue }
+            throw AgentEventStoreError("Failed reading stdin (\(errno))")
+        }
+    }
+    return data
+}
+
+func findAncestorAgentProcess(expected: CodingAgentKind) -> (pid: Int32, startAbstime: UInt64)? {
+    let probe = DarwinProcessProbe()
+    var cursor = getppid()
+    for _ in 0..<8 {
+        guard cursor > 1 else { break }
+        if let procName = probe.name(pid: cursor) {
+            let execPath = probe.executablePath(pid: cursor)
+            if CodingAgentProbeLogic.classifyDirect(processName: procName, executablePath: execPath) == expected {
+                if case .usage(let u) = probe.readUsage(pid: cursor) {
+                    return (cursor, u.startAbstime)
+                }
+                return (cursor, 0)
+            }
+            if CodingAgentProbeLogic.isScriptRuntime(processName: procName) {
+                let argv = probe.argvPrefix(pid: cursor, maxArgs: 4)
+                if CodingAgentProbeLogic.classifyWrapped(argvPrefix: argv) == expected {
+                    if case .usage(let u) = probe.readUsage(pid: cursor) {
+                        return (cursor, u.startAbstime)
+                    }
+                    return (cursor, 0)
+                }
+            }
+        }
+        guard let next = probe.parentPid(pid: cursor), next != cursor else { break }
+        cursor = next
+    }
+    return nil
+}
+
 let commandArgs = Array(CommandLine.arguments.dropFirst())
-if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "validate-pack", "simulate", "record", "replay", "bench"].contains(command) {
+if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "validate-pack", "simulate", "record", "replay", "bench", "agent-event", "agent"].contains(command) {
     let options = Array(commandArgs.dropFirst()), asJSON = options.contains("--json")
     do {
-        if command == "record" {
+        if command == "agent-event" {
+            var agentKind: CodingAgentKind? = nil
+            var hookState: AgentHookEventState? = nil
+            var sessionId: String? = nil
+            var worktree: String? = nil
+            var explicitPid: Int32? = nil
+            var toolName: String? = nil
+            var summary: String? = nil
+            var ttlSeconds: Double = CodingAgentProbeLogic.defaultHookTTLSeconds
+            var feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+            var fromClaudeHook = false
+            var fromCodexHook = false
+            var codexInlineJSON: String? = nil
+
+            var i = 0
+            while i < options.count {
+                let tok = options[i]; i += 1
+                switch tok {
+                case "--json": continue
+                case "--from-claude-hook": fromClaudeHook = true
+                case "--from-codex-hook":
+                    fromCodexHook = true
+                    if i < options.count && !options[i].hasPrefix("--") {
+                        codexInlineJSON = options[i]; i += 1
+                    }
+                case "--agent":
+                    guard i < options.count, let k = CodingAgentKind.parse(options[i]) else {
+                        throw PackValidationError("Invalid --agent (expected claude|codex|agy|pi|opencode|aider|cursor-agent)")
+                    }
+                    agentKind = k; i += 1
+                case "--state":
+                    guard i < options.count, let st = AgentHookEventState.parse(options[i]) else {
+                        throw PackValidationError("Invalid --state (expected thinking|tool|waiting_approval|waiting_input|idle|error|done)")
+                    }
+                    hookState = st; i += 1
+                case "--session":
+                    guard i < options.count else { throw PackValidationError("Missing value for --session") }
+                    sessionId = options[i]; i += 1
+                case "--worktree":
+                    guard i < options.count else { throw PackValidationError("Missing value for --worktree") }
+                    worktree = (options[i] as NSString).expandingTildeInPath; i += 1
+                case "--pid":
+                    guard i < options.count, let p = Int32(options[i]), p >= 2 else {
+                        throw PackValidationError("Invalid --pid (must be >= 2)")
+                    }
+                    explicitPid = p; i += 1
+                case "--tool":
+                    guard i < options.count else { throw PackValidationError("Missing value for --tool") }
+                    toolName = options[i]; i += 1
+                case "--summary":
+                    guard i < options.count else { throw PackValidationError("Missing value for --summary") }
+                    summary = options[i]; i += 1
+                case "--ttl":
+                    guard i < options.count, let t = Double(options[i]), t.isFinite, t >= 10, t <= 86_400 else {
+                        throw PackValidationError("Invalid --ttl (10..86400)")
+                    }
+                    ttlSeconds = t; i += 1
+                case "--feeds-dir":
+                    guard i < options.count else { throw PackValidationError("Missing value for --feeds-dir") }
+                    feedsDir = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath, isDirectory: true); i += 1
+                default:
+                    throw PackValidationError("Unknown agent-event option '\(tok)'")
+                }
+            }
+
+            let nowUnix = Date().timeIntervalSince1970
+            let entry: RawAgentEventEntry
+            if fromClaudeHook {
+                let rawData = try readBoundedStdin()
+                let ancestor = explicitPid == nil ? findAncestorAgentProcess(expected: .claude) : nil
+                let resolvedPid = explicitPid ?? ancestor?.pid
+                let resolvedStart: UInt64?
+                if let p = explicitPid, case .usage(let u) = DarwinProcessProbe().readUsage(pid: p) {
+                    resolvedStart = u.startAbstime
+                } else {
+                    resolvedStart = ancestor?.startAbstime
+                }
+                entry = try AgentHookParser.parseClaudeHook(
+                    data: rawData,
+                    nowUnixSeconds: nowUnix,
+                    fallbackPid: resolvedPid,
+                    fallbackStartAbstime: resolvedStart,
+                    fallbackCwd: worktree ?? FileManager.default.currentDirectoryPath,
+                    ttlSeconds: ttlSeconds
+                )
+            } else if fromCodexHook {
+                let rawData: Data
+                if let inline = codexInlineJSON {
+                    rawData = Data(inline.utf8)
+                } else {
+                    rawData = try readBoundedStdin()
+                }
+                let ancestor = explicitPid == nil ? findAncestorAgentProcess(expected: .codex) : nil
+                let resolvedPid = explicitPid ?? ancestor?.pid
+                let resolvedStart: UInt64?
+                if let p = explicitPid, case .usage(let u) = DarwinProcessProbe().readUsage(pid: p) {
+                    resolvedStart = u.startAbstime
+                } else {
+                    resolvedStart = ancestor?.startAbstime
+                }
+                entry = try AgentHookParser.parseCodexHook(
+                    data: rawData,
+                    nowUnixSeconds: nowUnix,
+                    fallbackPid: resolvedPid,
+                    fallbackStartAbstime: resolvedStart,
+                    fallbackCwd: worktree ?? FileManager.default.currentDirectoryPath,
+                    ttlSeconds: ttlSeconds
+                )
+            } else {
+                guard let agentKind else { throw PackValidationError("Missing --agent") }
+                guard let hookState else { throw PackValidationError("Missing --state") }
+                let resolvedStart: UInt64?
+                if let p = explicitPid, case .usage(let u) = DarwinProcessProbe().readUsage(pid: p) {
+                    resolvedStart = u.startAbstime
+                } else {
+                    resolvedStart = nil
+                }
+                let sid = sessionId ?? "\(agentKind.rawValue)-\(explicitPid.map(String.init) ?? "default")"
+                entry = RawAgentEventEntry(
+                    sessionId: sid,
+                    agent: agentKind,
+                    pid: explicitPid,
+                    startAbstime: resolvedStart,
+                    worktree: worktree ?? FileManager.default.currentDirectoryPath,
+                    state: hookState,
+                    toolName: toolName,
+                    summary: summary,
+                    updatedAtUnixSeconds: nowUnix,
+                    ttlSeconds: ttlSeconds
+                )
+            }
+
+            let feed = try AgentEventStore.record(entry: entry, feedsDirectory: feedsDir, nowUnixSeconds: nowUnix)
+            if asJSON {
+                try printJSON([
+                    "ok": true,
+                    "sessionId": entry.sessionId,
+                    "agent": entry.agent.rawValue,
+                    "state": entry.state.rawValue,
+                    "activeSessions": feed.sessions.count,
+                    "feedPath": feedsDir.appendingPathComponent(AgentEventStore.feedFilename).path,
+                ])
+            } else if !fromClaudeHook && !fromCodexHook {
+                print("Recorded \(entry.agent.rawValue) [\(entry.state.rawValue)] session=\(entry.sessionId) (\(feed.sessions.count) active)")
+            }
+        } else if command == "agent" {
+            guard let sub = options.first else {
+                throw PackValidationError("Expected agent <install|clear> ...")
+            }
+            if sub == "clear" {
+                var feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+                var i = 1
+                while i < options.count {
+                    let tok = options[i]; i += 1
+                    if tok == "--json" { continue }
+                    if tok == "--feeds-dir" {
+                        guard i < options.count else { throw PackValidationError("Missing value for --feeds-dir") }
+                        feedsDir = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath, isDirectory: true); i += 1
+                    } else {
+                        throw PackValidationError("Unknown agent clear option '\(tok)'")
+                    }
+                }
+                try AgentEventStore.clear(feedsDirectory: feedsDir)
+                if asJSON {
+                    try printJSON(["ok": true, "feedPath": feedsDir.appendingPathComponent(AgentEventStore.feedFilename).path])
+                } else {
+                    print("Cleared \(feedsDir.appendingPathComponent(AgentEventStore.feedFilename).path)")
+                }
+            } else if sub == "install" {
+                guard options.count >= 2 else {
+                    throw PackValidationError("Expected agent install <claude|codex> [--apply] [--settings PATH] [--cli-path PATH] [--json]")
+                }
+                let targetAgent = options[1].lowercased()
+                guard targetAgent == "claude" || targetAgent == "codex" else {
+                    throw PackValidationError("Unsupported agent '\(targetAgent)' (supported: claude, codex)")
+                }
+                var apply = false
+                var settingsPath: String? = nil
+                var cliPath: String? = nil
+                var i = 2
+                while i < options.count {
+                    let tok = options[i]; i += 1
+                    if tok == "--json" { continue }
+                    if tok == "--apply" { apply = true; continue }
+                    guard i < options.count else { throw PackValidationError("Missing value for \(tok)") }
+                    let val = options[i]; i += 1
+                    switch tok {
+                    case "--settings": settingsPath = (val as NSString).expandingTildeInPath
+                    case "--cli-path": cliPath = (val as NSString).expandingTildeInPath
+                    default: throw PackValidationError("Unknown agent install option '\(tok)'")
+                    }
+                }
+                let resolvedCLI: String
+                if let cliPath, !cliPath.isEmpty {
+                    resolvedCLI = cliPath
+                } else {
+                    let arg0 = CommandLine.arguments[0]
+                    if arg0.hasPrefix("/") {
+                        resolvedCLI = URL(fileURLWithPath: arg0).standardizedFileURL.path
+                    } else if arg0.contains("/") {
+                        resolvedCLI = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                            .appendingPathComponent(arg0).standardizedFileURL.path
+                    } else {
+                        resolvedCLI = arg0
+                    }
+                }
+                if targetAgent == "claude" {
+                    let requestedURL = URL(fileURLWithPath: settingsPath ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json").path)
+                    var targetURL = requestedURL
+                    var existing: Data? = nil
+                    var lst = stat()
+                    if lstat(requestedURL.path, &lst) == 0 {
+                        if (lst.st_mode & S_IFMT) == S_IFLNK {
+                            // Follow symlinks so dotfile-managed settings files are updated in place
+                            // rather than replaced with a detached regular file.
+                            var st = stat()
+                            guard stat(requestedURL.path, &st) == 0 else {
+                                throw AgentEventStoreError("Claude settings symlink is dangling or unreadable: \(requestedURL.path)")
+                            }
+                            targetURL = requestedURL.resolvingSymlinksInPath()
+                        }
+                        // Propagate read errors (EACCES, I/O errors) rather than treating them as missing.
+                        existing = try Data(contentsOf: targetURL)
+                    } else if errno != ENOENT {
+                        throw AgentEventStoreError("Cannot inspect \(requestedURL.path): \(String(cString: strerror(errno)))")
+                    }
+                    let merged = try AgentHookInstaller.mergeClaudeSettings(existingData: existing, cliPath: resolvedCLI)
+                    if apply {
+                        let parent = targetURL.deletingLastPathComponent()
+                        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                        let tmpURL = parent.appendingPathComponent(".underlay-settings-\(UUID().uuidString).tmp")
+                        defer { try? FileManager.default.removeItem(at: tmpURL) }
+                        let fd = open(tmpURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                        guard fd >= 0 else { throw AgentEventStoreError("Cannot create temp settings file") }
+                        do {
+                            try merged.withUnsafeBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                var written = 0
+                                while written < raw.count {
+                                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                                    if n < 0 {
+                                        if errno == EINTR { continue }
+                                        throw AgentEventStoreError("Write failed (\(errno))")
+                                    }
+                                    written += n
+                                }
+                            }
+                            close(fd)
+                        } catch {
+                            close(fd)
+                            throw error
+                        }
+                        guard rename(tmpURL.path, targetURL.path) == 0 else {
+                            throw AgentEventStoreError("Atomic rename failed (\(errno))")
+                        }
+                    }
+                    if asJSON {
+                        try printJSON([
+                            "agent": "claude",
+                            "applied": apply,
+                            "settingsPath": targetURL.path,
+                            "command": AgentHookInstaller.claudeCommand(cliPath: resolvedCLI),
+                            "events": AgentHookInstaller.claudeHookEvents,
+                        ])
+                    } else if apply {
+                        print("Installed Claude Code hooks in \(targetURL.path)")
+                        print("Command: \(AgentHookInstaller.claudeCommand(cliPath: resolvedCLI))")
+                    } else {
+                        let preview = try AgentHookInstaller.claudeDryRunPreview(existingData: existing, cliPath: resolvedCLI)
+                        print("Preview (dry-run) of Underlay hooks to merge into \(targetURL.path):")
+                        print(String(decoding: preview, as: UTF8.self))
+                        print("Existing unrelated settings and hooks will be preserved. Re-run with --apply to write atomically.")
+                    }
+                } else {
+                    let snippet = AgentHookInstaller.codexNotifySnippet(cliPath: resolvedCLI)
+                    let targetPath = settingsPath ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml").path
+                    if asJSON {
+                        try printJSON([
+                            "agent": "codex",
+                            "applied": false,
+                            "settingsPath": targetPath,
+                            "snippet": snippet,
+                        ])
+                    } else {
+                        if apply {
+                            print("Codex uses TOML (\(targetPath)). Add this line at top level:")
+                        } else {
+                            print("Codex hook snippet for \(targetPath):")
+                        }
+                        print(snippet)
+                    }
+                }
+            } else {
+                throw PackValidationError("Unknown agent subcommand '\(sub)' (expected install|clear)")
+            }
+        } else if command == "record" {
             guard let target = options.first, !target.hasPrefix("--") || target == "-" else {
                 throw PackValidationError("Expected record <path|-> [--interval-ms N] [--count N] [--duration-s N]")
             }

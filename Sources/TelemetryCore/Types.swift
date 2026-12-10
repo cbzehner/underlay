@@ -446,17 +446,20 @@ public struct RawSystemSample: Equatable, Codable, Sendable {
     public var aiQuotas: RawAIQuotaSample?
     public var networkRoute: RawNetworkRouteStats?
     public var devPulseFeed: RawDevPulseFeedSample?
+    public var agentEventFeed: RawAgentEventFeedSample?
     public var socketScan: RawSocketScan?
     public init(
         cpuTicks: [CoreCPUTicks], perfLevels: [PerfLevelInfo], memory: RawMemoryStats,
         network: RawNetworkStats?, host: HostSnapshot = HostSnapshot(load1m: 0, uptimeSeconds: 0),
         power: RawPowerStats? = nil, storage: RawStorageStats? = nil, aiQuotas: RawAIQuotaSample? = nil,
         networkRoute: RawNetworkRouteStats? = nil, devPulseFeed: RawDevPulseFeedSample? = nil,
+        agentEventFeed: RawAgentEventFeedSample? = nil,
         socketScan: RawSocketScan? = nil
     ) {
         self.cpuTicks = cpuTicks; self.perfLevels = perfLevels; self.memory = memory
         self.network = network; self.host = host; self.power = power; self.storage = storage
         self.aiQuotas = aiQuotas; self.networkRoute = networkRoute; self.devPulseFeed = devPulseFeed
+        self.agentEventFeed = agentEventFeed
         self.socketScan = socketScan
     }
 }

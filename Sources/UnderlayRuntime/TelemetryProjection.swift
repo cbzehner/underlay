@@ -889,7 +889,8 @@ public enum TableProjector {
               fleet.status.freshness == .live || fleet.status.freshness == .stale,
               fleet.fleetState != .sampling else { return [] }
         let isStale = fleet.status.freshness == .stale
-        let rowBudget = max(1, widget.rows - (isStale ? 1 : 0))
+        let hasFooter = isStale || fleet.feedFreshness == .permissionDenied
+        let rowBudget = max(1, widget.rows - (hasFooter ? 1 : 0))
         return Array(fleet.agents.prefix(rowBudget))
     }
 
@@ -1288,6 +1289,9 @@ public enum TableProjector {
             if isStale {
                 return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)Stale agent snapshot", statusTone: .warning)
             }
+            if fleet.feedFreshness == .permissionDenied {
+                return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)agent-events.json rejected (check 0700/0600)", statusTone: .warning)
+            }
             return ProjectedTable(columns: columns, rows: [], statusMessage: "\(prefix)CLEAR · No active coding agents", statusTone: .ok)
         }
 
@@ -1296,8 +1300,10 @@ public enum TableProjector {
             let stateTone: TableTone
             let highlightTone: TableTone?
             switch row.state {
-            case .stalled:
+            case .approval, .error, .stalled:
                 stateTone = .critical; highlightTone = isStale ? nil : .critical
+            case .input:
+                stateTone = .warning; highlightTone = isStale ? nil : .warning
             case .running, .active:
                 stateTone = .ok; highlightTone = nil
             case .waiting:
@@ -1305,24 +1311,40 @@ public enum TableProjector {
             case .idle:
                 stateTone = .muted; highlightTone = nil
             }
+            let worktreeDisplay: String
+            if row.source == .hook, let tool = row.hookToolName, !tool.isEmpty,
+               (row.state == .approval || row.state == .running || row.state == .error) {
+                worktreeDisplay = "\(row.worktree) · \(tool)"
+            } else {
+                worktreeDisplay = row.worktree
+            }
             let cells = columns.map { col -> ProjectedTableCell in
                 switch col.field {
                 case .agent:
                     return ProjectedTableCell(text: "\(prefix)\(row.displayAgent)", kind: col.kind, align: col.align, tone: .neutral)
                 case .worktree:
-                    return ProjectedTableCell(text: row.worktree, kind: col.kind, align: col.align, tone: .muted)
+                    return ProjectedTableCell(text: worktreeDisplay, kind: col.kind, align: col.align, tone: .muted)
                 case .agentState:
-                    return ProjectedTableCell(text: row.state.pillLabel, kind: col.kind, align: col.align, tone: isStale ? .muted : stateTone)
+                    return ProjectedTableCell(text: row.displayPillLabel, kind: col.kind, align: col.align, tone: isStale ? .muted : stateTone)
                 case .pid:
-                    return ProjectedTableCell(text: String(row.key.pid), kind: col.kind, align: col.align, tone: .muted)
+                    return ProjectedTableCell(text: row.key.pid > 0 ? String(row.key.pid) : "--", kind: col.kind, align: col.align, tone: .muted)
                 case .cpuPct:
+                    if row.key.pid <= 0 && row.cpuPercent == 0 {
+                        return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                    }
                     let macPct = row.cpuPercent / coreCount
                     let tone: TableTone = macPct >= 25 ? .critical : (macPct >= 10 ? .warning : .neutral)
                     return ProjectedTableCell(text: formatFixed(macPct, digits: 1) + "%", kind: col.kind, align: col.align, tone: tone)
                 case .cores:
+                    if row.key.pid <= 0 && row.cpuPercent == 0 {
+                        return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                    }
                     let coresVal = row.cpuPercent / 100.0
                     return ProjectedTableCell(text: formatFixed(coresVal, digits: coresVal >= 10 ? 1 : 2) + "c", kind: col.kind, align: col.align, tone: coresVal >= 1.0 ? .warning : .neutral)
                 case .mem:
+                    if row.key.pid <= 0 && row.footprintBytes == 0 {
+                        return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
+                    }
                     return ProjectedTableCell(text: formatBytes(Double(row.footprintBytes)), kind: col.kind, align: col.align, tone: .neutral)
                 default:
                     return ProjectedTableCell(text: "--", kind: col.kind, align: col.align, tone: .muted)
@@ -1331,8 +1353,15 @@ public enum TableProjector {
             return ProjectedTableRow(cells: cells, highlightTone: highlightTone, inlineBadge: nil, isMuted: isStale)
         }
 
-        let staleNote: String? = isStale ? "\(prefix)Stale agent snapshot" : nil
-        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: staleNote, statusTone: .warning)
+        let footerNote: String?
+        if isStale {
+            footerNote = "\(prefix)Stale agent snapshot"
+        } else if fleet.feedFreshness == .permissionDenied {
+            footerNote = "\(prefix)agent-events.json rejected (check 0700/0600)"
+        } else {
+            footerNote = nil
+        }
+        return ProjectedTable(columns: columns, rows: projectedRows, statusMessage: footerNote, statusTone: .warning)
     }
 
     private static func formatBuildElapsed(_ seconds: Double) -> String {

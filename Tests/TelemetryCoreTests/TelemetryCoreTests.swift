@@ -1402,4 +1402,261 @@ import Testing
         #expect(cappedSnap.regions.first { $0.region == .usWest }?.flowCount == 32)
         #expect(cappedSnap.regions.first { $0.region == .euCentral }?.flowCount == 1)
     }
+
+    @Test func agentEventFeedParsingMergingAndHardening() throws {
+        let now = 1_796_845_000.0
+        let rawJSON = """
+        {
+          "schemaVersion": 1,
+          "generatedAt": \(now),
+          "sessions": [
+            {
+              "sessionId": "s-claude-1",
+              "agent": "claude",
+              "pid": 4100,
+              "startAbstime": 9001,
+              "worktree": "/Users/dev/work/underlay/",
+              "state": "waiting_approval",
+              "toolName": "Bash",
+              "summary": "Approve Bash\\nrm -rf build",
+              "updatedAt": \(now - 5),
+              "ttlSeconds": 600
+            },
+            {
+              "sessionId": "s-codex-cwd",
+              "agent": "codex",
+              "worktree": "/Users/dev/work/api",
+              "state": "tool",
+              "toolName": "Edit",
+              "updatedAt": \(now - 2),
+              "ttlSeconds": 600
+            },
+            {
+              "sessionId": "s-dead-pid",
+              "agent": "claude",
+              "pid": 9999,
+              "startAbstime": 7777,
+              "worktree": "/Users/dev/work/gone",
+              "state": "waiting_approval",
+              "updatedAt": \(now - 1),
+              "ttlSeconds": 600
+            },
+            {
+              "sessionId": "s-done",
+              "agent": "pi",
+              "state": "done",
+              "updatedAt": \(now - 1),
+              "ttlSeconds": 600
+            },
+            {
+              "sessionId": "s-remote",
+              "agent": "agy",
+              "worktree": "/remote/workspace/core",
+              "state": "waiting_input",
+              "summary": "Waiting for reply",
+              "updatedAt": \(now - 3),
+              "ttlSeconds": 600
+            },
+            {
+              "sessionId": "s-expired",
+              "agent": "codex",
+              "state": "error",
+              "updatedAt": \(now - 900),
+              "ttlSeconds": 60
+            }
+          ]
+        }
+        """
+        let parsed = CodingAgentProbeLogic.parseAgentEventFeed(data: Data(rawJSON.utf8))
+        guard case .success(let feed) = parsed else {
+            Issue.record("Expected valid agent event feed")
+            return
+        }
+        #expect(feed.sessions.count == 6)
+        #expect(feed.sessions[0].worktree == "/Users/dev/work/underlay")
+        #expect(feed.sessions[0].summary == "Approve Bash rm -rf build")
+
+        // Reject invalid schemaVersion
+        let badVer = Data("{\"schemaVersion\":2,\"generatedAt\":\(now),\"sessions\":[]}".utf8)
+        if case .success = CodingAgentProbeLogic.parseAgentEventFeed(data: badVer) {
+            Issue.record("Expected schemaVersion 2 rejection")
+        }
+
+        // Evaluate TTL & done filtering
+        let evaluated = CodingAgentProbeLogic.evaluateAgentEventFeed(sample: .loaded(feed), wallUnixSeconds: now)
+        #expect(evaluated.freshness == .live)
+        #expect(evaluated.sessions.map(\.sessionId).sorted() == ["s-claude-1", "s-codex-cwd", "s-dead-pid", "s-remote"])
+
+        // Merge with Tier-1 processes:
+        // - PID 4100 matches exact pid+startAbstime -> upgraded to .hook + .approval
+        // - PID 4200 matches (codex, /Users/dev/work/api) -> upgraded to .hook + .running (TOOL)
+        // - PID 9999 is not in livePids -> ignored (no ghost row)
+        // - s-remote has no PID -> added as honest PID-less hook row
+        let tier1Claude = CodingAgentRow(
+            key: ProcessKey(pid: 4100, startAbstime: 9001),
+            agent: .claude,
+            worktree: "underlay",
+            state: .idle,
+            cpuPercent: 12.0,
+            footprintBytes: 250 * 1_048_576,
+            worktreePath: "/Users/dev/work/underlay"
+        )
+        let tier1Codex = CodingAgentRow(
+            key: ProcessKey(pid: 4200, startAbstime: 9002),
+            agent: .codex,
+            worktree: "api",
+            state: .waiting,
+            cpuPercent: 8.0,
+            footprintBytes: 180 * 1_048_576,
+            worktreePath: "/Users/dev/work/api"
+        )
+        let snap = CodingAgentProbeLogic.summarizeFleet(
+            entries: [
+                (row: tier1Claude, rawCwd: "/Users/dev/work/underlay"),
+                (row: tier1Codex, rawCwd: "/Users/dev/work/api"),
+            ],
+            processStatus: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000),
+            isBaseline: false,
+            hookFeedSample: .loaded(feed),
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [4100: 9001, 4200: 9002]
+        )
+        #expect(snap.fleetState == .approval)
+        #expect(snap.approvalCount == 1)
+        #expect(snap.hookVerifiedCount == 3)
+        #expect(snap.totalAgentCount == 3)
+        #expect(snap.feedFreshness == .live)
+        #expect(snap.agents.first?.agent == .claude)
+        #expect(snap.agents.first?.state == .approval)
+        #expect(snap.agents.first?.source == .hook)
+        #expect(snap.agents.first?.hookToolName == "Bash")
+        #expect(snap.agents.first?.footprintBytes == 250 * 1_048_576)
+        let codexRow = try #require(snap.agents.first { $0.agent == .codex })
+        #expect(codexRow.source == .hook)
+        #expect(codexRow.displayPillLabel == "TOOL")
+        #expect(codexRow.hookToolName == "Edit")
+        #expect(snap.agents.contains { $0.sessionId == "s-dead-pid" } == false)
+        let remoteRow = try #require(snap.agents.first { $0.sessionId == "s-remote" })
+        #expect(remoteRow.key.pid == 0 && remoteRow.state == .input && remoteRow.source == .hook)
+
+        // Recycled PID with mismatched startAbstime must not be upgraded or create a ghost row
+        let recycled = CodingAgentRow(
+            key: ProcessKey(pid: 4100, startAbstime: 11111),
+            agent: .claude,
+            worktree: "other",
+            state: .idle,
+            cpuPercent: 0.5,
+            footprintBytes: 100 * 1_048_576,
+            worktreePath: "/Users/dev/work/other"
+        )
+        let recycledMerged = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(row: recycled, rawCwd: "/Users/dev/work/other")],
+            hookSessions: [feed.sessions[0]],
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [4100: 11111]
+        )
+        #expect(recycledMerged.count == 1)
+        #expect(recycledMerged.first?.row.source == .heuristic)
+
+        // Recycled PID even when same worktree must still reject startAbstime mismatch
+        let recycledSameWorktree = CodingAgentRow(
+            key: ProcessKey(pid: 4100, startAbstime: 22222),
+            agent: .claude,
+            worktree: "underlay",
+            state: .idle,
+            cpuPercent: 0.5,
+            footprintBytes: 100 * 1_048_576,
+            worktreePath: "/Users/dev/work/underlay"
+        )
+        let recycledSameMerged = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(row: recycledSameWorktree, rawCwd: "/Users/dev/work/underlay")],
+            hookSessions: [feed.sessions[0]],
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [4100: 22222]
+        )
+        #expect(recycledSameMerged.count == 1)
+        #expect(recycledSameMerged.first?.row.source == .heuristic)
+
+        // Baseline tick with only a dead-PID hook entry must filter it out and report .sampling (no ghost alert)
+        let deadOnlyFeed = RawAgentEventFeed(generatedAtUnixSeconds: now, sessions: [feed.sessions[2]])
+        let baselineDeadSnap = CodingAgentProbeLogic.summarizeFleet(
+            entries: [(row: tier1Codex, rawCwd: "/Users/dev/work/api")],
+            processStatus: DomainStatus(freshness: .baseline, updatedMonotonicNs: 10_000),
+            isBaseline: true,
+            hookFeedSample: .loaded(deadOnlyFeed),
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [4200: 9002]
+        )
+        #expect(baselineDeadSnap.fleetState == .sampling && baselineDeadSnap.agents.isEmpty)
+
+        // Baseline tick with a live-PID hook entry keeps BOTH the hooked agent and other live agents
+        let liveOnlyFeed = RawAgentEventFeed(generatedAtUnixSeconds: now, sessions: [feed.sessions[0]])
+        let baselineLiveSnap = CodingAgentProbeLogic.summarizeFleet(
+            entries: [
+                (row: tier1Claude, rawCwd: "/Users/dev/work/underlay"),
+                (row: tier1Codex, rawCwd: "/Users/dev/work/api"),
+            ],
+            processStatus: DomainStatus(freshness: .baseline, updatedMonotonicNs: 10_000),
+            isBaseline: true,
+            hookFeedSample: .loaded(liveOnlyFeed),
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [4100: 9001, 4200: 9002]
+        )
+        #expect(baselineLiveSnap.fleetState == .approval)
+        #expect(baselineLiveSnap.totalAgentCount == 2)
+        #expect(baselineLiveSnap.hookVerifiedCount == 1)
+
+        // Two PID-less hook sessions in the same worktree must not overwrite each other during worktree matching
+        let twoSameWtFeed = RawAgentEventFeed(generatedAtUnixSeconds: now, sessions: [
+            RawAgentEventEntry(sessionId: "p-approval", agent: .claude, worktree: "/Users/dev/shared", state: .waitingApproval, toolName: "Bash", updatedAtUnixSeconds: now - 1),
+            RawAgentEventEntry(sessionId: "p-idle", agent: .claude, worktree: "/Users/dev/shared", state: .idle, updatedAtUnixSeconds: now - 2),
+        ])
+        let twoSameWtSnap = CodingAgentProbeLogic.summarizeFleet(
+            entries: [],
+            processStatus: DomainStatus(freshness: .live, updatedMonotonicNs: 10_000),
+            isBaseline: false,
+            hookFeedSample: .loaded(twoSameWtFeed),
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [:]
+        )
+        #expect(twoSameWtSnap.fleetState == .approval)
+        #expect(twoSameWtSnap.approvalCount == 1)
+        #expect(twoSameWtSnap.totalAgentCount == 2)
+        #expect(twoSameWtSnap.agents.first?.state == .approval)
+        #expect(twoSameWtSnap.agents.first?.instanceCount == 2)
+
+        // Backward-compatible decoding of legacy Phase 2/3 snapshots without Phase 4 fields
+        let legacyRowJSON = """
+        {"key":{"pid":55,"startAbstime":10},"agent":"claude","worktree":"repo","state":"active","cpuPercent":15,"footprintBytes":1024,"awakeAgeSeconds":5,"instanceCount":1}
+        """
+        let decodedLegacyRow = try JSONDecoder().decode(CodingAgentRow.self, from: Data(legacyRowJSON.utf8))
+        #expect(decodedLegacyRow.source == .heuristic && decodedLegacyRow.hookToolName == nil)
+
+        let legacyBuildJSON = """
+        {"toolchain":"cargo","repo":"service","workerCount":2,"state":"running","cpuPercent":80,"footprintBytes":4096,"elapsedSeconds":12}
+        """
+        let decodedLegacyBuild = try JSONDecoder().decode(DevBuildRow.self, from: Data(legacyBuildJSON.utf8))
+        #expect(decodedLegacyBuild.groupKey == nil && decodedLegacyBuild.toolchain == "cargo")
+
+        // DarwinAgentEventFeedProbe respects 0700/0600 hardening
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("underlay-agent-feed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmpDir.path)
+        let feedURL = tmpDir.appendingPathComponent(DarwinAgentEventFeedProbe.feedFilename)
+        try Data(rawJSON.utf8).write(to: feedURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: feedURL.path)
+        let probe = DarwinAgentEventFeedProbe(directoryURL: tmpDir)
+        guard case .loaded(let loadedFeed) = probe.readRawAgentEventFeed() else {
+            Issue.record("Expected hardened probe to load valid agent-events.json")
+            return
+        }
+        #expect(loadedFeed.sessions.count == 6)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpDir.path)
+        guard case .permissionDenied = probe.readRawAgentEventFeed() else {
+            Issue.record("Expected 0755 feeds directory to be rejected")
+            return
+        }
+    }
 }

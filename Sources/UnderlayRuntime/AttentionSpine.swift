@@ -403,19 +403,56 @@ public struct AttentionAssessment: Equatable, Sendable {
 
         if !ruleCoveredMetrics.contains(.procAgentState),
            let agents = frame.snapshot.codingAgents,
-           agents.status.freshness == .live || agents.status.freshness == .stale,
-           agents.fleetState == .stalled {
-            let stalled = agents.agents.first { $0.state == .stalled }
-            let who = stalled.map { "\($0.agent.displayName) (\($0.worktree))" } ?? "\(agents.stalledCount) agent(s)"
-            upsert(AttentionSignal(
-                sourceKey: "sys:agents",
-                panelID: nil,
-                level: .needsYou,
-                title: "Coding agent stalled · \(who)",
-                detail: "Detected sustained high CPU without progress",
-                onsetObservedAfterResume: isPostPauseResume,
-                metricGroup: .codingAgents
-            ))
+           agents.status.freshness == .live || agents.status.freshness == .stale {
+            if agents.fleetState == .approval,
+               let row = agents.agents.first(where: { $0.state == .approval }) {
+                let toolSuffix = row.hookToolName.map { " · \($0)" } ?? ""
+                let detail = row.hookSummary ?? "Agent waiting for tool approval (hook-verified)"
+                upsert(AttentionSignal(
+                    sourceKey: "sys:agents",
+                    panelID: nil,
+                    level: .needsYou,
+                    title: "Agent needs approval · \(row.agent.displayName) (\(row.worktree))\(toolSuffix)",
+                    detail: detail,
+                    onsetObservedAfterResume: isPostPauseResume,
+                    metricGroup: .codingAgents
+                ))
+            } else if agents.fleetState == .error,
+                      let row = agents.agents.first(where: { $0.state == .error }) {
+                let detail = row.hookSummary ?? "Agent reported an error (hook-verified)"
+                upsert(AttentionSignal(
+                    sourceKey: "sys:agents",
+                    panelID: nil,
+                    level: .needsYou,
+                    title: "Coding agent error · \(row.agent.displayName) (\(row.worktree))",
+                    detail: detail,
+                    onsetObservedAfterResume: isPostPauseResume,
+                    metricGroup: .codingAgents
+                ))
+            } else if agents.fleetState == .stalled {
+                let stalled = agents.agents.first { $0.state == .stalled }
+                let who = stalled.map { "\($0.agent.displayName) (\($0.worktree))" } ?? "\(agents.stalledCount) agent(s)"
+                upsert(AttentionSignal(
+                    sourceKey: "sys:agents",
+                    panelID: nil,
+                    level: .needsYou,
+                    title: "Coding agent stalled · \(who)",
+                    detail: "Detected sustained high CPU without progress",
+                    onsetObservedAfterResume: isPostPauseResume,
+                    metricGroup: .codingAgents
+                ))
+            } else if let waitingInput = agents.agents.first(where: { $0.state == .input && $0.source == .hook }) {
+                let detail = waitingInput.hookSummary ?? "Agent waiting for user input (hook-verified)"
+                upsert(AttentionSignal(
+                    sourceKey: "sys:agents",
+                    panelID: nil,
+                    level: .notice,
+                    title: "Agent waiting for input · \(waitingInput.agent.displayName) (\(waitingInput.worktree))",
+                    detail: detail,
+                    onsetObservedAfterResume: isPostPauseResume,
+                    metricGroup: .codingAgents
+                ))
+            }
         }
 
         if !ruleCoveredMetrics.contains(.netEgressState),
@@ -481,6 +518,13 @@ public struct AttentionAssessment: Equatable, Sendable {
             if let top = frame.snapshot.aiQuotas?.topProviderName, !top.isEmpty { return top }
             return nil
         case .procAgentState:
+            if let approval = frame.snapshot.codingAgents?.agents.first(where: { $0.state == .approval }) {
+                let tool = approval.hookToolName.map { " · \($0)" } ?? ""
+                return "\(approval.agent.displayName) (\(approval.worktree))\(tool)"
+            }
+            if let errored = frame.snapshot.codingAgents?.agents.first(where: { $0.state == .error }) {
+                return "\(errored.agent.displayName) (\(errored.worktree))"
+            }
             if let stalled = frame.snapshot.codingAgents?.agents.first(where: { $0.state == .stalled }) {
                 return "\(stalled.agent.displayName) (\(stalled.worktree))"
             }

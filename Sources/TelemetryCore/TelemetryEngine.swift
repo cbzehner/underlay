@@ -90,7 +90,9 @@ public final class TelemetryEngine {
                 hostTicks: raw.cpuTicks,
                 isOnBattery: isOnBattery,
                 includeCodingAgents: capabilities.contains(.codingAgents),
-                includeDevBuilds: capabilities.contains(.devPulse)
+                includeDevBuilds: capabilities.contains(.devPulse),
+                hookFeedSample: capabilities.contains(.codingAgents) ? raw.agentEventFeed : nil,
+                wallUnixSeconds: wallUnixSeconds
             )
             if capabilities.contains(.processes) {
                 lastProcesses = result.processes
@@ -109,6 +111,15 @@ public final class TelemetryEngine {
                     wallUnixSeconds: wallUnixSeconds
                 )
             }
+        } else if capabilities.contains(.codingAgents), let hookFeed = raw.agentEventFeed {
+            lastCodingAgents = CodingAgentProbeLogic.summarizeFleet(
+                entries: [],
+                displayLimit: 16,
+                processStatus: DomainStatus(freshness: .unavailable, updatedMonotonicNs: monotonicNs),
+                isBaseline: false,
+                hookFeedSample: hookFeed,
+                wallUnixSeconds: wallUnixSeconds
+            )
         }
         var processes = lastProcesses
         if !capabilities.contains(.processes), var cached = processes,
