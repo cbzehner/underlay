@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import IOKit.ps
+import ServiceManagement
 import SystemConfiguration
 import TelemetryCore
 import UnderlayRuntime
@@ -88,6 +89,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastFrame: RenderFrame?
     var ignoredRunaways: Set<ProcessKey> = []
     var lastStatusAttention: AttentionLevel = .nominal
+    private var lastStatusTitle: String?
+    private var lastStatusFormatTemplate: String?
     private struct PackEvalKey: Hashable {
         let packID: String
         let themeKey: String
@@ -242,6 +245,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     || next.displayThemes != self.config.displayThemes
                 let needsRepaint = next.aiQuotasDisplay != self.config.aiQuotasDisplay
                     || next.quietMode != self.config.quietMode
+                let menubarChanged = next.menubarFormat != self.config.menubarFormat
                 let hotkeyChanged = next.peekHotkey != self.config.peekHotkey
                 let captureChanged = next.hideInScreenCapture != self.config.hideInScreenCapture
                 self.config = next
@@ -250,6 +254,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 if captureChanged {
                     self.peekController.hideInScreenCapture = next.hideInScreenCapture
+                }
+                if menubarChanged {
+                    self.updateActiveCapabilities()
+                    self.updateStatusTitle(frame: self.lastFrame)
                 }
                 let targetTheme = self.defaultResolvedTheme()
                 if self.packStore.activeTheme != targetTheme {
@@ -906,8 +914,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if g.contains(.devPorts) { caps.insert(.devPorts) }
             if g.contains(.egressAtlas) { caps.insert(.egressAtlas) }
         }
-        for c in controllers where !c.isOccluded { absorb(c.requiredGroups) }
-        if peekController.isVisible { absorb(peekController.requiredGroups) }
+        var hasVisibleSurface = false
+        for c in controllers where !c.isOccluded {
+            hasVisibleSurface = true
+            absorb(c.requiredGroups)
+        }
+        if peekController.isVisible {
+            hasVisibleSurface = true
+            absorb(peekController.requiredGroups)
+        }
+        if hasVisibleSurface, let fmt = config.menubarFormat {
+            absorb(fmt.requiredGroups)
+        }
         let prev = setActiveCapabilities(caps)
         let anyProcDomainActive = !caps.intersection([.processes, .codingAgents, .devPulse]).isEmpty
         if prev.contains(.processes) && !caps.contains(.processes) {
@@ -1298,6 +1316,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem?.button?.image = image
     }
 
+    private func updateStatusTitle(frame: RenderFrame?) {
+        guard let item = statusItem, let button = item.button else { return }
+        let isActive: Bool
+        if case .active = PowerPolicy.decide(state: state, config: config) {
+            isActive = true
+        } else {
+            isActive = false
+        }
+        guard isActive, let format = config.menubarFormat, let frame else {
+            if lastStatusTitle != nil || lastStatusFormatTemplate != nil {
+                button.attributedTitle = NSAttributedString()
+                button.imagePosition = .imageOnly
+                item.length = NSStatusItem.squareLength
+                lastStatusTitle = nil
+                lastStatusFormatTemplate = nil
+            }
+            return
+        }
+        let rendered = format.renderFixedWidth { frame.resolveMetric($0) }
+        guard rendered != lastStatusTitle || lastStatusFormatTemplate != format.rawTemplate else { return }
+        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .baselineOffset: 0.5,
+        ]
+        if lastStatusFormatTemplate != format.rawTemplate {
+            let sample = " " + format.sampleWidthString()
+            let textWidth = (sample as NSString).size(withAttributes: attrs).width.rounded(.up)
+            // Fixed status-item width prevents neighboring menu-bar icons from shifting between ticks.
+            item.length = max(NSStatusItem.squareLength, 24 + textWidth + 6)
+            button.imagePosition = .imageLeading
+            lastStatusFormatTemplate = format.rawTemplate
+        }
+        button.attributedTitle = NSAttributedString(string: " " + rendered, attributes: attrs)
+        lastStatusTitle = rendered
+    }
+
     private func frameWithIgnored(_ frame: RenderFrame) -> RenderFrame {
         RenderFrame(
             snapshot: frame.snapshot,
@@ -1381,6 +1436,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.lastFrame = frame; self.lastFrameObservedGroups = nil; self.ticks += 1
             self.currentAssessment = self.evaluatePacksAndFoldJournal(frame: frame)
             self.updateStatusIcon()
+            self.updateStatusTitle(frame: frame)
             if self.sentinelTicksRemaining > 0 {
                 self.sentinelTicksRemaining -= 1
                 if self.sentinelTicksRemaining == 0 { self.packStore.clearLoadingSentinel() }
@@ -1418,6 +1474,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sentinelFollowUpWork?.cancel(); sentinelFollowUpWork = nil
         timer?.cancel(); timer = nil
         guard case let .active(interval, leeway) = next else {
+            updateStatusTitle(frame: nil)
             if case let .paused(reason) = next {
                 if pauseStartedMonotonicNs == nil {
                     pauseStartedMonotonicNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
@@ -1775,6 +1832,58 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addTo(settingsMenu, "Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
         addTo(settingsMenu, "Show AI Quotas as Remaining (% Left)", #selector(toggleAIQuotasDisplay), checked: config.aiQuotasDisplay == .remaining, toolTip: "Switch AI Quotas table bars and percentages between % Used and % Left.")
         addTo(settingsMenu, "Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
+
+        let mbItem = NSMenuItem(title: "Menu Bar Telemetry", action: nil, keyEquivalent: "")
+        let mbMenu = NSMenu(title: "Menu Bar Telemetry")
+        let offMB = NSMenuItem(title: "Off (Icon Only)", action: #selector(selectMenuBarFormat(_:)), keyEquivalent: "")
+        offMB.target = self
+        offMB.representedObject = ""
+        offMB.state = (config.menubarFormat == nil) ? .on : .off
+        mbMenu.addItem(offMB)
+        mbMenu.addItem(.separator())
+        var matchedPreset = false
+        for preset in MenuBarFormatSpec.presets {
+            let item = NSMenuItem(title: preset.label, action: #selector(selectMenuBarFormat(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.template
+            let isSelected = (config.menubarFormat?.rawTemplate == preset.template)
+            if isSelected { matchedPreset = true }
+            item.state = isSelected ? .on : .off
+            item.toolTip = preset.template
+            mbMenu.addItem(item)
+        }
+        if let custom = config.menubarFormat, !matchedPreset {
+            mbMenu.addItem(.separator())
+            let customMB = NSMenuItem(title: "Custom: \(custom.rawTemplate)", action: nil, keyEquivalent: "")
+            customMB.state = .on
+            mbMenu.addItem(customMB)
+        }
+        mbItem.submenu = mbMenu
+        settingsMenu.addItem(mbItem)
+
+        let isBundledApp = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+        let loginStatus = isBundledApp ? SMAppService.mainApp.status : .notFound
+        let loginEnabled = (loginStatus == .enabled)
+        let loginTitle = (loginStatus == .requiresApproval)
+            ? "Launch at Login (Approve in System Settings…)"
+            : "Launch at Login"
+        let loginItem = NSMenuItem(
+            title: loginTitle,
+            action: isBundledApp ? #selector(toggleLaunchAtLogin) : nil,
+            keyEquivalent: ""
+        )
+        loginItem.target = self
+        loginItem.isEnabled = isBundledApp
+        loginItem.state = loginEnabled ? .on : .off
+        if !isBundledApp {
+            loginItem.toolTip = "Launch at Login is available when running from Underlay.app."
+        } else if loginStatus == .requiresApproval {
+            loginItem.toolTip = "Click to open System Settings -> General -> Login Items to re-enable Underlay."
+        } else {
+            loginItem.toolTip = "Uses macOS ServiceManagement (SMAppService.mainApp) with zero background helpers or TCC prompts."
+        }
+        settingsMenu.addItem(loginItem)
+
         settingsMenu.addItem(.separator())
         addTo(settingsMenu, "Open Config File…", #selector(openConfig))
         settingsItem.submenu = settingsMenu
@@ -1894,6 +2003,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         peekController.hideInScreenCapture = config.hideInScreenCapture
         save()
         rebuildDisplays()
+    }
+    @objc func selectMenuBarFormat(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        config.menubarFormat = raw.isEmpty ? nil : MenuBarFormatSpec.parse(raw)
+        save()
+        updateActiveCapabilities()
+        updateStatusTitle(frame: lastFrame)
+    }
+    @objc func toggleLaunchAtLogin() {
+        guard Bundle.main.bundleURL.pathExtension.lowercased() == "app" else { return }
+        let status = SMAppService.mainApp.status
+        if status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
+        do {
+            if status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            NSLog("Cannot toggle Launch at Login: %@", error.localizedDescription)
+        }
     }
     @objc func openConfig() { if !FileManager.default.fileExists(atPath: configURL.path) { save() }; NSWorkspace.shared.open(configURL) }
 

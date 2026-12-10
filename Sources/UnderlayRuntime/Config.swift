@@ -113,6 +113,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
     public var hideInScreenCapture: Bool
     public var quietMode: Bool
     public var peekHotkey: PeekHotkeySpec?
+    public var menubarFormat: MenuBarFormatSpec?
     public var aiQuotasDisplay: AIQuotasDisplayMode
     public var themeSpec: ThemeSpec
     public var builtInTheme: ThemeSpec?
@@ -129,6 +130,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         hideInScreenCapture: Bool = false,
         quietMode: Bool = true,
         peekHotkey: PeekHotkeySpec? = .defaultHotkey,
+        menubarFormat: MenuBarFormatSpec? = nil,
         aiQuotasDisplay: AIQuotasDisplayMode = .used,
         themeSpec: ThemeSpec = .default,
         builtInTheme: ThemeSpec? = nil,
@@ -144,6 +146,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
         self.hideInScreenCapture = hideInScreenCapture
         self.quietMode = quietMode
         self.peekHotkey = peekHotkey
+        self.menubarFormat = menubarFormat
         self.aiQuotasDisplay = aiQuotasDisplay
         self.themeSpec = themeSpec
         self.builtInTheme = builtInTheme
@@ -208,7 +211,8 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             let parts = content.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2 else { continue }
             let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = parts[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawValue = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = rawValue.lowercased()
             switch key {
             case "interval_ac_ms":
                 if let number = Int(value) { config.intervalAcMs = min(60_000, max(500, number)) }
@@ -226,6 +230,12 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
                     case .disabled: config.peekHotkey = nil
                     case .hotkey(let spec): config.peekHotkey = spec
                     }
+                }
+            case "menubar_format":
+                if value == "off" || value == "none" || value == "false" || rawValue.isEmpty {
+                    config.menubarFormat = nil
+                } else if let parsed = MenuBarFormatSpec.parse(rawValue) {
+                    config.menubarFormat = parsed
                 }
             case "ai_quotas_display":
                 if let mode = AIQuotasDisplayMode.parse(value) { config.aiQuotasDisplay = mode }
@@ -272,6 +282,7 @@ public struct UnderlayConfig: Equatable, Codable, Sendable {
             "hide_in_screen_capture = \(hideInScreenCapture)",
             "quiet_mode = \(quietMode)",
             "peek_hotkey = \(peekHotkey?.serialized ?? "off")",
+            "menubar_format = \(menubarFormat?.rawTemplate ?? "off")",
             "ai_quotas_display = \(aiQuotasDisplay.rawValue)",
             "theme = \(themeSpec.serialized)",
         ]

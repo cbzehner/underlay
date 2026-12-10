@@ -1,5 +1,8 @@
-import Foundation
+import ColorSync
+import CoreGraphics
 import Darwin
+import Foundation
+import IOKit.ps
 import TelemetryCore
 import UnderlayRuntime
 
@@ -9,6 +12,7 @@ Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [
        underlay-cli list-packs [--json]
        underlay-cli list-themes [--themes-dir PATH] [--json]
        underlay-cli theme lint [path|id] [--all] [--strict] [--themes-dir PATH] [--json]
+       underlay-cli calibrate [--config PATH] [--json]
        underlay-cli validate-pack <path|builtin:id> [--theme ID|PATH] [--all-aspects] [--json]
        underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID|PATH]
        underlay-cli record <path|-> [--interval-ms N] [--count N] [--duration-s N]
@@ -116,7 +120,7 @@ func resolveCLITheme(_ raw: String, themesDir: URL = UnderlayConfig.defaultTheme
 }
 
 let commandArgs = Array(CommandLine.arguments.dropFirst())
-if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "theme", "validate-pack", "simulate", "record", "replay", "bench", "agent-event", "agent"].contains(command) {
+if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "theme", "calibrate", "validate-pack", "simulate", "record", "replay", "bench", "agent-event", "agent"].contains(command) {
     let options = Array(commandArgs.dropFirst()), asJSON = options.contains("--json")
     do {
         if command == "agent-event" {
@@ -911,6 +915,342 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                 }
             }
             exit(allPassed ? 0 : 1)
+        } else if command == "calibrate" {
+            var configURL = UnderlayConfig.defaultConfigURL()
+            var i = 0
+            while i < options.count {
+                let tok = options[i]; i += 1
+                if tok == "--json" { continue }
+                if tok == "--config" {
+                    guard i < options.count else { throw PackValidationError("Missing value for --config") }
+                    configURL = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath); i += 1
+                } else {
+                    throw PackValidationError("Unknown calibrate option '\(tok)'")
+                }
+            }
+
+            var errors: [String] = []
+            var warnings: [String] = []
+
+            var configStatus = "defaults"
+            var cfg = UnderlayConfig()
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: configURL.path, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    configStatus = "error"
+                    errors.append("Config path \(configURL.path) is a directory, not a file")
+                } else {
+                    do {
+                        let text = try String(contentsOf: configURL, encoding: .utf8)
+                        cfg = UnderlayConfig.parse(text)
+                        configStatus = "loaded"
+                    } catch {
+                        configStatus = "error"
+                        errors.append("Cannot read config \(configURL.path): \(error.localizedDescription)")
+                    }
+                }
+            }
+            let configExists = (configStatus == "loaded")
+            let packsDir = UnderlayConfig.defaultPacksDirectoryURL(configURL: configURL)
+            let themesDir = UnderlayConfig.defaultThemesDirectoryURL(configURL: configURL)
+            let feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: configURL)
+
+            let isDarkAppearance = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?.lowercased() == "dark")
+            let themeStore = ThemeStore(themesDirectory: themesDir)
+            let defaultTheme = themeStore.resolveTheme(forKey: cfg.themeSpec.resolve(isDarkAppearance: isDarkAppearance))
+            let packStore = PackStore(packsDirectory: packsDir, sentinelDirectory: configURL.deletingLastPathComponent(), theme: defaultTheme)
+
+            if let packErr = packStore.lastErrorSummary() {
+                errors.append("Pack validation error: \(packErr)")
+            }
+            for file in themeStore.errorsByFile().keys.sorted() {
+                if let msg = themeStore.errorsByFile()[file] {
+                    errors.append("Theme error (\(file)): \(msg)")
+                }
+            }
+
+            // Collect all configured theme keys (light & dark branches) plus all user themes and lint them.
+            var themeKeysToCheck = Set<String>()
+            func absorbSpec(_ spec: ThemeSpec) {
+                switch spec {
+                case .fixed(let k): themeKeysToCheck.insert(k)
+                case .adaptive(let l, let d): themeKeysToCheck.insert(l); themeKeysToCheck.insert(d)
+                }
+            }
+            absorbSpec(cfg.themeSpec)
+            if let b = cfg.builtInTheme { absorbSpec(b) }
+            if let e = cfg.externalTheme { absorbSpec(e) }
+            for spec in cfg.displayThemes.values { absorbSpec(spec) }
+            for u in themeStore.userThemeList() { themeKeysToCheck.insert(u.themeKey) }
+
+            var themeReports: [[String: Any]] = []
+            for key in themeKeysToCheck.sorted() {
+                if let theme = themeStore.theme(forKey: key) {
+                    let lint = ThemeCompiler.lint(theme: theme)
+                    themeReports.append([
+                        "id": key,
+                        "found": true,
+                        "passed": lint.passed,
+                        "errors": lint.errorCount,
+                        "warnings": lint.warningCount,
+                        "minInkContrast": (lint.minInkContrast * 100).rounded() / 100,
+                        "minMutedContrast": (lint.minMutedContrast * 100).rounded() / 100,
+                    ])
+                    if !lint.passed {
+                        errors.append("Theme '\(key)' failed WCAG contrast lint (\(lint.errorCount) errors)")
+                    } else if lint.warningCount > 0 {
+                        warnings.append("Theme '\(key)' has \(lint.warningCount) contrast warning(s)")
+                    }
+                } else {
+                    themeReports.append(["id": key, "found": false, "passed": false, "errors": 1, "warnings": 0])
+                    warnings.append("Configured theme '\(key)' not found; Underlay falls back to 'terminal'")
+                }
+            }
+
+            // Enumerate live displays via CoreGraphics (headless, zero AppKit) and verify raster budgets.
+            var displayCount: UInt32 = 0
+            var activeIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+            let cgStatus = CGGetActiveDisplayList(16, &activeIDs, &displayCount)
+            let liveDisplays: [CGDirectDisplayID]
+            if cgStatus != .success {
+                liveDisplays = []
+                errors.append("Could not enumerate active displays (CGError \(cgStatus.rawValue))")
+            } else if displayCount == 0 {
+                liveDisplays = []
+                errors.append("No active displays reported by CoreGraphics")
+            } else {
+                liveDisplays = Array(activeIDs.prefix(Int(displayCount)))
+            }
+
+            var displayReports: [[String: Any]] = []
+            var aggregate = ResourceEstimate()
+            for (idx, did) in liveDisplays.enumerated() {
+                let bounds = CGDisplayBounds(did)
+                let mode = CGDisplayCopyDisplayMode(did)
+                let scale: Double
+                if let mode, mode.width > 0 {
+                    // Use mode.pixelWidth / mode.width so both dimensions stay in mode space on rotated displays.
+                    scale = max(1.0, min(4.0, Double(mode.pixelWidth) / Double(mode.width)))
+                } else if let mode, bounds.width > 0 {
+                    scale = max(1.0, min(4.0, Double(mode.pixelWidth) / Double(bounds.width)))
+                } else {
+                    scale = 2.0
+                }
+                let isBuiltIn = CGDisplayIsBuiltin(did) != 0
+                let uuidStr: String? = CGDisplayCreateUUIDFromDisplayID(did).flatMap {
+                    CFUUIDCreateString(nil, $0.takeRetainedValue()) as String?
+                }
+                let assignment = cfg.resolveAssignment(displayUUID: uuidStr, isBuiltIn: isBuiltIn)
+                let themeSpec = cfg.resolveThemeSpec(displayUUID: uuidStr, isBuiltIn: isBuiltIn)
+                let themeKey = themeSpec.resolve(isDarkAppearance: isDarkAppearance)
+                let resolvedTheme = themeStore.resolveTheme(forKey: themeKey)
+                var report: [String: Any] = [
+                    "index": idx,
+                    "displayID": Int(did),
+                    "uuid": uuidStr ?? "",
+                    "isBuiltIn": isBuiltIn,
+                    "width": Int(bounds.width.rounded()),
+                    "height": Int(bounds.height.rounded()),
+                    "backingScale": scale,
+                    "assignment": assignment.serialized,
+                    "themeSpec": themeSpec.serialized,
+                    "theme": resolvedTheme.themeKey,
+                ]
+                if case .pack(let packID, let packMode) = assignment {
+                    if packStore.pack(id: packID) == nil {
+                        warnings.append("Display \(idx) assigns unknown pack '\(packID)'; Underlay falls back to '\(BuiltInPacks.defaultID)'")
+                    }
+                    let pack = packStore.resolvePack(for: packID, theme: resolvedTheme).pack
+                    let size = PackSize(width: max(320, Double(bounds.width)), height: max(200, Double(bounds.height)))
+                    // Approximate macOS menu-bar inset headlessly so visibleRect stays closer to NSScreen.visibleFrame.
+                    let menuBarInset: Double = (isBuiltIn && (Int(bounds.height.rounded()) == 1117 || Int(bounds.height.rounded()) == 982)) ? 37.0 : 25.0
+                    let visH = max(200, size.height - menuBarInset)
+                    let vis = PackRect(x: 0, y: 0, width: size.width, height: visH)
+                    do {
+                        let plan = try PackCompiler.resolveLayout(pack: pack, mode: packMode, displaySize: size, visibleRect: vis, backingScale: scale)
+                        aggregate = aggregate.adding(plan.resources)
+                        report["resolvedPack"] = pack.id
+                        report["panels"] = plan.panels.count
+                        report["expandedLayers"] = plan.resources.expandedLayers
+                        report["ownedRasterMB"] = (Double(plan.resources.ownedRasterBytes) / 1_048_576.0 * 100).rounded() / 100
+                        report["ok"] = true
+                    } catch {
+                        report["ok"] = false
+                        report["error"] = error.localizedDescription
+                        errors.append("Display \(idx) layout failed for \(assignment.serialized): \(error.localizedDescription)")
+                    }
+                } else {
+                    report["ok"] = true
+                    report["ownedRasterMB"] = 0.0
+                }
+                displayReports.append(report)
+            }
+            let displaysMeasured = (cgStatus == .success && !liveDisplays.isEmpty)
+            let aggregateOverBudget = !displaysMeasured || PackCompiler.exceedsAggregateBudget(aggregate)
+            if displaysMeasured && PackCompiler.exceedsAggregateBudget(aggregate) {
+                errors.append(String(
+                    format: "Aggregate display budget exceeded (%.2f MiB / 48.00 MiB, %d / %d layers)",
+                    Double(aggregate.ownedRasterBytes) / 1_048_576.0,
+                    aggregate.expandedLayers,
+                    PackCompiler.maxAggregateExpandedLayers
+                ))
+            }
+
+            // Check feeds directory and known optional feed files with HardenedFeedReader.
+            var feedsDirStatus = "missing"
+            var dirSt = stat()
+            if lstat(feedsDir.path, &dirSt) == 0 {
+                if (dirSt.st_mode & S_IFMT) == S_IFLNK {
+                    feedsDirStatus = "symlinkRejected"
+                    errors.append("Feeds directory \(feedsDir.path) is a symlink (must be a real 0700 directory)")
+                } else if (dirSt.st_mode & S_IFMT) != S_IFDIR {
+                    feedsDirStatus = "notDirectory"
+                    errors.append("Feeds path \(feedsDir.path) is not a directory")
+                } else if dirSt.st_uid != geteuid() || (dirSt.st_mode & 0o077) != 0 {
+                    feedsDirStatus = "permissionDenied"
+                    errors.append("Feeds directory \(feedsDir.path) has loose permissions (fix: chmod 700 \(feedsDir.path))")
+                } else {
+                    feedsDirStatus = "ok"
+                }
+            }
+            let knownFeeds = [
+                DarwinAgentEventFeedProbe.feedFilename,
+                "ai-quotas.json",
+                DarwinDevPulseFeedProbe.feedFilename,
+                "net-rtt.json",
+            ]
+            var feedReports: [[String: Any]] = []
+            for fname in knownFeeds {
+                let res = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: fname)
+                let status: String
+                switch res {
+                case .data(let d, _):
+                    status = "live"
+                    feedReports.append(["file": fname, "status": status, "bytes": d.count])
+                case .unchanged:
+                    status = "live"
+                    feedReports.append(["file": fname, "status": status])
+                case .missing:
+                    status = "missing"
+                    feedReports.append(["file": fname, "status": status])
+                case .permissionDenied(let reason):
+                    status = "permissionDenied"
+                    feedReports.append(["file": fname, "status": status, "reason": reason])
+                    if feedsDirStatus == "ok" {
+                        if reason.lowercased().contains("writable") {
+                            errors.append("Feed \(fname) rejected: \(reason) (fix: chmod 600 \(feedsDir.appendingPathComponent(fname).path))")
+                        } else {
+                            errors.append("Feed \(fname) rejected: \(reason) (replace with an owner-only regular file)")
+                        }
+                    }
+                case .tooLarge:
+                    status = "tooLarge"
+                    feedReports.append(["file": fname, "status": status, "reason": "exceeds 64 KiB cap"])
+                    errors.append("Feed \(fname) exceeds 64 KiB limit")
+                case .ioError(let code):
+                    status = "ioError"
+                    let reason = String(cString: strerror(code))
+                    feedReports.append(["file": fname, "status": status, "reason": reason])
+                    warnings.append("Feed \(fname) I/O error: \(reason)")
+                }
+            }
+
+            // Check hardware & cadence recommendations.
+            let cores = ProcessInfo.processInfo.processorCount
+            let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
+            var onBattery = false
+            if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+               let src = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() {
+                onBattery = (src as String) == kIOPSBatteryPowerValue
+            }
+            let recommendedAcMs = 2000
+            let recommendedBatteryMs = 3000
+            if cfg.intervalAcMs < 1000 {
+                warnings.append("interval_ac_ms=\(cfg.intervalAcMs) is aggressive; recommended >= 1000 ms (default 2000 ms)")
+            }
+            if cfg.intervalBatteryMs < 3000 {
+                warnings.append("interval_battery_ms=\(cfg.intervalBatteryMs) is aggressive on battery; recommended >= 3000 ms")
+            }
+
+            let ok = errors.isEmpty
+            if asJSON {
+                try printJSON([
+                    "ok": ok,
+                    "config": [
+                        "path": configURL.path,
+                        "status": configStatus,
+                        "exists": configExists,
+                        "appearance": isDarkAppearance ? "dark" : "light",
+                        "theme": cfg.themeSpec.serialized,
+                        "quietMode": cfg.quietMode,
+                        "peekHotkey": cfg.peekHotkey?.serialized ?? "off",
+                        "menubarFormat": cfg.menubarFormat?.rawTemplate ?? "off",
+                        "intervalAcMs": cfg.intervalAcMs,
+                        "intervalBatteryMs": cfg.intervalBatteryMs,
+                    ],
+                    "hardware": [
+                        "logicalCores": cores,
+                        "onBattery": onBattery,
+                        "lowPowerMode": lpm,
+                        "recommendedIntervalAcMs": recommendedAcMs,
+                        "recommendedIntervalBatteryMs": recommendedBatteryMs,
+                    ],
+                    "displays": displayReports,
+                    "aggregateBudget": [
+                        "measured": displaysMeasured,
+                        "ownedRasterMB": (Double(aggregate.ownedRasterBytes) / 1_048_576.0 * 100).rounded() / 100,
+                        "maxRasterMB": Double(PackCompiler.maxAggregateRasterBytes) / 1_048_576.0,
+                        "expandedLayers": aggregate.expandedLayers,
+                        "maxLayers": PackCompiler.maxAggregateExpandedLayers,
+                        "withinBudget": !aggregateOverBudget,
+                    ],
+                    "themes": themeReports,
+                    "feeds": [
+                        "directory": feedsDir.path,
+                        "directoryStatus": feedsDirStatus,
+                        "files": feedReports,
+                    ],
+                    "errors": errors,
+                    "warnings": warnings,
+                ])
+            } else {
+                print("Underlay Calibrate")
+                print("  Config:   \(configURL.path) (\(configStatus))")
+                print("  Theme:    \(cfg.themeSpec.serialized) (\(isDarkAppearance ? "dark" : "light") appearance)  Quiet=\(cfg.quietMode ? "on" : "off")  Peek=\(cfg.peekHotkey?.serialized ?? "off")  MenuBar=\(cfg.menubarFormat?.rawTemplate ?? "off")")
+                print("  Cadence:  AC \(cfg.intervalAcMs)ms (rec \(recommendedAcMs)ms)  Battery \(cfg.intervalBatteryMs)ms (rec \(recommendedBatteryMs)ms)  Cores=\(cores)  Power=\(onBattery ? "battery" : "AC")\(lpm ? " (LPM)" : "")")
+                print(String(format: "  Displays: %d active  Aggregate %.2f / 48.00 MiB raster  %d / %d layers (excludes Dock inset)",
+                             displayReports.count,
+                             Double(aggregate.ownedRasterBytes) / 1_048_576.0,
+                             aggregate.expandedLayers,
+                             PackCompiler.maxAggregateExpandedLayers))
+                for d in displayReports {
+                    let kind = (d["isBuiltIn"] as? Bool == true) ? "built-in" : "external"
+                    let w = d["width"] as? Int ?? 0
+                    let h = d["height"] as? Int ?? 0
+                    let sc = d["backingScale"] as? Double ?? 2.0
+                    let assign = d["assignment"] as? String ?? "off"
+                    let th = d["theme"] as? String ?? "terminal"
+                    let specStr = d["themeSpec"] as? String ?? th
+                    let themeDesc = (specStr != th) ? "\(th) [\(specStr)]" : th
+                    let mb = d["ownedRasterMB"] as? Double ?? 0
+                    print(String(format: "    [%d] %@ %dx%d @%.0fx  %@  theme=%@  %.2f MiB",
+                                 d["index"] as? Int ?? 0, kind, w, h, sc, assign, themeDesc, mb))
+                }
+                print("  Feeds:    \(feedsDir.path) (\(feedsDirStatus))")
+                for f in feedReports {
+                    print("    \(f["file"]!): \(f["status"]!)")
+                }
+                if !warnings.isEmpty {
+                    print("  Warnings:")
+                    for w in warnings { print("    [WARN] \(w)") }
+                }
+                if !errors.isEmpty {
+                    print("  Errors:")
+                    for e in errors { print("    [ERR]  \(e)") }
+                }
+                print(ok ? "Result: OK" : "Result: FAILED (\(errors.count) error(s))")
+            }
+            exit(ok ? 0 : 1)
         } else if command == "simulate" {
             guard let target = options.first, !target.hasPrefix("--") else {
                 throw PackValidationError("Expected simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]")

@@ -96,6 +96,7 @@ pause_on_low_power = true
 hide_in_screen_capture = false
 quiet_mode = true
 peek_hotkey = ctrl+opt+u
+menubar_format = off
 ai_quotas_display = used
 theme = terminal
 # Appearance-adaptive or per-display themes:
@@ -111,6 +112,10 @@ display.external = workstation:full
 Set `quiet_mode = false` (or toggle **Settings -> Calm Mode (Dim Nominal Panels)**) to render nominal panels at full theme contrast. Underlay bypasses Calm Mode automatically when macOS Increase Contrast is enabled.
 
 Set `peek_hotkey = off` to disable the global Peek shortcut, or bind any modifier combination such as `opt+shift+space` or `cmd+shift+u`. Underlay uses Carbon `RegisterEventHotKey` for this shortcut and requires no Accessibility or Input Monitoring permissions.
+
+Set `menubar_format` (or pick a preset under **Settings -> Menu Bar Telemetry**) to show fixed-width monospaced telemetry next to the menu-bar icon while active (for example `menubar_format = CPU {cpu.total:pct0} MEM {memory.usedFraction:pct0}`). Every value renders at a fixed character width so adjacent menu-bar icons never shift between active ticks, and the text clears to icon-only while Underlay is paused.
+
+Run `underlay-cli calibrate` for a one-shot local check of your active display raster budgets, theme WCAG contrast, feed directory permissions, and recommended polling intervals. Toggle **Settings -> Launch at Login** when running from `Underlay.app` (uses native `SMAppService.mainApp` with zero TCC prompts or background helpers).
 
 Set `ai_quotas_display = remaining` (or toggle **Settings -> Show AI Quotas as Remaining (% Left)** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
 

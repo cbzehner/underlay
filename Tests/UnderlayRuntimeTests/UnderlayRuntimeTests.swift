@@ -2966,4 +2966,72 @@ import Testing
             Issue.record("Expected region specifying both areas and cells to fail")
         }
     }
+
+    @Test func menuBarFormatFixedWidthZeroJitterAndConfigRoundTrip() throws {
+        // 1. All presets parse cleanly and compute deterministic fixed width.
+        for preset in MenuBarFormatSpec.presets {
+            let spec = try #require(MenuBarFormatSpec.parse(preset.template))
+            #expect(spec.rawTemplate == preset.template)
+            #expect(spec.fixedCharacterCount > 0)
+        }
+
+        // 2. Rejects off/none/empty, literal-only, `#` comment char, control chars, unknown metrics, and >6 placeholders.
+        #expect(MenuBarFormatSpec.parse("off") == nil)
+        #expect(MenuBarFormatSpec.parse("none") == nil)
+        #expect(MenuBarFormatSpec.parse("") == nil)
+        #expect(MenuBarFormatSpec.parse("CPU ONLY") == nil)
+        #expect(MenuBarFormatSpec.parse("CPU #{cpu.total:pct0}") == nil)
+        #expect(MenuBarFormatSpec.parse("CPU {cpu.total:pct0}\nNEXT") == nil)
+        #expect(MenuBarFormatSpec.parse("{does.not.exist:pct0}") == nil)
+        #expect(MenuBarFormatSpec.parse("{cpu.total:pct0}{cpu.total:pct0}{cpu.total:pct0}{cpu.total:pct0}{cpu.total:pct0}{cpu.total:pct0}{cpu.total:pct0}") == nil)
+
+        // 3. Fixed-width invariant holds across unavailable, 0%, 7%, 100%, compact counts, and full multi-day uptimes without clipping.
+        let spec = try #require(MenuBarFormatSpec.parse("CPU {cpu.total:pct0} · {power.systemWatts:watts} · {proc.agentCount:count} · {host.uptimeSec:uptime}"))
+        #expect(spec.requiredGroups.contains(.coreFast))
+        #expect(spec.requiredGroups.contains(.power))
+        #expect(spec.requiredGroups.contains(.codingAgents))
+        #expect(spec.sampleWidthString().count == spec.fixedCharacterCount)
+
+        let renderedUnavailable = spec.renderFixedWidth { _ in .unavailable }
+        let renderedLow = spec.renderFixedWidth { m in
+            switch m {
+            case .cpuTotal: return .number(0.04)
+            case .powerSystemWatts: return .number(6.2)
+            case .procAgentCount: return .number(1)
+            case .hostUptimeSec: return .number(0)
+            default: return .unavailable
+            }
+        }
+        let renderedHigh = spec.renderFixedWidth { m in
+            switch m {
+            case .cpuTotal: return .number(1.0)
+            case .powerSystemWatts: return .number(142.8)
+            case .procAgentCount: return .number(99999)
+            case .hostUptimeSec: return .number(14 * 86400 + 18 * 3600 + 12 * 60)
+            default: return .unavailable
+            }
+        }
+        #expect(renderedUnavailable.count == spec.fixedCharacterCount)
+        #expect(renderedLow.count == spec.fixedCharacterCount)
+        #expect(renderedHigh.count == spec.fixedCharacterCount)
+        #expect(!renderedLow.contains("~"))
+        #expect(!renderedHigh.contains("~"))
+        #expect(renderedLow.contains("  4%"))
+        #expect(renderedLow.contains("0d 0h 0m"))
+        #expect(renderedHigh.contains("100%"))
+        #expect(renderedHigh.contains("142.8W"))
+        #expect(renderedHigh.contains("100K"))
+        #expect(renderedHigh.contains("14d 18h 12m"))
+
+        // 4. Config parsing preserves template case and round-trips cleanly.
+        let parsed = UnderlayConfig.parse("""
+            theme = terminal
+            menubar_format = CPU {cpu.total:pct0} MEM {memory.usedFraction:pct0}
+            """)
+        #expect(parsed.menubarFormat?.rawTemplate == "CPU {cpu.total:pct0} MEM {memory.usedFraction:pct0}")
+        #expect(UnderlayConfig.parse(parsed.serialize()) == parsed)
+
+        let parsedOff = UnderlayConfig.parse("menubar_format = off\n")
+        #expect(parsedOff.menubarFormat == nil)
+    }
 }
