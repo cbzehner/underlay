@@ -672,6 +672,12 @@ final class DisplaySurfaceController {
         try png.write(to: url, options: .atomic)
     }
 
+    func advanceRules(for frame: RenderFrame) {
+        _ = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) {
+            frame.resolveMetric($0)
+        }
+    }
+
     func render(frame: RenderFrame, force: Bool = false) -> Double? {
         guard !plan.panels.isEmpty else { return nil }
         let evaluated = evaluator.evaluate(rules: pack.rules, sampleMonotonicNs: frame.snapshot.monotonicNs) { frame.resolveMetric($0) }

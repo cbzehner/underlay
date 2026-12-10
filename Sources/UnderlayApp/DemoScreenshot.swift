@@ -9,6 +9,7 @@ enum DemoScreenshot {
         themeID: PackThemeID,
         mode: PackMode,
         aiQuotasDisplay: AIQuotasDisplayMode,
+        replayTraceURL: URL? = nil,
         to outputURL: URL
     ) throws {
         guard let source = BuiltInPacks.source(id: packID) else {
@@ -21,19 +22,60 @@ enum DemoScreenshot {
         }
         let size = PackSize(width: 1440, height: 900)
         let visRect = PackRect(x: 0, y: 0, width: 1440, height: 900)
+        var hiddenPanels = Set<String>()
+        let snapshots: [TelemetrySnapshot]?
+        if let replayTraceURL {
+            let loaded = try TelemetryTraceCodec.loadNDJSON(from: replayTraceURL)
+            // Resolve final collapsible panels across the trace without retaining all frames.
+            let probePlan = try PackCompiler.resolveLayout(
+                pack: pack, mode: mode,
+                displaySize: size, visibleRect: visRect, backingScale: 2.0
+            )
+            var probeReplayer = TelemetryTraceReplayer(historyCapacity: 256)
+            for snap in loaded {
+                let frame = probeReplayer.ingest(snap, aiQuotasDisplay: aiQuotasDisplay)
+                hiddenPanels = frame.hiddenPanels(
+                    for: pack,
+                    among: probePlan.collapsiblePanelIDs,
+                    preserving: hiddenPanels
+                )
+            }
+            snapshots = loaded
+        } else {
+            snapshots = nil
+        }
+
         let plan = try PackCompiler.resolveLayout(
             pack: pack, mode: mode,
-            displaySize: size, visibleRect: visRect, backingScale: 2.0
+            displaySize: size, visibleRect: visRect, backingScale: 2.0,
+            hiddenPanels: hiddenPanels
         )
         guard let ctrl = DisplaySurfaceController(
             screen: screen, pack: pack, mode: mode,
-            hideInScreenCapture: false, plan: plan, hiddenPanels: []
+            hideInScreenCapture: false, plan: plan, hiddenPanels: hiddenPanels
         ) else {
             throw NSError(domain: "UnderlayScreenshot", code: 10)
         }
         ctrl.window.orderOut(nil)
-        let frame = makeSyntheticFrame(aiQuotasDisplay: aiQuotasDisplay)
-        _ = ctrl.render(frame: frame, force: true)
+        if let snapshots {
+            var replayer = TelemetryTraceReplayer(historyCapacity: 256)
+            var finalFrame: RenderFrame?
+            for (idx, snap) in snapshots.enumerated() {
+                let frame = replayer.ingest(snap, aiQuotasDisplay: aiQuotasDisplay)
+                if idx + 1 < snapshots.count {
+                    ctrl.advanceRules(for: frame)
+                } else {
+                    finalFrame = frame
+                }
+            }
+            guard let finalFrame else {
+                throw TelemetryTraceError("Trace contains no frames")
+            }
+            _ = ctrl.render(frame: finalFrame, force: true)
+        } else {
+            let frame = makeSyntheticFrame(aiQuotasDisplay: aiQuotasDisplay)
+            _ = ctrl.render(frame: frame, force: true)
+        }
         try ctrl.exportPNG(to: outputURL)
         ctrl.teardown()
     }

@@ -1779,4 +1779,111 @@ import Testing
             #expect(boxedPanel.chromeLayout.contentInsets == PackInsets(uniform: 12))
         }
     }
+
+    @Test func telemetryTraceCodecAndDeterministicReplay() throws {
+        func makeSnap(
+            ns: UInt64, cpuBusy: Double, memPressure: MemoryPressureLevel,
+            powerUpdatedNs: UInt64, watts: Double,
+            rttMs: Double, rttGenAt: Double,
+            sentinelFlag: ProcessFlag?,
+            aiBurn: AIQuotaBurnState?
+        ) -> TelemetrySnapshot {
+            let cpu = CPUSnapshot(totalBusy: cpuBusy, user: cpuBusy * 0.75, system: cpuBusy * 0.25, idle: max(0, 1 - cpuBusy), perCoreBusy: [cpuBusy, cpuBusy * 0.5], perfLevels: [])
+            let giB: UInt64 = 1_073_741_824
+            let mem = MemorySnapshot(pressure: memPressure, totalBytes: 32 * giB, usedBytes: 16 * giB, appBytes: 10 * giB, wiredBytes: 4 * giB, compressedBytes: 2 * giB, cachedFilesBytes: 4 * giB, swapUsedBytes: 0, swapTotalBytes: 0, pageSize: 16_384, usedFraction: 0.5)
+            let net = NetworkSnapshot(interfaceName: "en0", rxBytesPerSec: 25_000, txBytesPerSec: 8_000, isBaseline: false)
+            let quant = QuantizedTelemetry(cpuPercent: Int((cpuBusy * 100).rounded()), memoryPercent: 50, memoryPressure: memPressure, networkInterface: "en0", rxKBPerSec: 24, txKBPerSec: 8)
+            let power = PowerSnapshot(
+                source: .battery, hasBattery: true, isCharging: false, isCharged: false, isLowPowerMode: false,
+                batteryFraction: 0.80, batteryWatts: -watts, systemWatts: watts, thermalLevel: .nominal,
+                sleepAssertions: [], totalSleepAssertionCount: 0, assertionsAvailable: true,
+                status: DomainStatus(freshness: .live, updatedMonotonicNs: powerUpdatedNs)
+            )
+            let route = NetworkRouteSnapshot(
+                linkState: .online, interfaceName: "en0", hardwareKind: "Wi-Fi",
+                tunnelMode: .direct, rttMs: rttMs, rttTarget: "1.1.1.1",
+                rttFreshness: .live, rttGeneratedAtUnixSeconds: rttGenAt,
+                status: DomainStatus(freshness: .live, updatedMonotonicNs: ns)
+            )
+            let runaways: [ProcessRow] = sentinelFlag.map { flag in
+                [ProcessRow(key: ProcessKey(pid: 900, startAbstime: 1), name: "worker", cpuPercent: flag == .highCpu ? 240 : 12, footprintBytes: 256 * 1_048_576, flag: flag, pkgWakeupsPerSec: flag == .wakeups ? 600 : 10)]
+            } ?? []
+            let procs = ProcessSnapshot(
+                topCpu: runaways, topMem: runaways, deniedCount: 0, otherCpuPercent: nil, isBaseline: false,
+                runaways: runaways, topWakeups: runaways, totalPkgWakeupsPerSec: 600,
+                observedCount: 1, status: DomainStatus(freshness: .live, updatedMonotonicNs: ns)
+            )
+            let ai: AIQuotaSnapshot
+            if let burn = aiBurn {
+                ai = AIQuotaSnapshot(
+                    providers: [AIQuotaProviderRow(id: "claude", name: "Claude", window: "5h", usedFraction: burn == .critical ? 1.0 : 0.2, elapsedFraction: 0.3, paceDelta: 0.2, paceLevel: burn == .critical ? .critical : .cool, resetInSeconds: 3600, status: burn == .critical ? .exhausted : .ok)],
+                    burnState: burn, maxUsedFraction: burn == .critical ? 1.0 : 0.2,
+                    status: DomainStatus(freshness: .live, updatedMonotonicNs: ns)
+                )
+            } else {
+                ai = AIQuotaSnapshot(providers: [], burnState: .unavailable, status: DomainStatus(freshness: .unavailable, updatedMonotonicNs: ns))
+            }
+            return TelemetrySnapshot(monotonicNs: ns, wallUnixSeconds: 1_765_000_000 + Double(ns) / 1e9, cpu: cpu, memory: mem, network: net, quantized: quant, processes: procs, power: power, aiQuotas: ai, networkRoute: route)
+        }
+
+        // Frame 0: nominal CPU, sentinel=wakeups ($warn), aiQuotas=critical (hazard), rttGenAt=100
+        // Frame 1: CPU spike > 80%, sentinel escalates wakeups->runaway ($crit, same chrome!), same cached power+RTT gen, aiQuotas still critical
+        // Frame 2: CPU recovers, sentinel clears, new power+RTT gen, aiQuotas collapses to unavailable (must emit EXIT!)
+        let snaps = [
+            makeSnap(ns: 1_000_000_000, cpuBusy: 0.20, memPressure: .normal, powerUpdatedNs: 1_000_000_000, watts: 12.0, rttMs: 14.0, rttGenAt: 100.0, sentinelFlag: .wakeups, aiBurn: .critical),
+            makeSnap(ns: 2_000_000_000, cpuBusy: 0.92, memPressure: .normal, powerUpdatedNs: 1_000_000_000, watts: 12.0, rttMs: 14.0, rttGenAt: 100.0, sentinelFlag: .highCpu, aiBurn: .critical),
+            makeSnap(ns: 3_000_000_000, cpuBusy: 0.35, memPressure: .normal, powerUpdatedNs: 3_000_000_000, watts: 18.5, rttMs: 21.5, rttGenAt: 160.0, sentinelFlag: nil, aiBurn: nil),
+        ]
+
+        // NDJSON round-trip for both LF and CRLF line endings with blank lines
+        let encoded = try TelemetryTraceCodec.encodeNDJSON(snaps)
+        let lfWithBlanks = Data(("\n" + String(decoding: encoded, as: UTF8.self) + "\n\n").utf8)
+        let decodedLF = try TelemetryTraceCodec.decodeNDJSON(lfWithBlanks)
+        #expect(decodedLF == snaps)
+        let crlfData = Data(String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "\n", with: "\r\n").utf8)
+        let decodedCRLF = try TelemetryTraceCodec.decodeNDJSON(crlfData)
+        #expect(decodedCRLF == snaps)
+
+        // Reject unsupported schemaVersion and empty trace
+        #expect(throws: TelemetryTraceError.self) {
+            _ = try TelemetryTraceCodec.decodeLine(#"{"schemaVersion":99,"snapshot":{}}"#, lineNumber: 4)
+        }
+        #expect(throws: TelemetryTraceError.self) {
+            _ = try TelemetryTraceCodec.decodeNDJSON(Data("   \r\n\n".utf8))
+        }
+
+        // History deduplication on cached power timestamp AND RTT feed generation timestamp
+        let frames = TelemetryTraceReplayer.replayFrames(decodedLF)
+        #expect(frames.count == 3)
+        #expect(frames[2].cpuHistory == [0.20, 0.92, 0.35])
+        #expect(frames[2].powerSystemWattsHistory == [12.0, 18.5])
+        #expect(frames[2].netRttHistory == [14.0, 21.5])
+
+        // Deterministic evaluation against Workstation detects CPU rule enter/exit, multi-tier sentinel escalation, and collapsed aiQuotas EXIT
+        let pack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "workstation")!.json5.utf8)).get()
+        let fixture = PackCompiler.standardDisplayFixtures[0]
+        let eval1 = try TelemetryTraceReplayer.evaluate(
+            snapshots: decodedLF, pack: pack, mode: .full,
+            displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale
+        )
+        let eval2 = try TelemetryTraceReplayer.evaluate(
+            snapshots: decodedLF, pack: pack, mode: .full,
+            displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale
+        )
+        #expect(eval1.frameCount == 3)
+        #expect(eval1.frameTimesUs.count == 3)
+        #expect(eval1.ruleActivations == eval2.ruleActivations)
+        #expect(eval1.ruleTransitions == eval2.ruleTransitions)
+        #expect(eval1.collapseTransitions == 1)
+        #expect(eval1.ruleActivations["cpu"] == 1)
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "cpu" && $0.frameIndex == 1 && $0.entered })
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "cpu" && $0.frameIndex == 2 && !$0.entered })
+        // Multi-tier sentinel escalation (wakeups -> runaway changes border/accent with same chrome) emits transitions at frame 0, 1, and exit at 2
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "sentinel" && $0.frameIndex == 0 && $0.entered })
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "sentinel" && $0.frameIndex == 1 && $0.entered })
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "sentinel" && $0.frameIndex == 2 && !$0.entered })
+        // Collapsing rule-active aiQuotas panel on frame 2 emits EXIT
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "aiQuotas" && $0.frameIndex == 0 && $0.entered })
+        #expect(eval1.ruleTransitions.contains { $0.panelID == "aiQuotas" && $0.frameIndex == 2 && !$0.entered })
+    }
 }

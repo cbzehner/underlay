@@ -132,6 +132,7 @@ public struct NetworkRouteSnapshot: Equatable, Codable, Sendable {
     public var lossFraction: Double?
     public var rttTarget: String?
     public var rttFreshness: SampleFreshness
+    public var rttGeneratedAtUnixSeconds: Double?
     public var status: DomainStatus
 
     public init(
@@ -158,6 +159,7 @@ public struct NetworkRouteSnapshot: Equatable, Codable, Sendable {
         lossFraction: Double? = nil,
         rttTarget: String? = nil,
         rttFreshness: SampleFreshness = .unavailable,
+        rttGeneratedAtUnixSeconds: Double? = nil,
         status: DomainStatus = DomainStatus(freshness: .unavailable)
     ) {
         self.linkState = linkState; self.interfaceName = interfaceName; self.hardwareKind = hardwareKind
@@ -168,7 +170,8 @@ public struct NetworkRouteSnapshot: Equatable, Codable, Sendable {
         self.errorsPerSec = errorsPerSec; self.isErrorBaseline = isErrorBaseline
         self.sessionRxBytes = sessionRxBytes; self.sessionTxBytes = sessionTxBytes
         self.rttMs = rttMs; self.jitterMs = jitterMs; self.lossFraction = lossFraction
-        self.rttTarget = rttTarget; self.rttFreshness = rttFreshness; self.status = status
+        self.rttTarget = rttTarget; self.rttFreshness = rttFreshness
+        self.rttGeneratedAtUnixSeconds = rttGeneratedAtUnixSeconds; self.status = status
     }
 }
 

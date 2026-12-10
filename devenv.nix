@@ -24,8 +24,12 @@
           /usr/bin/swift test
       fi
 
+      bin_dir="$(env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift build --show-bin-path)"
+      python3 scripts/audit_bundle.py "$bin_dir/Underlay" "$bin_dir/underlay-cli"
+
       tmp_bin="$(mktemp -t underlay-spike.XXXXXX)"
-      trap 'rm -f "$tmp_bin"' EXIT
+      tmp_peek="$(mktemp -t underlay-peek-spike.XXXXXX)"
+      trap 'rm -f "$tmp_bin" "$tmp_peek"' EXIT
       env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET \
         /usr/bin/swiftc -O -swift-version 5 \
         -framework AppKit \
@@ -37,6 +41,16 @@
         -framework QuartzCore \
         spike/DesktopSpike.swift -o "$tmp_bin"
       "$tmp_bin" --mode shell --interval-ms 1000 --duration-s 1 --json >/dev/null
+
+      env -u SDKROOT -u DEVELOPER_DIR -u MACOSX_DEPLOYMENT_TARGET \
+        /usr/bin/swiftc -O -swift-version 5 \
+        -framework AppKit \
+        -framework Carbon \
+        -framework CoreGraphics \
+        -framework QuartzCore \
+        spike/PeekSpike.swift -o "$tmp_peek"
+      python3 scripts/audit_bundle.py "$tmp_peek"
+      "$tmp_peek" --mode bounded --cycles 1 --json >/dev/null
     fi
   '';
 }

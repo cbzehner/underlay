@@ -422,10 +422,14 @@ public final class TelemetryEngine {
                     lossFraction: rtt.lossFraction,
                     rttFreshness: rtt.freshness
                 )
+                var rttGeneratedAt: Double? = nil
+                if case .loaded(let feed) = rawRoute.rttFeed {
+                    rttGeneratedAt = feed.generatedAtUnixSeconds
+                }
                 if linkState != .offline, rtt.freshness == .live, let ms = rtt.rttMs,
-                   case .loaded(let feed) = rawRoute.rttFeed {
-                    if lastRttGeneratedAt != feed.generatedAtUnixSeconds {
-                        lastRttGeneratedAt = feed.generatedAtUnixSeconds
+                   let genAt = rttGeneratedAt {
+                    if lastRttGeneratedAt != genAt {
+                        lastRttGeneratedAt = genAt
                         netRttHistory.append(ms)
                     }
                 }
@@ -458,6 +462,7 @@ public final class TelemetryEngine {
                     lossFraction: rtt.lossFraction,
                     rttTarget: rtt.target,
                     rttFreshness: rtt.freshness,
+                    rttGeneratedAtUnixSeconds: rttGeneratedAt,
                     status: DomainStatus(freshness: .live, updatedMonotonicNs: monotonicNs)
                 )
             } else {

@@ -10,6 +10,9 @@ Usage: underlay-cli [--once | --watch | --bench] [--interval-ms N] [--count N] [
        underlay-cli list-themes [--json]
        underlay-cli validate-pack <path|builtin:id> [--theme ID] [--all-aspects] [--json]
        underlay-cli simulate <path|builtin:id> [metric=value ...] [--mode full|compact] [--theme ID]
+       underlay-cli record <path|-> [--interval-ms N] [--count N] [--duration-s N]
+       underlay-cli replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--json]
+       underlay-cli bench [--trace <trace.ndjson>] [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--iterations N] [--json]
   --once       Sample twice and print a summary (default; interval 500 ms)
   --watch      Print each sample (default interval 2000 ms; count 0 runs forever)
   --bench      Measure synchronous sampling (default 1000 iterations)
@@ -37,10 +40,251 @@ func groupName(_ group: MetricGroup) -> String {
     return names.isEmpty ? "coreFast" : names.joined(separator: ",")
 }
 let commandArgs = Array(CommandLine.arguments.dropFirst())
-if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "validate-pack", "simulate"].contains(command) {
+if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "validate-pack", "simulate", "record", "replay", "bench"].contains(command) {
     let options = Array(commandArgs.dropFirst()), asJSON = options.contains("--json")
     do {
-        if command == "metrics" {
+        if command == "record" {
+            guard let target = options.first, !target.hasPrefix("--") || target == "-" else {
+                throw PackValidationError("Expected record <path|-> [--interval-ms N] [--count N] [--duration-s N]")
+            }
+            var recIntervalMs: UInt64 = 1000
+            var recCount: Int? = nil
+            var recDurationSec: Double? = nil
+            var i = 1
+            while i < options.count {
+                let tok = options[i]; i += 1
+                guard i < options.count else { throw PackValidationError("Missing value for \(tok)") }
+                let val = options[i]; i += 1
+                switch tok {
+                case "--interval-ms":
+                    guard let n = Int(val), n >= 100, n <= Int(UInt32.max / 1000) else { throw PackValidationError("Invalid --interval-ms (100..\(UInt32.max / 1000))") }
+                    recIntervalMs = UInt64(n)
+                case "--count":
+                    guard let n = Int(val), n > 0, n <= TelemetryTraceCodec.maxRecordCount else { throw PackValidationError("Invalid --count (1..\(TelemetryTraceCodec.maxRecordCount))") }
+                    recCount = n
+                case "--duration-s":
+                    guard let d = Double(val), d.isFinite, d > 0, d <= 86_400 else {
+                        throw PackValidationError("Invalid --duration-s (0..86400)")
+                    }
+                    recDurationSec = d
+                default:
+                    throw PackValidationError("Unknown record option '\(tok)'")
+                }
+            }
+            let effectiveCount = recCount ?? (recDurationSec == nil ? 10 : TelemetryTraceCodec.maxRecordCount)
+            let feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+            let tb = DarwinProcessProbe.timebase()
+            let gap = max(60.0, Double(recIntervalMs) / 1000.0 * 2.5)
+            let procSampler = ProcessSampler(probe: DarwinProcessProbe(), timebaseNumer: tb.numer, timebaseDenom: tb.denom, maxSampleGapSeconds: gap, topLimit: 16)
+            let recEngine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: feedsDir), maxSampleGapSeconds: gap, processSampler: procSampler)
+            let recCaps: SampleCapabilities = [.coreFast, .perCore, .network, .processes, .power, .storage, .aiQuotas, .networkRoute, .codingAgents, .devPulse, .devPorts, .egressAtlas]
+            let recFullCaps: SampleCapabilities = recCaps.union([.storagePurgeable])
+
+            // Warm baseline so recorded snapshots carry real deltas immediately.
+            _ = recEngine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: recCaps)
+            let startedNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+            let deadlineNs: UInt64? = recDurationSec.map { startedNs &+ UInt64(($0 * 1e9).rounded()) }
+            var recorded: [TelemetrySnapshot] = []
+            recorded.reserveCapacity(min(effectiveCount, 1024))
+            var lastPurgeNs: UInt64 = 0
+            for idx in 0..<effectiveCount {
+                let waitMs: UInt64 = (idx == 0) ? min(recIntervalMs, 400) : recIntervalMs
+                let nowBeforeSleep = DarwinSystemProbe.monotonicContinuousNanoseconds()
+                if let deadline = deadlineNs {
+                    if idx > 0 {
+                        if nowBeforeSleep >= deadline { break }
+                        let remainingNs = deadline - nowBeforeSleep
+                        if waitMs &* 1_000_000 > remainingNs { break }
+                    } else if nowBeforeSleep < deadline {
+                        let remainingMs = (deadline - nowBeforeSleep) / 1_000_000
+                        let cappedWaitMs = min(waitMs, remainingMs)
+                        if cappedWaitMs > 0 { usleep(useconds_t(cappedWaitMs * 1000)) }
+                    }
+                } else {
+                    usleep(useconds_t(waitMs * 1000))
+                }
+                if deadlineNs != nil && idx > 0 {
+                    usleep(useconds_t(waitMs * 1000))
+                }
+                let t = DarwinSystemProbe.monotonicContinuousNanoseconds()
+                let needPurge = (lastPurgeNs == 0 || (t > lastPurgeNs && t - lastPurgeNs >= 30_000_000_000))
+                if needPurge { lastPurgeNs = t }
+                let snap = recEngine.sample(at: t, wallUnixSeconds: Date().timeIntervalSince1970, capabilities: needPurge ? recFullCaps : recCaps)
+                if target == "-" {
+                    print(try TelemetryTraceCodec.encodeLine(snap))
+                    fflush(stdout)
+                } else {
+                    recorded.append(snap)
+                }
+            }
+            if target != "-" {
+                let outURL = URL(fileURLWithPath: (target as NSString).expandingTildeInPath)
+                let dir = outURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let tmpURL = dir.appendingPathComponent(".underlay-trace-\(UUID().uuidString).tmp")
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                let data = try TelemetryTraceCodec.encodeNDJSON(recorded)
+                try data.write(to: tmpURL, options: .withoutOverwriting)
+                guard rename(tmpURL.path, outURL.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                fputs("Recorded \(recorded.count) samples to \(outURL.path)\n", stderr)
+            }
+        } else if command == "replay" {
+            guard let tracePath = options.first, !tracePath.hasPrefix("--") else {
+                throw PackValidationError("Expected replay <trace.ndjson> [--pack <path|builtin:id>] [--theme ID] [--mode full|compact] [--json]")
+            }
+            var packTarget = "builtin:\(BuiltInPacks.defaultID)"
+            var theme: PackTheme? = nil
+            var replayMode = PackMode.full
+            var i = 1
+            while i < options.count {
+                let tok = options[i]; i += 1
+                if tok == "--json" { continue }
+                guard i < options.count else { throw PackValidationError("Missing value for \(tok)") }
+                let val = options[i]; i += 1
+                switch tok {
+                case "--pack": packTarget = val
+                case "--theme":
+                    guard let tid = PackThemeID.parse(val) else { throw PackValidationError("Invalid --theme '\(val)'") }
+                    theme = PackTheme.theme(for: tid)
+                case "--mode":
+                    guard let m = PackMode(rawValue: val.lowercased()) else { throw PackValidationError("Invalid --mode '\(val)'") }
+                    replayMode = m
+                default:
+                    throw PackValidationError("Unknown replay option '\(tok)'")
+                }
+            }
+            let traceURL = URL(fileURLWithPath: (tracePath as NSString).expandingTildeInPath)
+            let snapshots = try TelemetryTraceCodec.loadNDJSON(from: traceURL)
+            let pack = try PackCompiler.compileTarget(packTarget, theme: theme)
+            let fixture = PackCompiler.standardDisplayFixtures[0]
+            let result = try TelemetryTraceReplayer.evaluate(
+                snapshots: snapshots,
+                pack: pack,
+                mode: replayMode,
+                displaySize: fixture.size,
+                visibleRect: fixture.visibleRect,
+                backingScale: fixture.backingScale
+            )
+            if asJSON {
+                let transitions: [[String: Any]] = result.ruleTransitions.map {
+                    ["frameIndex": $0.frameIndex, "monotonicNs": $0.monotonicNs, "panel": $0.panelID, "chrome": $0.chrome.rawValue, "entered": $0.entered]
+                }
+                try printJSON([
+                    "pack": pack.id,
+                    "mode": replayMode.rawValue,
+                    "theme": (theme ?? PackTheme.default).id.rawValue,
+                    "frameCount": result.frameCount,
+                    "ruleActivations": result.ruleActivations,
+                    "ruleTransitions": transitions,
+                    "collapseTransitions": result.collapseTransitions,
+                    "projectedTableRows": result.projectedTableRows,
+                    "renderedTexts": result.renderedTexts,
+                    "avgEvalUs": result.avgEvalUs,
+                    "p95EvalUs": result.p95EvalUs,
+                ])
+            } else {
+                print(String(format: "Replay %@ [%@/%@] frames=%d transitions=%d collapses=%d rows=%d avg=%.1fµs p95=%.1fµs",
+                             pack.id, (theme ?? PackTheme.default).id.rawValue, replayMode.rawValue,
+                             result.frameCount, result.ruleTransitions.count, result.collapseTransitions,
+                             result.projectedTableRows, result.avgEvalUs, result.p95EvalUs))
+                for t in result.ruleTransitions {
+                    let verb = t.entered ? "ENTER" : "EXIT"
+                    print("  #\(t.frameIndex) \(verb) panel=\(t.panelID) chrome=\(t.chrome.rawValue)")
+                }
+            }
+        } else if command == "bench" {
+            var tracePath: String? = nil
+            var packTarget = "builtin:\(BuiltInPacks.defaultID)"
+            var theme: PackTheme? = nil
+            var benchMode = PackMode.full
+            var benchIters: Int? = nil
+            var i = 0
+            while i < options.count {
+                let tok = options[i]; i += 1
+                if tok == "--json" { continue }
+                guard i < options.count else { throw PackValidationError("Missing value for \(tok)") }
+                let val = options[i]; i += 1
+                switch tok {
+                case "--trace": tracePath = val
+                case "--pack": packTarget = val
+                case "--theme":
+                    guard let tid = PackThemeID.parse(val) else { throw PackValidationError("Invalid --theme '\(val)'") }
+                    theme = PackTheme.theme(for: tid)
+                case "--mode":
+                    guard let m = PackMode(rawValue: val.lowercased()) else { throw PackValidationError("Invalid --mode '\(val)'") }
+                    benchMode = m
+                case "--iterations":
+                    guard let n = Int(val), n > 0 else { throw PackValidationError("Invalid --iterations") }
+                    benchIters = n
+                default:
+                    throw PackValidationError("Unknown bench option '\(tok)'")
+                }
+            }
+            if let tracePath {
+                let iters = benchIters ?? 50
+                let traceURL = URL(fileURLWithPath: (tracePath as NSString).expandingTildeInPath)
+                let snapshots = try TelemetryTraceCodec.loadNDJSON(from: traceURL)
+                let pack = try PackCompiler.compileTarget(packTarget, theme: theme)
+                let fixture = PackCompiler.standardDisplayFixtures[0]
+                var allFrameTimesUs: [Double] = []
+                allFrameTimesUs.reserveCapacity(snapshots.count * iters)
+                for _ in 0..<iters {
+                    let result = try TelemetryTraceReplayer.evaluate(
+                        snapshots: snapshots,
+                        pack: pack,
+                        mode: benchMode,
+                        displaySize: fixture.size,
+                        visibleRect: fixture.visibleRect,
+                        backingScale: fixture.backingScale
+                    )
+                    allFrameTimesUs.append(contentsOf: result.frameTimesUs)
+                }
+                allFrameTimesUs.sort()
+                let totalFrames = allFrameTimesUs.count
+                let avgFrameUs = allFrameTimesUs.isEmpty ? 0 : allFrameTimesUs.reduce(0, +) / Double(totalFrames)
+                let p95FrameUs = allFrameTimesUs.isEmpty ? 0 : allFrameTimesUs[min(totalFrames - 1, Int(ceil(Double(totalFrames) * 0.95)) - 1)]
+                if asJSON {
+                    try printJSON([
+                        "kind": "trace-replay",
+                        "pack": pack.id,
+                        "theme": (theme ?? PackTheme.default).id.rawValue,
+                        "mode": benchMode.rawValue,
+                        "framesPerIteration": snapshots.count,
+                        "iterations": iters,
+                        "totalFrames": totalFrames,
+                        "avgFrameUs": avgFrameUs,
+                        "p95FrameUs": p95FrameUs,
+                    ])
+                } else {
+                    print(String(format: "trace-bench %@ [%@/%@] avg %.2f µs/frame  p95 %.2f µs/frame (%d frames x %d iters)",
+                                 pack.id, (theme ?? PackTheme.default).id.rawValue, benchMode.rawValue,
+                                 avgFrameUs, p95FrameUs, snapshots.count, iters))
+                }
+            } else {
+                let iters = benchIters ?? 1000
+                let feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: UnderlayConfig.defaultConfigURL())
+                let benchEngine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: feedsDir))
+                let fastCaps: SampleCapabilities = [.coreFast, .perCore, .network, .power, .storage, .networkRoute]
+                var durations: [Double] = []
+                durations.reserveCapacity(iters)
+                for _ in 0..<iters {
+                    let start = DarwinSystemProbe.monotonicContinuousNanoseconds()
+                    _ = benchEngine.sample(at: start, capabilities: fastCaps)
+                    let end = DarwinSystemProbe.monotonicContinuousNanoseconds()
+                    durations.append(Double(end &- start) / 1000.0)
+                }
+                durations.sort()
+                let avg = durations.reduce(0, +) / Double(iters)
+                let p95 = durations[min(durations.count - 1, Int(ceil(Double(iters) * 0.95)) - 1)]
+                if asJSON {
+                    try printJSON(["kind": "live-sample", "iterations": iters, "avgUs": avg, "p95Us": p95])
+                } else {
+                    print(String(format: "avg %.2f µs  p95 %.2f µs (%d samples)", avg, p95, iters))
+                }
+            }
+        } else if command == "metrics" {
             guard options.allSatisfy({ $0 == "--json" }) else { throw PackValidationError("Invalid metrics arguments") }
             let entries = MetricID.allCases.map { ["id": $0.rawValue, "kind": $0.kind.rawValue, "group": groupName($0.group), "summary": $0.summary] }
             if asJSON { try printJSON(entries) } else { for entry in entries { print("\(entry["id"]!)\t\(entry["kind"]!)\t\(entry["group"]!)\t\(entry["summary"]!)") } }

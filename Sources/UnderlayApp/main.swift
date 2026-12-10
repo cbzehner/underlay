@@ -23,6 +23,7 @@ if CommandLine.arguments.contains("--help") {
                 themeID: targetTheme,
                 mode: targetMode,
                 aiQuotasDisplay: loaded.aiQuotasDisplay,
+                replayTraceURL: options.replayTracePath.map { URL(fileURLWithPath: $0) },
                 to: URL(fileURLWithPath: outPath)
             )
             exit(0)

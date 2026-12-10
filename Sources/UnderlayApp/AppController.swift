@@ -10,10 +10,11 @@ struct CLIOptions {
     var assignmentOverride: DisplayAssignment?
     var themeOverride: PackThemeID?
     var demoScreenshotPath: String?
+    var replayTracePath: String?
     var duration: Double?
     var json = false
     static let help = """
-    Usage: Underlay [--config PATH] [--pack ID] [--theme ID] [--mode full|compact] [--layout off|horizon|canvas] [--duration-s SECONDS] [--demo-screenshot PATH] [--json] [--help]
+    Usage: Underlay [--config PATH] [--pack ID] [--theme ID] [--mode full|compact] [--layout off|horizon|canvas] [--replay TRACE] [--duration-s SECONDS] [--demo-screenshot PATH] [--json] [--help]
     """
     init(arguments: [String]) {
         var packID: String?
@@ -23,7 +24,7 @@ struct CLIOptions {
             let argument = arguments[index]
             switch argument {
             case "--json": json = true
-            case "--config", "--layout", "--pack", "--theme", "--mode", "--duration-s", "--demo-screenshot":
+            case "--config", "--layout", "--pack", "--theme", "--mode", "--duration-s", "--demo-screenshot", "--replay":
                 guard index + 1 < arguments.count else { fputs("Missing value for \(argument)\n", stderr); exit(2) }
                 index += 1
                 let value = arguments[index]
@@ -41,6 +42,8 @@ struct CLIOptions {
                     packMode = parsed
                 case "--demo-screenshot":
                     demoScreenshotPath = (value as NSString).expandingTildeInPath
+                case "--replay":
+                    replayTracePath = (value as NSString).expandingTildeInPath
                 default:
                     guard let parsed = Double(value), parsed.isFinite, parsed >= 0 else { fputs("Invalid duration\n", stderr); exit(2) }
                     duration = parsed
@@ -92,11 +95,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var budgetSkippedDisplays = 0
     private let capLock = NSLock()
     private var _activeCapabilities: SampleCapabilities = [.coreFast, .perCore, .network]
-    // Owned exclusively by `tickQueue` for coalesced CacheDelete purgeable refresh cadence.
+    // Owned exclusively by `tickQueue` for coalesced CacheDelete purgeable refresh cadence and trace replay.
     private var purgeableNextDueNs: UInt64 = 0
     private var lastPurgeableRunNs: UInt64 = 0
     private var lastPurgeableFreeBytes: UInt64?
     private var aiQuotasNextDueNs: UInt64 = 0
+    private var replaySnapshots: [TelemetrySnapshot]?
+    private var replayReplayer = TelemetryTraceReplayer(historyCapacity: 256)
+    private var replayIndex = 0
 
     private func getActiveCapabilities() -> SampleCapabilities {
         capLock.lock(); defer { capLock.unlock() }
@@ -129,6 +135,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let procSampler = ProcessSampler(probe: DarwinProcessProbe(), timebaseNumer: tb.numer, timebaseDenom: tb.denom, maxSampleGapSeconds: gap, topLimit: 16)
         let feedsDir = UnderlayConfig.defaultFeedsDirectoryURL(configURL: options.configURL)
         self.engine = TelemetryEngine(probe: DarwinSystemProbe(feedsDirectory: feedsDir), historyCapacity: 256, maxSampleGapSeconds: gap, processSampler: procSampler)
+        if let tracePath = options.replayTracePath {
+            do {
+                self.replaySnapshots = try TelemetryTraceCodec.loadNDJSON(from: URL(fileURLWithPath: tracePath))
+            } catch {
+                fputs("Trace replay error: \(error.localizedDescription)\n", stderr)
+                exit(2)
+            }
+        }
         super.init()
     }
 
@@ -601,62 +615,69 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func emitSample(runProcNow: Bool, allowPurgeable: Bool = true, gen: Int, onBattery: Bool) {
-        var caps = getActiveCapabilities()
-        if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents); caps.remove(.devPulse); caps.remove(.devPorts); caps.remove(.egressAtlas) }
-        let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
-        var ranPurgeable = false
-        if caps.contains(.storagePurgeable) {
-            if allowPurgeable && caps.contains(.storage) && (purgeableNextDueNs == 0 || nowNs >= purgeableNextDueNs) {
-                ranPurgeable = true
-            } else {
-                caps.remove(.storagePurgeable)
+        let rawFrame: RenderFrame
+        if let trace = replaySnapshots, !trace.isEmpty {
+            let snap = trace[replayIndex % trace.count]
+            replayIndex += 1
+            rawFrame = replayReplayer.ingest(snap, packError: packStore.lastErrorSummary())
+        } else {
+            var caps = getActiveCapabilities()
+            if !runProcNow { caps.remove(.processes); caps.remove(.codingAgents); caps.remove(.devPulse); caps.remove(.devPorts); caps.remove(.egressAtlas) }
+            let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+            var ranPurgeable = false
+            if caps.contains(.storagePurgeable) {
+                if allowPurgeable && caps.contains(.storage) && (purgeableNextDueNs == 0 || nowNs >= purgeableNextDueNs) {
+                    ranPurgeable = true
+                } else {
+                    caps.remove(.storagePurgeable)
+                }
             }
-        }
-        var ranAIQuotas = false
-        if caps.contains(.aiQuotas) {
-            if aiQuotasNextDueNs == 0 || nowNs >= aiQuotasNextDueNs {
-                ranAIQuotas = true
-            } else {
-                caps.remove(.aiQuotas)
+            var ranAIQuotas = false
+            if caps.contains(.aiQuotas) {
+                if aiQuotasNextDueNs == 0 || nowNs >= aiQuotasNextDueNs {
+                    ranAIQuotas = true
+                } else {
+                    caps.remove(.aiQuotas)
+                }
             }
-        }
-        let snapshot = engine.sample(
-            at: nowNs,
-            wallUnixSeconds: Date().timeIntervalSince1970,
-            capabilities: caps,
-            isOnBattery: onBattery
-        )
-        if ranAIQuotas {
-            let cadenceNs: UInt64 = onBattery ? 30_000_000_000 : 10_000_000_000
-            aiQuotasNextDueNs = nowNs &+ cadenceNs
-        }
-        if ranPurgeable {
-            let cadenceNs: UInt64 = onBattery ? 120_000_000_000 : 60_000_000_000
-            lastPurgeableRunNs = nowNs
-            purgeableNextDueNs = nowNs &+ cadenceNs
-            lastPurgeableFreeBytes = (snapshot.storage?.spaceAvailable == true) ? snapshot.storage?.freeBytes : nil
-        } else if let prevFree = lastPurgeableFreeBytes, let st = snapshot.storage, st.spaceAvailable, st.totalBytes > 0 {
-            let delta = st.freeBytes > prevFree ? (st.freeBytes - prevFree) : (prevFree - st.freeBytes)
-            let triggerBytes = min(UInt64(1_073_741_824), max(UInt64(64 * 1_048_576), st.totalBytes / 100))
-            if delta >= triggerBytes {
-                // Bound delta-triggered CacheDelete refreshes to at most once per 10 seconds during sustained writes.
-                let minDue = lastPurgeableRunNs &+ 10_000_000_000
-                purgeableNextDueNs = min(purgeableNextDueNs, minDue)
+            let snapshot = engine.sample(
+                at: nowNs,
+                wallUnixSeconds: Date().timeIntervalSince1970,
+                capabilities: caps,
+                isOnBattery: onBattery
+            )
+            if ranAIQuotas {
+                let cadenceNs: UInt64 = onBattery ? 30_000_000_000 : 10_000_000_000
+                aiQuotasNextDueNs = nowNs &+ cadenceNs
             }
+            if ranPurgeable {
+                let cadenceNs: UInt64 = onBattery ? 120_000_000_000 : 60_000_000_000
+                lastPurgeableRunNs = nowNs
+                purgeableNextDueNs = nowNs &+ cadenceNs
+                lastPurgeableFreeBytes = (snapshot.storage?.spaceAvailable == true) ? snapshot.storage?.freeBytes : nil
+            } else if let prevFree = lastPurgeableFreeBytes, let st = snapshot.storage, st.spaceAvailable, st.totalBytes > 0 {
+                let delta = st.freeBytes > prevFree ? (st.freeBytes - prevFree) : (prevFree - st.freeBytes)
+                let triggerBytes = min(UInt64(1_073_741_824), max(UInt64(64 * 1_048_576), st.totalBytes / 100))
+                if delta >= triggerBytes {
+                    // Bound delta-triggered CacheDelete refreshes to at most once per 10 seconds during sustained writes.
+                    let minDue = lastPurgeableRunNs &+ 10_000_000_000
+                    purgeableNextDueNs = min(purgeableNextDueNs, minDue)
+                }
+            }
+            rawFrame = RenderFrame(
+                snapshot: snapshot,
+                cpuHistory: engine.cpuHistory.orderedElements(),
+                memoryHistory: engine.memoryHistory.orderedElements(),
+                netRxHistory: engine.netRxHistory.orderedElements(),
+                netTxHistory: engine.netTxHistory.orderedElements(),
+                powerWattsHistory: engine.powerWattsHistory.orderedElements(),
+                powerSystemWattsHistory: engine.powerSystemWattsHistory.orderedElements(),
+                diskReadHistory: engine.diskReadHistory.orderedElements(),
+                diskWriteHistory: engine.diskWriteHistory.orderedElements(),
+                netRttHistory: engine.netRttHistory.orderedElements(),
+                packError: packStore.lastErrorSummary()
+            )
         }
-        let rawFrame = RenderFrame(
-            snapshot: snapshot,
-            cpuHistory: engine.cpuHistory.orderedElements(),
-            memoryHistory: engine.memoryHistory.orderedElements(),
-            netRxHistory: engine.netRxHistory.orderedElements(),
-            netTxHistory: engine.netTxHistory.orderedElements(),
-            powerWattsHistory: engine.powerWattsHistory.orderedElements(),
-            powerSystemWattsHistory: engine.powerSystemWattsHistory.orderedElements(),
-            diskReadHistory: engine.diskReadHistory.orderedElements(),
-            diskWriteHistory: engine.diskWriteHistory.orderedElements(),
-            netRttHistory: engine.netRttHistory.orderedElements(),
-            packError: packStore.lastErrorSummary()
-        )
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == gen else { return }
             let frame = self.frameWithIgnored(rawFrame)
@@ -716,12 +737,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.emitSample(runProcNow: runProcNow, allowPurgeable: true, gen: gen, onBattery: onBattery)
         }
         self.timer = timer; timer.resume()
-        // Follow initial baseline with a quick 400ms delta so CPU, NET, DISK, and PROC populate immediately without duplicating CacheDelete XPC.
-        let burst = DispatchWorkItem { [weak self] in
-            self?.emitSample(runProcNow: true, allowPurgeable: false, gen: gen, onBattery: onBattery)
+        if replaySnapshots == nil {
+            // Follow initial baseline with a quick 400ms delta so CPU, NET, DISK, and PROC populate immediately without duplicating CacheDelete XPC.
+            let burst = DispatchWorkItem { [weak self] in
+                self?.emitSample(runProcNow: true, allowPurgeable: false, gen: gen, onBattery: onBattery)
+            }
+            self.initialBurstWork = burst
+            tickQueue.asyncAfter(deadline: .now() + .milliseconds(400), execute: burst)
         }
-        self.initialBurstWork = burst
-        tickQueue.asyncAfter(deadline: .now() + .milliseconds(400), execute: burst)
     }
 
     func record(_ duration: Double?, for controller: DisplaySurfaceController) {

@@ -88,6 +88,7 @@ mkdir -p "$root/dist"
 rm -rf "$app_path"
 mkdir -p "$app_path/Contents/MacOS"
 cp "$bin_dir/Underlay" "$bin_dir/underlay-cli" "$app_path/Contents/MacOS/"
+python3 "$root/scripts/audit_bundle.py" "$app_path"
 export UNDERLAY_VERSION="$version" UNDERLAY_BUILD_NUMBER="$build_number"
 python3 - "$root/packaging/Info.plist.template" "$app_path/Contents/Info.plist" <<'PY'
 import os
