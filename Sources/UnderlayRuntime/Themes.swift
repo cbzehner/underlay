@@ -231,24 +231,31 @@ public struct ThemeStyle: Equatable, Sendable {
     }
 
     /// Returns a leaf-dimmed copy of a nominal panel (never mutating scrim opacity or layout geometry).
-    public func quietedPanel(_ panel: CompiledPanel) -> CompiledPanel {
-        let q = palette.quieted()
-        func blend(_ a: RGBA8, _ b: RGBA8, t: Double) -> RGBA8 {
-            RGBA8(
-                r: UInt8((Double(a.r) * (1.0 - t) + Double(b.r) * t).rounded()),
-                g: UInt8((Double(a.g) * (1.0 - t) + Double(b.g) * t).rounded()),
-                b: UInt8((Double(a.b) * (1.0 - t) + Double(b.b) * t).rounded()),
-                a: a.a
-            )
-        }
+    public func quietedPanel(_ panel: CompiledPanel, quietPalette: ThemePalette? = nil) -> CompiledPanel {
+        let q = quietPalette ?? palette.quieted()
         var out = panel
-        let softBorder = blend(panel.border, q.muted, t: 0.22)
+        let softBorder = Self.blendLeaf(panel.border, q.muted, t: 0.22)
         out.border = RGBA8(
             r: softBorder.r, g: softBorder.g, b: softBorder.b,
             a: UInt8(max(20, Int((Double(panel.border.a) * 0.65).rounded())))
         )
-        out.accent = blend(panel.accent, q.muted, t: 0.30)
+        out.accent = Self.blendLeaf(panel.accent, q.muted, t: 0.30)
         return out
+    }
+
+    /// Softens an explicit widget color toward the quiet palette's muted tone while preserving its hue.
+    public func quietedColor(_ color: RGBA8, quietPalette: ThemePalette? = nil) -> RGBA8 {
+        let q = quietPalette ?? palette.quieted()
+        return Self.blendLeaf(color, q.muted, t: 0.28)
+    }
+
+    private static func blendLeaf(_ a: RGBA8, _ b: RGBA8, t: Double) -> RGBA8 {
+        RGBA8(
+            r: UInt8((Double(a.r) * (1.0 - t) + Double(b.r) * t).rounded()),
+            g: UInt8((Double(a.g) * (1.0 - t) + Double(b.g) * t).rounded()),
+            b: UInt8((Double(a.b) * (1.0 - t) + Double(b.b) * t).rounded()),
+            a: a.a
+        )
     }
 }
 

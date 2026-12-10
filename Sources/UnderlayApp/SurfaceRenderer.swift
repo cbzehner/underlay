@@ -348,7 +348,7 @@ final class DisplaySurfaceController {
     private var panelNodes: [PanelNode] = []
     private var lastText: [Int: (String, RGBA8, RGBA8, Bool)] = [:]
     private var lastSignature: String?
-    private var lastEvaluated: EvaluatedRules?
+    private var lastEvaluatedVisualState: EvaluatedRules.VisualState?
     private var lastQuietMode: Bool?
 
     var isOccluded: Bool { plan.panels.isEmpty ? false : !window.occlusionState.contains(.visible) }
@@ -811,7 +811,8 @@ final class DisplaySurfaceController {
         let memSig = "\(frame.snapshot.memory.appBytes / 100_000_000)-\(frame.snapshot.memory.wiredBytes / 100_000_000)-\(frame.snapshot.memory.compressedBytes / 100_000_000)-\(frame.snapshot.memory.swapUsedBytes / 100_000_000)"
         let cpuSub = "\(Int((frame.snapshot.cpu.user * 100).rounded()))-\(Int((frame.snapshot.cpu.system * 100).rounded()))"
         let sig = "\(q.cpuPercent)-\(cpuSub)-\(q.memoryPercent)-\(q.memoryPressure.rawValue)-\(q.networkInterface)-\(q.rxKBPerSec)-\(q.txKBPerSec)-\(Int(frame.snapshot.host.load1m * 100))-\(Int(frame.snapshot.host.uptimeSeconds / 60))-\(memSig)-\(coreSig)-\(procSig)-\(powerSig)-\(diskSig)-\(aiSig)-\(routeSig)-\(agentSig)-\(devSig)-\(portsSig)-\(atlasSig)-\(seriesSig)"
-        guard force || sig != lastSignature || evaluated != lastEvaluated || quietMode != lastQuietMode else { return nil }
+        let visualState = evaluated.visualState
+        guard force || sig != lastSignature || visualState != lastEvaluatedVisualState || quietMode != lastQuietMode else { return nil }
 
         let start = DispatchTime.now().uptimeNanoseconds
 
@@ -824,10 +825,16 @@ final class DisplaySurfaceController {
                 let isPanelQuiet = quietMode && panelAttention == .nominal && rawEff == pNode.base
                 let activeStyle = isPanelQuiet ? quietThemeStyle : pack.themeStyle
                 currentThemeStyle = activeStyle
-                let eff = isPanelQuiet ? pack.themeStyle.quietedPanel(rawEff) : rawEff
+                let eff = isPanelQuiet ? pack.themeStyle.quietedPanel(rawEff, quietPalette: quietThemeStyle.palette) : rawEff
                 pNode.chromeView.apply(effectivePanel: eff, palette: activeStyle.palette)
 
-                let accentOverride: RGBA8? = (eff.accent != pNode.base.accent) ? eff.accent : nil
+                let ruleAccentOverride: RGBA8? = (rawEff.accent != pNode.base.accent) ? rawEff.accent : nil
+                func resolveWidgetPrimary(_ widgetColor: RGBA8) -> RGBA8? {
+                    if let ruleAccent = ruleAccentOverride { return ruleAccent }
+                    guard isPanelQuiet else { return nil }
+                    if widgetColor == pNode.base.accent { return eff.accent }
+                    return pack.themeStyle.quietedColor(widgetColor, quietPalette: quietThemeStyle.palette)
+                }
 
                 for node in pNode.widgets {
                     defer { widgetIndex += 1 }
@@ -837,11 +844,13 @@ final class DisplaySurfaceController {
                         let rendered = tmpl.render { frame.resolveMetric($0) }
                         let color: RGBA8
                         if w.color == pNode.base.accent {
-                            color = accentOverride ?? w.color
+                            color = ruleAccentOverride ?? (isPanelQuiet ? eff.accent : w.color)
                         } else if isPanelQuiet && w.color == pack.themeStyle.palette.ink {
                             color = activeStyle.palette.ink
                         } else if isPanelQuiet && w.color == pack.themeStyle.palette.muted {
                             color = activeStyle.palette.muted
+                        } else if isPanelQuiet {
+                            color = pack.themeStyle.quietedColor(w.color, quietPalette: quietThemeStyle.palette)
                         } else {
                             color = w.color
                         }
@@ -851,18 +860,18 @@ final class DisplaySurfaceController {
                         renderThemedText(widget: w, slot: slot, rendered: rendered, color: color, panelAccent: eff.accent, chromeLayout: pNode.chromeLayout)
 
                     case .plot(let w, let plotSlot, let axisSlot, let axisState):
-                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: accentOverride, isQuiet: isPanelQuiet)
+                        renderPlot(widget: w, plotSlot: plotSlot, axisSlot: axisSlot, axisState: axisState, frame: frame, accentOverride: resolveWidgetPrimary(w.color), isQuiet: isPanelQuiet)
 
                     case .arc(let w, _, let sweep):
                         guard let metric = w.bind.first, case .number(let n) = frame.resolveMetric(metric) else { continue }
                         let clamped = min(1, max(0, n))
                         sweep.strokeEnd = CGFloat((clamped * 200).rounded() / 200)
-                        sweep.strokeColor = cgColor(accentOverride ?? w.color)
+                        sweep.strokeColor = cgColor(resolveWidgetPrimary(w.color) ?? w.color)
 
                     case .segments(let w, let segs):
                         guard let metric = w.bind.first else { continue }
                         let pal = themeStyle.palette
-                        let primary = accentOverride ?? w.color
+                        let primary = resolveWidgetPrimary(w.color) ?? w.color
                         let offColor = cgColor(RGBA8(r: pal.ink.r, g: pal.ink.g, b: pal.ink.b, a: 22))
                         if metric == .memorySegments {
                             let m = frame.snapshot.memory
@@ -914,7 +923,7 @@ final class DisplaySurfaceController {
                         }
 
                     case .matrix(let w, let slot):
-                        renderThemedCoreMatrix(widget: w, slot: slot, cores: frame.snapshot.cpu.perCoreBusy, accentOverride: accentOverride)
+                        renderThemedCoreMatrix(widget: w, slot: slot, cores: frame.snapshot.cpu.perCoreBusy, accentOverride: resolveWidgetPrimary(w.color))
 
                     case .table(let w, let slot):
                         renderTable(widget: w, slot: slot, frame: frame, panelAccent: eff.accent)
@@ -956,14 +965,14 @@ final class DisplaySurfaceController {
                         }
 
                     case .atlas(let w, let slot):
-                        renderThemedAtlas(widget: w, slot: slot, frame: frame, accentOverride: accentOverride, worldLandPoints: Self.worldLandPoints)
+                        renderThemedAtlas(widget: w, slot: slot, frame: frame, accentOverride: resolveWidgetPrimary(w.color), worldLandPoints: Self.worldLandPoints)
                     }
                 }
             }
         }
 
         lastSignature = sig
-        lastEvaluated = evaluated
+        lastEvaluatedVisualState = visualState
         lastQuietMode = quietMode
         return Double(DispatchTime.now().uptimeNanoseconds - start) / 1000
     }

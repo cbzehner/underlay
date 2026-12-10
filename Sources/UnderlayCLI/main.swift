@@ -82,8 +82,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "va
 
             // Warm baseline so recorded snapshots carry real deltas immediately.
             _ = recEngine.sample(at: DarwinSystemProbe.monotonicContinuousNanoseconds(), wallUnixSeconds: Date().timeIntervalSince1970, capabilities: recCaps)
-            // Stream directly to a 0600 temp file (or stdout for `-`) so long traces stay O(1) memory
-            // and never lose recorded frames on early termination.
+            // Stream line-by-line to a 0600 temp file (O(1) memory, atomic rename on completion)
+            // or directly to stdout for `-`.
             let startedNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
             let deadlineNs: UInt64? = recDurationSec.map { startedNs &+ UInt64(($0 * 1e9).rounded()) }
             var outURL: URL? = nil

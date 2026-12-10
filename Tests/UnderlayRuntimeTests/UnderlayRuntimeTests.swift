@@ -2015,8 +2015,11 @@ import Testing
         #expect(coalJournal.events[1].repeatCount == 1)
         _ = coalJournal.fold(frame: fRouteD, evaluated: EvaluatedRules())
         #expect(coalJournal.events.count == 2)
-        #expect(coalJournal.events[0].summary.contains("utun4"))
-        #expect(coalJournal.events[0].repeatCount == 2)
+        // Coalesced reconnect moves to the tail so newest-first views display it at the top.
+        #expect(coalJournal.events[0].summary.contains("Direct"))
+        #expect(coalJournal.events[0].repeatCount == 1)
+        #expect(coalJournal.events[1].summary.contains("utun4"))
+        #expect(coalJournal.events[1].repeatCount == 2)
 
         // 5. Duplicate sourceKey across two packs (workstation + overview) and overlapping rules never traps.
         let overviewPack = try PackCompiler.compile(data: Data(BuiltInPacks.source(id: "overview")!.json5.utf8)).get()
@@ -2087,6 +2090,36 @@ import Testing
         )
         #expect(!partialEmitted.contains { $0.kind == .attentionCleared })
         #expect(sentinelJournal.currentActiveSignals.contains { $0.sourceKey == "sys:ai-quota" })
+
+        // 9. clearHistory() preserves active signal state so steady-state alerts do not re-log on the next tick.
+        sentinelJournal.clearHistory()
+        #expect(sentinelJournal.events.isEmpty)
+        let afterClear = sentinelJournal.fold(frame: frameWithAI, evaluated: EvaluatedRules())
+        #expect(afterClear.isEmpty)
+
+        // 10. VisualState remains stable across held ticks so unchanged-frame skip stays active,
+        // and RuleEvaluator preserves unsampled rules during partial Sentinel probes + expires stale holds on resume.
+        let persistentEval = RuleEvaluator()
+        let evA = persistentEval.evaluate(rules: pack.rules, sampleMonotonicNs: 60_000_000_000, wallUnixSeconds: baseWall + 60) { f1.resolveMetric($0) }
+        let evB = persistentEval.evaluate(rules: pack.rules, sampleMonotonicNs: 62_000_000_000, wallUnixSeconds: baseWall + 62) { f1.resolveMetric($0) }
+        #expect(evA.provenance != evB.provenance)
+        #expect(evA.visualState == evB.visualState)
+        // Post-pause resume into nominal expires pre-pause holdRemaining immediately.
+        let evResume = persistentEval.evaluate(
+            rules: pack.rules, sampleMonotonicNs: 90_000_000_000,
+            wallUnixSeconds: baseWall + 90, isPostPauseResume: true
+        ) { f3.resolveMetric($0) }
+        #expect(evResume.maxAttention == .nominal)
+
+        // 11. De-escalating needsYou -> notice -> nominal still emits Resolved.
+        var stepJournal = EventJournal(capacity: 16)
+        let fCritMem = makeFrame(ns: 1_000_000_000, wall: baseWall + 1, pressure: .critical)
+        let fWarnMem = makeFrame(ns: 3_000_000_000, wall: baseWall + 3, pressure: .warning)
+        let fNormMem = makeFrame(ns: 5_000_000_000, wall: baseWall + 5, pressure: .normal)
+        _ = stepJournal.fold(frame: fCritMem, evaluated: EvaluatedRules())
+        _ = stepJournal.fold(frame: fWarnMem, evaluated: EvaluatedRules())
+        let stepCleared = stepJournal.fold(frame: fNormMem, evaluated: EvaluatedRules())
+        #expect(stepCleared.contains { $0.kind == .attentionCleared })
     }
 
     @Test func quietLeafPalettesPreserveContrastAndScrimAcrossAllThemes() throws {

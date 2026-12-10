@@ -1,11 +1,22 @@
 import Foundation
 
 public struct EvaluatedRules: Equatable, Sendable {
+    public struct VisualState: Equatable, Sendable {
+        public var global: RuleOverride
+        public var perPanel: [String: RuleOverride]
+        public var panelAttention: [String: AttentionLevel]
+        public var maxAttention: AttentionLevel
+    }
+
     public var global: RuleOverride
     public var perPanel: [String: RuleOverride]
     public var provenance: [RuleProvenance]
     public var panelAttention: [String: AttentionLevel]
     public var maxAttention: AttentionLevel
+
+    public var visualState: VisualState {
+        VisualState(global: global, perPanel: perPanel, panelAttention: panelAttention, maxAttention: maxAttention)
+    }
 
     public init(
         global: RuleOverride = RuleOverride(),
@@ -99,6 +110,7 @@ public final class RuleEvaluator {
         sampleMonotonicNs: UInt64,
         wallUnixSeconds: Double?,
         isPostPauseResume: Bool = false,
+        observedGroups: MetricGroup? = nil,
         resolve: (MetricID) -> MetricValue
     ) -> EvaluatedRules {
         let advanceHold: Bool
@@ -114,6 +126,7 @@ public final class RuleEvaluator {
             sampleMonotonicNs: sampleMonotonicNs,
             wallUnixSeconds: wallUnixSeconds,
             isPostPauseResume: isPostPauseResume,
+            observedGroups: observedGroups,
             resolve: resolve
         )
     }
@@ -124,6 +137,7 @@ public final class RuleEvaluator {
         sampleMonotonicNs: UInt64,
         wallUnixSeconds: Double?,
         isPostPauseResume: Bool,
+        observedGroups: MetricGroup? = nil,
         resolve: (MetricID) -> MetricValue
     ) -> EvaluatedRules {
         if states.count != rules.count || lastRules != rules {
@@ -137,10 +151,45 @@ public final class RuleEvaluator {
         var maxAttention: AttentionLevel = .nominal
 
         for (i, rule) in rules.enumerated() {
+            // For partial occluded Sentinel probes, leave unsampled-domain rule states untouched.
+            if let observedGroups, !observedGroups.isSuperset(of: rule.metric.group) {
+                if states[i].active {
+                    if let scope = rule.scope {
+                        perPanel[scope] = merge(perPanel[scope] ?? RuleOverride(), with: rule.set)
+                    } else {
+                        global = merge(global, with: rule.set)
+                    }
+                    let level = Self.attentionLevel(for: rule)
+                    maxAttention = max(maxAttention, level)
+                    if let scope = rule.scope {
+                        panelAttention[scope] = max(panelAttention[scope] ?? .nominal, level)
+                    }
+                    provenance.append(RuleProvenance(
+                        panelID: rule.scope,
+                        metric: rule.metric,
+                        op: rule.op,
+                        thresholdSummary: Self.formatThreshold(for: rule),
+                        triggerValueSummary: states[i].lastTriggerValueSummary,
+                        attentionLevel: level,
+                        onsetMonotonicNs: states[i].onsetMonotonicNs,
+                        onsetWallUnixSeconds: states[i].onsetWallUnixSeconds,
+                        onsetObservedAfterResume: states[i].onsetObservedAfterResume,
+                        consecutiveSamples: states[i].consecutiveSamples,
+                        holdRemaining: states[i].holdRemaining
+                    ))
+                }
+                continue
+            }
+
             let value = resolve(rule.metric)
             let entered = matchesEnter(rule: rule, value: value)
             let cleared = matchesClear(rule: rule, value: value)
             let valueText = Self.formatMetricValue(metric: rule.metric, value: value)
+
+            if isPostPauseResume && states[i].active && !entered {
+                // Expire pre-pause hold ticks so conditions that resolved while paused do not flash on resume.
+                states[i].holdRemaining = 0
+            }
 
             if entered {
                 if !states[i].active {

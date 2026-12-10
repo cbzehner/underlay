@@ -99,6 +99,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingSentinelWork: DispatchWorkItem?
     private var pendingSentinelSource: String?
     private var sentinelFollowUpWork: DispatchWorkItem?
+    private var sentinelTouchedEngine = false
+    private var lastFrameObservedGroups: MetricGroup? = nil
     var ticks = 0, blits = 0, skipped = 0
     var renderTimes: [Double] = []
     let started = ProcessInfo.processInfo.systemUptime
@@ -346,6 +348,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gen = generation
         let sentinelCaps: SampleCapabilities = [.coreFast, .processes, .power, .networkRoute]
         let sentinelGroups: MetricGroup = [.coreFast, .processes, .power, .networkRoute]
+        sentinelTouchedEngine = true
         tickQueue.async { [weak self] in
             guard let self else { return }
             let sampleNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
@@ -372,6 +375,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, self.generation == gen else { return }
                 let frame = self.frameWithIgnored(rawFrame)
                 self.lastFrame = frame
+                self.lastFrameObservedGroups = sentinelGroups
                 // When thermal sentinel runs right after occlusion reset process baselines,
                 // schedule one 350ms delta sample so CPU% culprits (e.g. swift-frontend 612%) resolve accurately.
                 if allowCpuFollowUp, snapshot.processes?.isBaseline == true {
@@ -766,7 +770,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 snap.processes?.runaways.removeAll { $0.key == key }
             }
             if let frame = lastFrame {
-                currentAssessment = evaluatePacksAndFoldJournal(frame: frame)
+                currentAssessment = evaluatePacksAndFoldJournal(
+                    frame: frame,
+                    observedGroups: lastFrameObservedGroups
+                )
             }
         }
         updateStatusIcon()
@@ -791,26 +798,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for ctrl in controllers {
             let pid = ctrl.pack.id
             guard seenPacks.insert(pid).inserted else { continue }
-            let eval: EvaluatedRules
-            if let observedGroups {
-                // Partial occluded Sentinel probes only evaluate rules whose domains were sampled;
-                // do not mutate the persistent pack evaluator with nil unsampled domains.
-                let sampledRules = ctrl.pack.rules.filter { observedGroups.isSuperset(of: $0.metric.group) }
-                eval = RuleEvaluator().evaluate(
-                    rules: sampledRules,
-                    sampleMonotonicNs: frame.snapshot.monotonicNs,
-                    wallUnixSeconds: frame.snapshot.wallUnixSeconds,
-                    isPostPauseResume: false
-                ) { frame.resolveMetric($0) }
-            } else {
-                eval = evaluator(for: pid).evaluate(
-                    rules: ctrl.pack.rules,
-                    sampleMonotonicNs: frame.snapshot.monotonicNs,
-                    wallUnixSeconds: frame.snapshot.wallUnixSeconds,
-                    isPostPauseResume: isResume
-                ) { frame.resolveMetric($0) }
-                lastEvaluatedByPack[pid] = eval
-            }
+            // Advance the persistent pack evaluator while keeping unsampled-domain rule states
+            // intact when `observedGroups` is restricted (e.g. partial occluded Sentinel probes).
+            let eval = evaluator(for: pid).evaluate(
+                rules: ctrl.pack.rules,
+                sampleMonotonicNs: frame.snapshot.monotonicNs,
+                wallUnixSeconds: frame.snapshot.wallUnixSeconds,
+                isPostPauseResume: isResume,
+                observedGroups: observedGroups
+            ) { frame.resolveMetric($0) }
+            lastEvaluatedByPack[pid] = eval
             combinedProvenance.append(contentsOf: eval.provenance)
             for (panelID, level) in eval.panelAttention {
                 combinedPanelAttention[panelID] = max(combinedPanelAttention[panelID] ?? .nominal, level)
@@ -964,7 +961,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == gen else { return }
             let frame = self.frameWithIgnored(rawFrame)
-            self.lastFrame = frame; self.ticks += 1
+            self.lastFrame = frame; self.lastFrameObservedGroups = nil; self.ticks += 1
             self.currentAssessment = self.evaluatePacksAndFoldJournal(frame: frame)
             self.updateStatusIcon()
             if self.sentinelTicksRemaining > 0 {
@@ -1023,12 +1020,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        if case .paused = prevDecision, let startedNs = pauseStartedMonotonicNs, let reason = pauseStartedReason {
-            let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
-            if nowNs > startedNs {
-                let gap = Double(nowNs - startedNs) / 1e9
-                if gap >= EventJournal.minRecordedPauseSeconds {
-                    pendingResumeInfo = (gapSeconds: gap, reason: reason)
+        if case .paused(let prevReason) = prevDecision {
+            if prevReason != .occluded {
+                // Non-occluded pauses (sleep/lock/LPM/hidden) invalidate pre-pause rule hold state.
+                packEvaluators.values.forEach { $0.reset() }
+                lastEvaluatedByPack.removeAll()
+            }
+            if sentinelTouchedEngine {
+                sentinelTouchedEngine = false
+                let activeCaps = getActiveCapabilities()
+                let anyProcActive = !activeCaps.intersection([.processes, .codingAgents, .devPulse]).isEmpty
+                tickQueue.async { [weak self] in
+                    guard let self else { return }
+                    if !anyProcActive {
+                        self.engine.resetProcessBaselines()
+                    } else if !activeCaps.contains(.processes) {
+                        self.engine.clearLastProcessSnapshot()
+                    }
+                    if !activeCaps.contains(.power) { self.engine.resetPowerBaselines() }
+                    if !activeCaps.contains(.networkRoute) { self.engine.resetNetworkRouteBaselines() }
+                }
+            }
+            if let startedNs = pauseStartedMonotonicNs, let reason = pauseStartedReason {
+                let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
+                if nowNs > startedNs {
+                    let gap = Double(nowNs - startedNs) / 1e9
+                    if gap >= EventJournal.minRecordedPauseSeconds {
+                        pendingResumeInfo = (gapSeconds: gap, reason: reason)
+                    }
                 }
             }
         }
@@ -1372,7 +1391,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rerenderLastFrame()
     }
     @objc func clearEventJournal() {
-        eventJournal.clear()
+        eventJournal.clearHistory()
     }
     @objc func copyTextItem(_ sender: NSMenuItem) {
         guard let text = sender.representedObject as? String else { return }
@@ -1497,7 +1516,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let existing = lastFrame {
             let updated = frameWithIgnored(existing)
             lastFrame = updated
-            currentAssessment = evaluatePacksAndFoldJournal(frame: updated)
+            currentAssessment = evaluatePacksAndFoldJournal(
+                frame: updated,
+                observedGroups: lastFrameObservedGroups
+            )
             updateStatusIcon()
             let quiet = effectiveQuietMode
             for controller in controllers where !controller.isOccluded {

@@ -146,6 +146,7 @@ public struct EventJournal: Equatable, Sendable {
     public private(set) var events: [JournalEvent] = []
     private var nextEventID: UInt64 = 1
     private var activeSignals: [String: AttentionSignal] = [:]
+    private var activeNeedsYouKeys: Set<String> = []
     private var lastRouteFingerprint: String?
 
     public init(
@@ -156,9 +157,16 @@ public struct EventJournal: Equatable, Sendable {
         self.coalesceWindowSeconds = max(0, coalesceWindowSeconds)
     }
 
+    /// Clears displayed history while preserving active signal and route transition tracking,
+    /// so ongoing steady-state conditions do not immediately re-log as newly entered.
+    public mutating func clearHistory() {
+        events.removeAll()
+    }
+
     public mutating func clear() {
         events.removeAll()
         activeSignals.removeAll()
+        activeNeedsYouKeys.removeAll()
         lastRouteFingerprint = nil
     }
 
@@ -222,6 +230,9 @@ public struct EventJournal: Equatable, Sendable {
         }
 
         for signal in assessment.signals {
+            if signal.level == .needsYou {
+                activeNeedsYouKeys.insert(signal.sourceKey)
+            }
             if let prev = activeSignals[signal.sourceKey] {
                 if signal.level > prev.level {
                     let ev = appendOrCoalesce(
@@ -254,9 +265,10 @@ public struct EventJournal: Equatable, Sendable {
             }
         }
 
-        // Record clears for previously active `needsYou` signals (avoid logging clears for minor notice blips).
+        // Record clears for signals that reached `needsYou` (including those that stepped down via `notice` before clearing).
         for (key, prev) in activeSignals.sorted(by: { $0.key < $1.key }) where currentByKey[key] == nil {
-            if prev.level == .needsYou {
+            let wasNeedsYou = activeNeedsYouKeys.remove(key) != nil || prev.level == .needsYou
+            if wasNeedsYou {
                 let baseSubject = prev.title.split(separator: "·", maxSplits: 1).first.map {
                     String($0).trimmingCharacters(in: .whitespaces)
                 } ?? prev.title
@@ -384,7 +396,9 @@ public struct EventJournal: Equatable, Sendable {
                 updated.detail = detail
                 updated.repeatCount += 1
                 updated.bookmark = bookmark
-                events[idx] = updated
+                // Move coalesced event to the tail so newest-first views stay chronologically ordered.
+                events.remove(at: idx)
+                events.append(updated)
                 return updated
             }
         }
