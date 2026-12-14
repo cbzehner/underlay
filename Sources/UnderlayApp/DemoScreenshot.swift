@@ -79,7 +79,7 @@ enum DemoScreenshot {
         ctrl.teardown()
     }
 
-    private static func makeSyntheticFrame(aiQuotasDisplay: AIQuotasDisplayMode) -> RenderFrame {
+    static func makeSyntheticFrame(aiQuotasDisplay: AIQuotasDisplayMode) -> RenderFrame {
         let nowNs: UInt64 = 12_000_000_000
         let giB: UInt64 = 1_073_741_824
         let status = DomainStatus(freshness: .live, updatedMonotonicNs: nowNs)
@@ -182,13 +182,14 @@ enum DemoScreenshot {
 
         let agents = CodingAgentSnapshot(
             agents: [
-                CodingAgentRow(key: ProcessKey(pid: 5510, startAbstime: 1), agent: .claude, worktree: "underlay", state: .active, cpuPercent: 18.2, footprintBytes: 410_000_000, instanceCount: 2),
+                CodingAgentRow(key: ProcessKey(pid: 5510, startAbstime: 1), agent: .claude, worktree: "underlay", state: .approval, cpuPercent: 18.2, footprintBytes: 410_000_000, instanceCount: 2, source: .hook, hookToolName: "Edit", hookSummary: "Review changes to the dashboard", sessionId: "demo"),
                 CodingAgentRow(key: ProcessKey(pid: 5620, startAbstime: 2), agent: .codex, worktree: "api-server", state: .active, cpuPercent: 11.5, footprintBytes: 290_000_000, instanceCount: 3),
                 CodingAgentRow(key: ProcessKey(pid: 5701, startAbstime: 3), agent: .agy, worktree: "underlay", state: .waiting, cpuPercent: 1.4, footprintBytes: 520_000_000, instanceCount: 4),
                 CodingAgentRow(key: ProcessKey(pid: 5810, startAbstime: 4), agent: .pi, worktree: "docs-site", state: .idle, cpuPercent: 0.2, footprintBytes: 180_000_000, instanceCount: 1),
             ],
-            totalAgentCount: 10, fleetState: .active, activeCount: 5, waitingCount: 4, stalledCount: 0,
-            totalBusyCores: 0.31, totalFootprintBytes: 1_400_000_000, status: status
+            totalAgentCount: 10, fleetState: .approval, activeCount: 4, waitingCount: 4, stalledCount: 0,
+            approvalCount: 1, hookVerifiedCount: 1,
+            totalBusyCores: 0.31, totalFootprintBytes: 1_400_000_000, feedFreshness: .live, status: status
         )
 
         let devPulse = DevPulseSnapshot(

@@ -17,15 +17,15 @@ enum PanelModuleLibrary {
         switch module {
         case .agents: return "CODING AGENTS"
         case .aiQuotas: return "AI QUOTAS"
-        case .devPorts: return "DEV PORTS"
-        case .devPulse: return "DEV PULSE"
-        case .egressAtlas: return "EGRESS ATLAS"
+        case .devPorts: return "PORTS"
+        case .devPulse: return "BUILDS"
+        case .egressAtlas: return "EGRESS"
         case .route: return "LINK & ROUTE"
         case .cpu: return "CPU"
         case .memoryDisk: return "MEMORY & APFS"
         case .power: return "POWER & THERMAL"
         case .storageIo: return "NVME I/O"
-        case .sentinel: return "SENTINEL"
+        case .sentinel: return "PROCESSES"
         case .sleepLocks: return "SLEEP LOCKS"
         }
     }
@@ -96,7 +96,7 @@ enum PanelModuleLibrary {
         case .agents:
             return [
                 try text(
-                    "CODING AGENTS · {proc.agentState:state}\t{proc.agentCount:int} AGENTS · {proc.agentActiveCount:int} ACT · {proc.agentMemBytes:bytes}",
+                    "AGENTS · {proc.agentState:state}\t{proc.agentActiveCount:int}/{proc.agentCount:int} ACTIVE · {proc.agentMemBytes:bytes}",
                     color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .procAgents, defaultRows: 7, secondary: palette.secondaryAccent ?? palette.accent),
@@ -114,7 +114,7 @@ enum PanelModuleLibrary {
         case .devPorts:
             return [
                 try text(
-                    "DEV PORTS · {net.listenerState:state}\t{net.listenerCount:int} PORT · {net.lanExposedCount:int} LAN · {net.listenerClients:int} CLI",
+                    "PORTS · {net.listenerState:state}\t{net.listenerCount:int} OPEN · {net.lanExposedCount:int} LAN · {net.listenerClients:int} CONN",
                     color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .netListeners, defaultRows: 7, secondary: palette.secondaryAccent ?? palette.warn),
@@ -123,15 +123,15 @@ enum PanelModuleLibrary {
         case .devPulse:
             if compact {
                 return [
-                    try text("DEV PULSE · {dev.buildState:state}", color: palette.ink, fontSize: 12, size: .pt(170)),
-                    try text("BUILDS {dev.buildCount:int} · {dev.buildBusyCores:float1}c", color: palette.accent, fontSize: 11, size: .fr(0.9)),
+                    try text("BUILDS · {dev.buildState:state}", color: palette.ink, fontSize: 12, size: .pt(170)),
+                    try text("JOBS {dev.buildCount:int} · {dev.buildBusyCores:float1}c", color: palette.accent, fontSize: 11, size: .fr(0.9)),
                     try text("CONTAINERS {dev.containerRuntime:str} {dev.containerCount:int} ({dev.containerMemBytes:bytes})", color: palette.muted, fontSize: 11, size: .fr(1.5)),
                     try text("WORKTREES {dev.worktreeCount:int} · {dev.dirtyWorktreeCount:int} DIRTY", color: palette.muted, fontSize: 11, size: .fr(1.1), align: .trailing),
                 ]
             }
             return [
                 try text(
-                    "DEV PULSE · {dev.buildState:state}\t{dev.buildCount:int} JOBS · {dev.buildBusyCores:float1}c",
+                    "BUILDS · {dev.buildCount:int} JOBS\t{dev.buildState:state} · {dev.buildBusyCores:float1}c",
                     color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 try text(
@@ -144,7 +144,7 @@ enum PanelModuleLibrary {
         case .egressAtlas:
             return [
                 try text(
-                    "EGRESS ATLAS · {net.egressState:state}\t{net.egressFlowCount:int} FLOW · {net.egressEndpointCount:int} IP · {net.egressRegionCount:int} REG",
+                    "EGRESS · {net.egressState:state}\t{net.egressFlowCount:int} FLOW · {net.egressEndpointCount:int} IP · {net.egressRegionCount:int} REG",
                     color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 CompiledWidget(
@@ -161,7 +161,7 @@ enum PanelModuleLibrary {
         case .route:
             return [
                 try text(
-                    "{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\tVPN {net.tunnelMode:state} ({net.vpnInterface:str})",
+                    "{network.interface:str} {net.hardwareKind:str} · {net.linkState:state}\tVPN {net.tunnelMode:state} · {net.vpnInterface:str}",
                     color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 try text(
@@ -273,7 +273,7 @@ enum PanelModuleLibrary {
         case .sentinel:
             return [
                 try text(
-                    "SENTINEL · {proc.sentinelState:state}\tWKUP {proc.wakeupsTotal:perSec} · FLAGGED {proc.runawayCount:int}",
+                    "PROCESSES · {proc.sentinelState:state}\t{proc.runawayCount:int} FLAGS · WAKE {proc.wakeupsTotal:perSec}",
                     color: palette.ink, fontSize: headerSize, size: headerTrack, role: .header
                 ),
                 table(bind: .procSentinel, defaultRows: 6, secondary: palette.secondaryAccent ?? palette.warn),

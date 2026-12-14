@@ -173,7 +173,7 @@ extension DisplaySurfaceController {
 
             if let tabIdx = rendered.firstIndex(of: "\t") {
                 var leftText = String(rendered[..<tabIdx])
-                let rightText = String(rendered[rendered.index(after: tabIdx)...])
+                var rightText = String(rendered[rendered.index(after: tabIdx)...])
                 let subSize = max(9.5, CGFloat(w.fontSize) - 3.0)
                 let subAtlas = GlyphAtlasCache.shared.atlas(size: subSize, scale: slot.scale, fontStyle: rightFontStyle, bold: false)
 
@@ -225,9 +225,13 @@ extension DisplaySurfaceController {
                     }
                 }
 
-                let rightW = subAtlas.measureWidth(rightText)
                 let minGap = max(8, Int((10 * slot.scale).rounded()))
-                let maxLeftW = max(24, usableW - startX - rightW - minGap)
+                if isHeader {
+                    let space = usableW - startX - leftAtlas.measureWidth(leftText) - minGap
+                    rightText = subAtlas.headerDetails(rightText, maxPixelWidth: space)
+                }
+                let rightW = subAtlas.measureWidth(rightText)
+                let maxLeftW = max(24, usableW - startX - rightW - (rightText.isEmpty ? 0 : minGap))
                 let clippedLeft = leftAtlas.truncate(leftText, maxPixelWidth: maxLeftW)
                 leftAtlas.drawText(clippedLeft, x: startX, y: drawY, color: leftColor, into: ptr, bufW: slot.width, bufH: slot.height, bytesPerRow: bpr)
 

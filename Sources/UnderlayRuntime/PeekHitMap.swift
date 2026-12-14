@@ -339,6 +339,24 @@ public struct PeekHitMap: Equatable, Sendable {
         return targets.firstIndex { $0.id == targetID }
     }
 
+    private static func agentRowID(_ row: CodingAgentRow, panelID: String) -> String {
+        let key = row.key.pid > 0 ? "\(row.key.pid):\(row.key.startAbstime)" : "session:\(row.sessionId ?? row.worktree)"
+        return "row:\(panelID):procAgents:\(key)"
+    }
+
+    /// A process can host a new session, and a session can ask for a different
+    /// approval while the menu is open. CPU and memory readings may still change.
+    public func target(for agent: CodingAgentRow, in fleet: CodingAgentSnapshot?) -> PeekTarget? {
+        guard let fleet, fleet.status.freshness == .live,
+              agent.sessionId != nil || (agent.key.pid > 0 && agent.key.startAbstime > 0),
+              fleet.agents.contains(where: {
+                  $0.agent == agent.agent && $0.key == agent.key && $0.sessionId == agent.sessionId
+                      && $0.state == agent.state && $0.hookToolName == agent.hookToolName
+                      && $0.hookSummary == agent.hookSummary && $0.worktreePath == agent.worktreePath
+              }) else { return nil }
+        return targets.first { $0.kind == .row && $0.id == Self.agentRowID(agent, panelID: $0.panelID) }
+    }
+
     /// Selects the highest-attention target first (preferring flagged rows), or the first target.
     public func defaultSelectionIndex() -> Int? {
         guard !targets.isEmpty else { return nil }
@@ -520,8 +538,8 @@ public struct PeekHitMap: Equatable, Sendable {
                 var sub = String(format: "PID %d · %.1f%% Mac (%.2fc) · %@", row.key.pid, macPct, row.cpuPercent / 100.0, memStr)
                 if isFlagged { sub += " · \(formatRunawayTag(row))" }
                 var actions: [PeekAction] = [
-                    .copy(label: "Copy kill", text: "kill \(row.key.pid)"),
                     .copy(label: "Copy PID", text: "\(row.key.pid)"),
+                    .copy(label: "Copy Quit Command", text: "kill \(row.key.pid)"),
                 ]
                 if let path = row.executablePath, let validPath = PeekAction.validatedRevealPath(from: path) {
                     actions.append(.revealPath(label: "Reveal Binary", path: validPath))
@@ -553,7 +571,7 @@ public struct PeekHitMap: Equatable, Sendable {
                     actions.append(.openLocalURL(label: "Open :\(row.port)", urlString: urlStr))
                 }
                 actions.append(.copy(label: "Copy URL", text: urlStr))
-                actions.append(.copy(label: "Copy kill", text: "kill \(row.pid)"))
+                actions.append(.copy(label: "Copy Quit Command", text: "kill \(row.pid)"))
                 return PeekTarget(
                     id: "row:\(panelID):netListeners:\(row.pid):\(row.port):\(row.bindLabel)",
                     panelID: panelID,
@@ -607,25 +625,20 @@ public struct PeekHitMap: Equatable, Sendable {
                     why = panelWhy
                 }
 
-                var actions: [PeekAction] = []
+                var actions: [PeekAction] = [
+                    .copy(label: "Copy Details", text: "\(row.displayAgent) (\(row.worktree)) · \(subtitle)"),
+                ]
                 if let wtPath = row.worktreePath, let validPath = PeekAction.validatedRevealPath(from: wtPath) {
-                    actions.append(.revealPath(label: "Reveal Dir", path: validPath))
+                    actions.append(.revealPath(label: "Show Folder", path: validPath))
                 }
                 if row.key.pid > 0 {
-                    actions.append(.copy(label: "Copy kill", text: "kill \(row.key.pid)"))
                     actions.append(.copy(label: "Copy PID", text: "\(row.key.pid)"))
-                    actions.append(.terminateProcess(key: row.key, name: row.agent.displayName))
-                } else {
-                    actions.append(.copy(label: "Copy status", text: "\(row.displayAgent) (\(row.worktree)) · \(subtitle)"))
-                }
-                let rowID: String
-                if row.key.pid > 0 {
-                    rowID = "row:\(panelID):procAgents:\(row.key.pid):\(row.key.startAbstime)"
-                } else {
-                    rowID = "row:\(panelID):procAgents:session:\(row.sessionId ?? row.worktree)"
+                    if row.state != .approval && row.state != .input && row.state != .error {
+                        actions.append(.terminateProcess(key: row.key, name: row.agent.displayName))
+                    }
                 }
                 return PeekTarget(
-                    id: rowID,
+                    id: agentRowID(row, panelID: panelID),
                     panelID: panelID,
                     kind: .row,
                     rect: rect,
@@ -701,7 +714,7 @@ public struct PeekHitMap: Equatable, Sendable {
                     attentionLevel: row.isAnomalous ? .needsYou : .nominal,
                     actions: [
                         .copy(label: "Copy endpoint", text: endpoint),
-                        .copy(label: "Copy kill", text: "kill \(row.pid)"),
+                        .copy(label: "Copy Quit Command", text: "kill \(row.pid)"),
                     ]
                 )
             }
@@ -721,7 +734,7 @@ public struct PeekHitMap: Equatable, Sendable {
                     attentionLevel: .nominal,
                     actions: [
                         .copy(label: "Copy PID", text: "\(row.pid)"),
-                        .copy(label: "Copy kill", text: "kill \(row.pid)"),
+                        .copy(label: "Copy Quit Command", text: "kill \(row.pid)"),
                     ]
                 )
             }
@@ -813,6 +826,8 @@ public enum PeekRewindCursor: Equatable, Sendable {
     /// Stable identifier (`JournalEvent.id`) so coalescing or ring eviction never silently
     /// switches the inspected bookmark under the user.
     case event(id: UInt64)
+    /// The menu captured this detail before the target disappeared or the journal wrapped.
+    case snapshot(JournalEvent)
 
     public var isLive: Bool {
         if case .live = self { return true }
@@ -823,10 +838,9 @@ public enum PeekRewindCursor: Equatable, Sendable {
     /// Returns the same `.event(id:)` when still present; if evicted (e.g. ring wrap or clear),
     /// falls back cleanly to `.live` so the user is never silently shown a different event.
     public func reconciled(with events: [JournalEvent]) -> PeekRewindCursor {
-        guard !events.isEmpty else { return .live }
         switch self {
-        case .live:
-            return .live
+        case .live, .snapshot:
+            return self
         case .event(let id):
             return events.contains(where: { $0.id == id }) ? self : .live
         }
@@ -836,7 +850,7 @@ public enum PeekRewindCursor: Equatable, Sendable {
     public func stepBackward(in events: [JournalEvent]) -> PeekRewindCursor {
         guard !events.isEmpty else { return .live }
         switch self {
-        case .live:
+        case .live, .snapshot:
             return .event(id: events[events.count - 1].id)
         case .event(let id):
             guard let idx = events.firstIndex(where: { $0.id == id }) else {
@@ -851,7 +865,7 @@ public enum PeekRewindCursor: Equatable, Sendable {
     public func stepForward(in events: [JournalEvent]) -> PeekRewindCursor {
         guard !events.isEmpty else { return .live }
         switch self {
-        case .live:
+        case .live, .snapshot:
             return .live
         case .event(let id):
             guard let idx = events.firstIndex(where: { $0.id == id }) else {
@@ -863,6 +877,7 @@ public enum PeekRewindCursor: Equatable, Sendable {
     }
 
     public func selectedEvent(in events: [JournalEvent]) -> JournalEvent? {
+        if case .snapshot(let event) = self { return event }
         guard case .event(let id) = self else { return nil }
         return events.first(where: { $0.id == id })
     }

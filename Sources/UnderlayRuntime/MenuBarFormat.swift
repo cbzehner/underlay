@@ -5,7 +5,8 @@ import Foundation
 /// menu-bar items never shift horizontally between ticks.
 public struct MenuBarFormatSpec: Equatable, Hashable, Codable, Sendable {
     public static let maxRawLength = 160
-    public static let maxRenderedLength = 48
+    // Allow one extra character per placeholder for the wider count and duration fields.
+    public static let maxRenderedLength = 48 + maxMetricSegments
     public static let maxMetricSegments = 6
 
     public static let presets: [(label: String, template: String)] = [
@@ -94,9 +95,9 @@ public struct MenuBarFormatSpec: Equatable, Hashable, Codable, Sendable {
         case .perSec: return 6
         case .watts: return 6
         case .signedWatts: return 7
-        case .duration: return 7
+        case .duration: return 8
         case .usd: return 7
-        case .count: return 5
+        case .count: return 6
         case .ms: return 6
         case .mbps: return 6
         case .int: return 4

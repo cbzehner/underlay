@@ -35,6 +35,8 @@ public final class TelemetryEngine {
     public private(set) var diskWriteHistory: RingBuffer<Double>
     public private(set) var netRttHistory: RingBuffer<Double>
     public private(set) var lastSnapshot: TelemetrySnapshot?
+    /// Nil for ticks that did not sample agent events. Not part of exported telemetry.
+    public private(set) var sampledHookStates: [String: AgentHookEventState]?
     public init(probe: SystemProbe, historyCapacity: Int = 120, maxSampleGapSeconds: Double = 60, networkIdleFloorBytesPerSec: Double = 1024, processSampler: ProcessSampler? = nil) {
         precondition(maxSampleGapSeconds.isFinite && maxSampleGapSeconds >= 0 && networkIdleFloorBytesPerSec.isFinite && networkIdleFloorBytesPerSec >= 0)
         self.probe = probe; self.processSampler = processSampler; maxGap = maxSampleGapSeconds; idleFloor = networkIdleFloorBytesPerSec
@@ -84,6 +86,9 @@ public final class TelemetryEngine {
         capabilities: SampleCapabilities, isOnBattery: Bool = false
     ) -> TelemetrySnapshot {
         let raw = probe.readSample(capabilities: capabilities)
+        sampledHookStates = capabilities.contains(.codingAgents)
+            ? CodingAgentProbeLogic.notableHookStates(sample: raw.agentEventFeed, wallUnixSeconds: wallUnixSeconds)
+            : nil
         if (capabilities.contains(.processes) || capabilities.contains(.codingAgents) || capabilities.contains(.devPulse)), let processSampler {
             let result = processSampler.sampleWithExtras(
                 at: monotonicNs,

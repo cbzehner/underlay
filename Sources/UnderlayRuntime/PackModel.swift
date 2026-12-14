@@ -282,7 +282,7 @@ public enum MetricID: String, CaseIterable, Codable, Sendable {
         case .netRttTarget: return "Optional RTT probe target label from local net-rtt.json feed"
         case .netRttHistory: return "Recent optional RTT latency series in milliseconds"
         case .procAgents: return "Active user-owned coding agent processes (agy, claude, codex, pi, opencode, aider, cursor-agent) and worktrees"
-        case .procAgentState: return "Coding agent fleet state (clear|idle|waiting|active|stalled|sampling|unavailable)"
+        case .procAgentState: return "Coding agent fleet state (clear|idle|waiting|active|stalled|approval|error|sampling|unavailable)"
         case .procAgentCount: return "Total detected active coding agent processes"
         case .procAgentActiveCount: return "Count of coding agents currently thinking or running tools"
         case .procAgentWaitingCount: return "Count of coding agents recently active and waiting for input"

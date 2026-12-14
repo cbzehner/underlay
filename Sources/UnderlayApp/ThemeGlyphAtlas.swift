@@ -196,6 +196,17 @@ final class GlyphAtlas {
         return Int(ceil(pen))
     }
 
+    /// Keep the title and state legible. Secondary readings fit as whole fields.
+    func headerDetails(_ text: String, maxPixelWidth: Int) -> String {
+        guard maxPixelWidth > 0 else { return "" }
+        var visible = text
+        while measureWidth(visible) > maxPixelWidth {
+            guard let separator = visible.range(of: " · ", options: .backwards) else { return "" }
+            visible.removeSubrange(separator.lowerBound...)
+        }
+        return visible
+    }
+
     func truncate(_ text: String, maxPixelWidth: Int) -> String {
         guard maxPixelWidth > 0 else { return "" }
         if measureWidth(text) <= maxPixelWidth { return text }

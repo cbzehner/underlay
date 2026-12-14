@@ -55,6 +55,97 @@ private final class PeekContentView: NSView {
     }
 }
 
+/// The menu captures the exact subject and a read-only fallback at the same instant.
+/// Opening Peek never changes the display's saved view.
+struct PeekInspection {
+    enum Destination {
+        case activity
+        case agent(CodingAgentRow)
+        case process(ProcessKey)
+        case panel(String)
+        case detail
+    }
+
+    let event: JournalEvent
+    let destination: Destination
+
+    init(event: JournalEvent) {
+        self.event = event
+        destination = .activity
+    }
+
+    init(signal: AttentionSignal, frame: TelemetryFrame?, metric: MetricID?, process: ProcessKey? = nil) {
+        var title = signal.title
+        var detail = signal.detail
+        if let process {
+            destination = .process(process)
+        } else if signal.sourceKey == "sys:agents" || metric == .procAgentState {
+            let row = frame?.snapshot.codingAgents?.agents
+                .filter { [.approval, .error, .stalled, .input].contains($0.state) }
+                .max { $0.state.severity < $1.state.severity }
+            if let row {
+                destination = .agent(row)
+                let name = row.agent.displayName.capitalized
+                switch row.state {
+                case .approval: title = "\(name) needs approval"
+                case .error: title = "\(name) reported an error"
+                case .stalled: title = "\(name) stalled"
+                case .input: title = "\(name) needs input"
+                default: break
+                }
+                if !row.worktree.isEmpty && row.worktree != "--" { title += " · \(row.worktree)" }
+                let context = [row.hookToolName, row.hookSummary].compactMap { $0 }.joined(separator: " · ")
+                if !context.isEmpty { detail = context }
+            } else {
+                destination = .detail
+            }
+        } else if let panelID = signal.panelID {
+            destination = .panel(panelID)
+        } else {
+            destination = .detail
+        }
+        event = JournalEvent(
+            id: 0, monotonicNs: frame?.snapshot.monotonicNs ?? 0,
+            wallUnixSeconds: frame?.snapshot.wallUnixSeconds ?? Date().timeIntervalSince1970,
+            kind: .attentionEntered, level: signal.level, sourceKey: signal.sourceKey,
+            summary: title, detail: detail, bookmark: frame.map(JournalSnapshotBookmark.from)
+        )
+    }
+
+    func awaitsSample(in frame: TelemetryFrame?, groups: MetricGroup) -> Bool {
+        let freshness: SampleFreshness?
+        switch destination {
+        case .agent where groups.contains(.codingAgents):
+            freshness = frame?.snapshot.codingAgents?.status.freshness
+        case .process where groups.contains(.processes):
+            freshness = frame?.snapshot.processes?.status.freshness
+        default:
+            return false
+        }
+        return freshness == nil || freshness == .baseline
+    }
+
+    func target(in map: PeekHitMap, frame: TelemetryFrame?, evaluated: EvaluatedRules) -> PeekTarget? {
+        switch destination {
+        case .agent(let row):
+            return map.target(for: row, in: frame?.snapshot.codingAgents)
+        case .process(let key):
+            guard frame?.snapshot.processes?.status.freshness == .live else { return nil }
+            return map.targets.first { target in
+                target.actions.contains { action in
+                    if case .ignoreRunaway(let subject, _) = action { return subject == key }
+                    return false
+                }
+            }
+        case .panel(let panel):
+            guard evaluated.provenance.contains(where: { $0.sourceKey == event.sourceKey }) else { return nil }
+            return map.targets.first { $0.kind == .panel && $0.panelID == panel }
+        case .activity, .detail:
+            return nil
+        }
+    }
+}
+
 // MARK: - HUD Peek Controller
 
 /// Reusable zero-TCC floating HUD Peek overlay with hold-to-glance, tap-to-latch,
@@ -72,7 +163,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     }
 
     private struct HeaderButtonHit {
-        enum Kind { case rewindBack, live, rewindForward, gridToggle, close }
+        enum Kind { case rewindBack, live, rewindForward, close }
         let rect: CGRect // in panel content view coordinates (bottom-left origin)
         let kind: Kind
     }
@@ -112,9 +203,10 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
 
     private var gesture = PeekGestureStateMachine()
     private var hitMap = PeekHitMap()
-    private var selectedTargetID: String?
+    private(set) var selectedTargetID: String?
     private var hoveredTargetID: String?
-    private var rewindCursor: PeekRewindCursor = .live
+    private(set) var rewindCursor: PeekRewindCursor = .live
+    private var inspectedAlert: PeekInspection?
 
     private var actionHits: [ActionPillHit] = []
     private var headerHits: [HeaderButtonHit] = []
@@ -176,6 +268,33 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         applyGestureEffect(effect)
     }
 
+    func inspect(_ selection: PeekInspection) {
+        if gesture.mode != .latched { toggleLatched() }
+        guard isVisible else { return }
+        toastMessage = nil
+        hoveredTargetID = nil
+        showLayoutDebug = false
+        if case .activity = selection.destination {
+            let event = selection.event
+            let cursor = PeekRewindCursor.event(id: event.id)
+            showActivity(cursor.selectedEvent(in: lastJournalEvents) != nil ? cursor : .snapshot(event))
+        } else {
+            rewindCursor = .live
+            inspectedAlert = selection
+            renderCurrentState(forceCanvas: false)
+        }
+    }
+
+    private func showActivity(_ cursor: PeekRewindCursor) {
+        inspectedAlert = nil
+        rewindCursor = cursor
+        toastMessage = nil
+        updateSelectionLayers()
+        drawLayoutDebugOverlay()
+        drawRewindOverlay()
+        drawHeaderAndFooter()
+    }
+
     func dismiss() {
         let effect = gesture.dismiss()
         applyGestureEffect(effect)
@@ -209,6 +328,10 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     ) {
         self.lastFrame = frame
         self.lastEvaluated = evaluated
+        if case .event = rewindCursor, rewindCursor.selectedEvent(in: journalEvents) == nil,
+           let prior = rewindCursor.selectedEvent(in: lastJournalEvents), !journalEvents.isEmpty {
+            rewindCursor = .snapshot(prior)
+        }
         self.lastJournalEvents = journalEvents
         self.lastQuietMode = quietMode
         self.rewindCursor = self.rewindCursor.reconciled(with: journalEvents)
@@ -321,6 +444,8 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         toastClearWork = nil
         toastMessage = nil
         hoveredTargetID = nil
+        inspectedAlert = nil
+        selectedTargetID = nil
         rewindCursor = .live
         presentingDisplayID = nil
         showLayoutDebug = false
@@ -659,6 +784,20 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             selectedTargetID = nil
         }
 
+        if let alert = inspectedAlert {
+            if let target = alert.target(in: hitMap, frame: lastFrame, evaluated: lastEvaluated) {
+                rewindCursor = .live
+                selectedTargetID = target.id
+            } else {
+                // Resuming a covered dashboard can take two samples. Keep showing
+                // captured details until we can check the original subject once.
+                if !alert.awaitsSample(in: lastFrame, groups: surfaceController?.requiredGroups ?? []) {
+                    inspectedAlert = nil
+                }
+                selectedTargetID = nil
+                rewindCursor = .snapshot(alert.event)
+            }
+        }
         updateSelectionLayers()
         drawLayoutDebugOverlay()
         drawRewindOverlay()
@@ -884,12 +1023,12 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             Self.fillRect(ptr, bpr: bpr, bufW: w, bufH: h, x: 0, y: 0, w: w, h: h, color: RGBA8(r: pal.bg.r, g: pal.bg.g, b: pal.bg.b, a: 245))
             Self.strokeBorder(ptr, bpr: bpr, bufW: w, bufH: h, x: 0, y: 0, w: w, h: h, thickness: borderPx, color: levelColor)
 
-            // Top eyebrow: REWIND BOOKMARK · kind · index/total
+            // Identify captured details separately from entries still in the journal.
             let idxLabel: String
             if let pos = self.rewindCursor.selectedPosition(in: self.lastJournalEvents) {
                 idxLabel = "EVENT \(pos.position)/\(pos.total)"
             } else {
-                idxLabel = "EVENT"
+                idxLabel = "RECORDED DETAIL"
             }
             let badge = "\(event.level.label.uppercased()) · \(idxLabel)"
             var y = pad
@@ -904,8 +1043,16 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             // Detail ("Why")
             if let detail = event.detail, !detail.isEmpty {
                 let maxChars = max(16, (w - pad * 2) / max(1, bodyAtlas.cellW))
-                bodyAtlas.drawText(Self.clip("Why: \(detail)", to: maxChars), x: pad, y: y, color: pal.muted, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
-                y += bodyAtlas.cellH + Int(10 * s)
+                var remaining = detail[...]
+                for line in 0..<3 where !remaining.isEmpty {
+                    let end = remaining.prefix(maxChars)
+                    let split = end.count < remaining.count ? (end.lastIndex(of: " ") ?? end.endIndex) : end.endIndex
+                    let text = line == 2 ? Self.clip(String(remaining), to: maxChars) : String(remaining[..<split])
+                    bodyAtlas.drawText(text, x: pad, y: y, color: pal.muted, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
+                    y += bodyAtlas.cellH
+                    remaining = remaining[split...].drop(while: { $0 == " " })
+                }
+                y += Int(8 * s)
             }
 
             // Divider
@@ -914,7 +1061,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
 
             // Compact Snapshot Bookmark metrics
             if let bm = event.bookmark {
-                smallAtlas.drawText("BOOKMARK SNAPSHOT AT EVENT", x: pad, y: y, color: pal.muted, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
+                smallAtlas.drawText("AT THE TIME", x: pad, y: y, color: pal.muted, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
                 y += smallAtlas.cellH + Int(6 * s)
 
                 var line1 = "CPU \(bm.cpuPercent)%  ·  MEM \(bm.memoryPercent)% (\(bm.memoryPressure.label))"
@@ -925,17 +1072,13 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
                 y += bodyAtlas.cellH + Int(6 * s)
 
                 if let culprit = bm.topCulpritName {
-                    var culpritLine = "Top culprit: \(culprit)"
+                    var culpritLine = "Top process  \(culprit)"
                     if let cpu = bm.topCulpritCpuPct { culpritLine += " \(Int(cpu.rounded()))%" }
                     if let pid = bm.topCulpritPid { culpritLine += " (PID \(pid))" }
                     bodyAtlas.drawText(Self.clip(culpritLine, to: maxChars), x: pad, y: y, color: pal.ok, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
                 }
             }
 
-            // Bottom hint inside card
-            let hint = "Press [ / ] to step timeline · L or LIVE to return to live telemetry"
-            let maxHint = max(16, (w - pad * 2) / max(1, smallAtlas.cellW))
-            smallAtlas.drawText(Self.clip(hint, to: maxHint), x: pad, y: max(y + Int(10 * s), h - pad - smallAtlas.cellH), color: pal.muted, into: ptr, bufW: w, bufH: h, bytesPerRow: bpr)
         }
     }
 
@@ -953,18 +1096,14 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         let smallAtlas = GlyphAtlasCache.shared.atlas(size: 10.0, scale: s, fontStyle: activeThemeStyle.bodyFont)
         let slotOrigin = slot.layer.frame.origin
 
-        let modeTag = gesture.mode == .glancing ? "GLANCE" : "PEEK"
-        let modeHint = gesture.mode == .glancing
-            ? "hold to preview · tap to lock"
-            : "↑↓ select · ↵ run · [ ] rewind · G grid · Esc close"
-        let titleLeft = "\(modeTag) · \(activePackName.uppercased())"
-
-        let eventCount = lastJournalEvents.count
-        let rewindLabel: String
-        if let pos = rewindCursor.selectedPosition(in: lastJournalEvents) {
-            rewindLabel = "REWIND \(pos.position)/\(pos.total)"
+        let titleLeft = "PEEK · \(activePackName.uppercased())"
+        let modeHint: String
+        if gesture.mode == .glancing {
+            modeHint = "Release to close · Tap to interact"
+        } else if rewindCursor.isLive {
+            modeHint = "Click to inspect · Esc to close"
         } else {
-            rewindLabel = eventCount > 0 ? "LIVE · \(eventCount) EVT" : "LIVE"
+            modeHint = "Recent Activity · Esc to close"
         }
 
         slot.drawAndPresent { ptr, bpr in
@@ -1007,15 +1146,16 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             }
 
             if self.gesture.mode == .latched {
-                addRightButton("ESC", kind: .close, accent: pal.muted, filled: false)
-                addRightButton("GRID", kind: .gridToggle, accent: self.showLayoutDebug ? pal.sky : pal.muted, filled: self.showLayoutDebug)
-            }
-            if eventCount > 0 {
-                addRightButton("]", kind: .rewindForward, accent: self.rewindCursor.isLive ? pal.muted : pal.ok, filled: false)
-                addRightButton(rewindLabel, kind: .live, accent: self.rewindCursor.isLive ? pal.ok : pal.warn, filled: true)
-                addRightButton("[", kind: .rewindBack, accent: pal.ok, filled: false)
-            } else {
-                addRightButton("LIVE", kind: .live, accent: pal.ok, filled: true)
+                addRightButton("CLOSE", kind: .close, accent: pal.muted, filled: false)
+                if !self.rewindCursor.isLive {
+                    addRightButton("LIVE", kind: .live, accent: pal.ok, filled: true)
+                    if let pos = self.rewindCursor.selectedPosition(in: self.lastJournalEvents) {
+                        if pos.position < pos.total { addRightButton("LATER", kind: .rewindForward, accent: pal.ink, filled: false) }
+                        if pos.position > 1 { addRightButton("EARLIER", kind: .rewindBack, accent: pal.ink, filled: false) }
+                    }
+                } else if !self.lastJournalEvents.isEmpty {
+                    addRightButton("RECENT ACTIVITY", kind: .rewindBack, accent: pal.ok, filled: false)
+                }
             }
 
             let hintBudget = cursorRight - hintX - Int(8 * s)
@@ -1047,16 +1187,12 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
                 secondaryLine = toast
                 secondaryColor = pal.ok
             } else {
-                secondaryLine = event.detail ?? "Historical EventJournal bookmark"
+                secondaryLine = event.detail ?? "Recorded activity"
                 secondaryColor = pal.muted
             }
-            var evActions: [PeekAction] = [
+            actions = [
                 .copy(label: "Copy Event", text: event.detail.map { "\(event.formattedLine()) — \($0)" } ?? event.formattedLine()),
             ]
-            if let pid = event.bookmark?.topCulpritPid {
-                evActions.append(.copy(label: "Copy PID \(pid)", text: "\(pid)"))
-            }
-            actions = evActions
         } else if showLayoutDebug, let sc = surfaceController {
             let plan = sc.plan
             primaryLine = "GRID DEBUG · \(sc.pack.id):\(sc.mode.rawValue) · theme \(sc.pack.themeStyle.themeKey)"
@@ -1073,7 +1209,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
                 secondaryLine = toast
                 secondaryColor = pal.ok
             } else if let why = target.whyHighlighted, !why.isEmpty {
-                secondaryLine = "WHY: \(why)"
+                secondaryLine = why
                 secondaryColor = target.attentionLevel == .needsYou ? pal.crit : pal.warn
             } else {
                 secondaryLine = target.subtitle ?? ""
@@ -1082,12 +1218,12 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             actions = Array(target.actions.prefix(5))
         } else if surfaceController == nil {
             primaryLine = "Raster budget reached on active displays"
-            secondaryLine = toastMessage ?? "Switch a display view to Compact or Off to render Peek canvas (press [ ] for Rewind)"
+            secondaryLine = toastMessage ?? "Choose Compact on a display to make room for Peek."
             secondaryColor = pal.warn
             actions = []
         } else {
-            primaryLine = "No interactive targets on current canvas"
-            secondaryLine = toastMessage ?? "Waiting for telemetry sample…"
+            primaryLine = "Waiting for data"
+            secondaryLine = toastMessage ?? "Your dashboard will update automatically."
             secondaryColor = pal.muted
             actions = []
         }
@@ -1167,19 +1303,9 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         // 1. Header buttons (rewind / live / close)
         if let btn = headerHits.first(where: { $0.rect.contains(pt) }) {
             switch btn.kind {
-            case .rewindBack:
-                rewindCursor = rewindCursor.stepBackward(in: lastJournalEvents)
-                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
-            case .rewindForward:
-                rewindCursor = rewindCursor.stepForward(in: lastJournalEvents)
-                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
-            case .live:
-                rewindCursor = .live
-                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
-            case .gridToggle:
-                guard rewindCursor.isLive else { return }
-                showLayoutDebug.toggle()
-                drawLayoutDebugOverlay(); drawHeaderAndFooter()
+            case .rewindBack: showActivity(rewindCursor.stepBackward(in: lastJournalEvents))
+            case .rewindForward: showActivity(rewindCursor.stepForward(in: lastJournalEvents))
+            case .live: showActivity(.live)
             case .close:
                 dismiss()
             }
@@ -1196,6 +1322,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         guard rewindCursor.isLive,
               let cPt = canvasPoint(fromViewPoint: pt),
               let hit = hitMap.hitTest(point: cPt) else { return }
+        inspectedAlert = nil
         selectedTargetID = hit.id
         updateSelectionLayers()
         drawFooter()
@@ -1208,12 +1335,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         guard gesture.mode == .latched else { return false }
         switch event.keyCode {
         case 53: // Escape
-            if !rewindCursor.isLive {
-                rewindCursor = .live
-                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
-            } else {
-                dismiss()
-            }
+            dismiss()
             return true
         case 126, 123: // Up / Left
             if rewindCursor.isLive { stepSelection(delta: -1) }
@@ -1239,12 +1361,10 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
         guard let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else { return false }
         switch chars {
         case "[":
-            rewindCursor = rewindCursor.stepBackward(in: lastJournalEvents)
-            updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
+            showActivity(rewindCursor.stepBackward(in: lastJournalEvents))
             return true
         case "]":
-            rewindCursor = rewindCursor.stepForward(in: lastJournalEvents)
-            updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
+            showActivity(rewindCursor.stepForward(in: lastJournalEvents))
             return true
         case "g":
             if rewindCursor.isLive {
@@ -1253,10 +1373,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
             }
             return true
         case "l":
-            if !rewindCursor.isLive {
-                rewindCursor = .live
-                updateSelectionLayers(); drawLayoutDebugOverlay(); drawRewindOverlay(); drawHeaderAndFooter()
-            }
+            if !rewindCursor.isLive { showActivity(.live) }
             return true
         case "1", "2", "3", "4", "5":
             if let num = Int(chars), let pill = actionHits.first(where: { $0.index == num - 1 }) {
@@ -1272,6 +1389,7 @@ final class PeekHUDController: NSObject, NSWindowDelegate {
     private func stepSelection(delta: Int) {
         let cur = hitMap.indexOf(targetID: selectedTargetID)
         if let next = hitMap.indexAfter(cur, delta: delta) {
+            inspectedAlert = nil
             selectedTargetID = hitMap.targets[next].id
             updateSelectionLayers()
             drawFooter()

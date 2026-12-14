@@ -1,5 +1,4 @@
 import Darwin
-import Dispatch
 import Foundation
 
 public struct PackDescriptor: Equatable, Sendable {
@@ -14,218 +13,192 @@ public struct PackDescriptor: Equatable, Sendable {
 public final class PackStore {
     public let packsDirectory: URL
     private let sentinelURL: URL
-    private let queue = DispatchQueue(label: "UnderlayRuntime.PackStore")
+    private let directory: JSONDirectory
     private let lock = NSLock()
-    private var builtIns: [String: PackDescriptor] = [:]
-    private var userPacks: [String: PackDescriptor] = [:]
-    private var userPackSources: [String: Data] = [:]
-    private var lastGoodUserPacks: [String: PackDescriptor] = [:]
-    private var lastGoodUserSources: [String: Data] = [:]
-    private var themedPackCache: [(packID: String, theme: PackTheme, pack: CompiledPack)] = []
-    private var lastErrors: [String: String] = [:]
-    private var source: DispatchSourceFileSystemObject?
-    private var debounce: DispatchWorkItem?
-    private var onChange: (() -> Void)?
+    private let reloadLock = NSLock()
+    private var files: [PackFile] = []
+    private var directoryError: String?
+    private var catalogs: [String: Catalog] = [:]
     private var _activeTheme: PackTheme
 
+    private struct PackFile {
+        let url: URL
+        let id: String?
+        let data: Result<Data, Error>
+
+        init(url: URL, root: URL) {
+            self.url = url
+            data = Result { try PackCompiler.loadPackFile(at: url, withinRoot: root) }
+            // An ID identifies a failed assignment for diagnostics. Only the compiler
+            // can admit a file to the list of selectable views.
+            let object = try? JSONSerialization.jsonObject(with: data.get(), options: [.json5Allowed]) as? [String: Any]
+            id = object?["id"] as? String
+        }
+    }
+
+    private struct Catalog {
+        let theme: PackTheme
+        var builtIns: [String: PackDescriptor] = [:]
+        var users: [String: (descriptor: PackDescriptor, data: Data)] = [:]
+        var errors: [URL: String] = [:]
+
+        init(theme: PackTheme, files: [PackFile]) {
+            self.theme = theme
+            for src in BuiltInPacks.all {
+                if case .success(let pack) = PackCompiler.compile(data: Data(src.json5.utf8), theme: theme) {
+                    builtIns[src.id] = PackDescriptor(id: src.id, name: src.name, description: src.description, isUserPack: false, fileURL: nil, pack: pack)
+                }
+            }
+            reload(files)
+        }
+
+        var fallback: PackDescriptor { builtIns[BuiltInPacks.defaultID] ?? builtIns.values.first! }
+
+        func descriptor(_ id: String) -> PackDescriptor? {
+            users[id]?.descriptor ?? builtIns[id]
+        }
+
+        mutating func reload(_ files: [PackFile]) {
+            let prior = users
+            users = [:]
+            errors = [:]
+            for file in files {
+                do {
+                    let data = try file.data.get()
+                    let pack = try PackStore.compileUserPack(data, theme: theme)
+                    guard users[pack.id] == nil else { throw PackValidationError("Duplicate pack id '\(pack.id)'") }
+                    let descriptor = PackDescriptor(id: pack.id, name: pack.name, description: pack.description, isUserPack: true, fileURL: file.url, pack: pack)
+                    users[pack.id] = (descriptor, data)
+                } catch {
+                    errors[file.url] = error.localizedDescription
+                }
+            }
+            // Retain only this theme's last valid version of a still-present, broken file.
+            // Never restore a deleted file or let an old ID shadow a successful rename.
+            for (id, old) in prior where users[id] == nil {
+                guard let url = old.descriptor.fileURL, errors[url] != nil,
+                      let file = files.first(where: { $0.url == url }),
+                      file.id == nil || file.id == id else { continue }
+                users[id] = old
+            }
+        }
+    }
+
+    private static func compileUserPack(_ data: Data, theme: PackTheme) throws -> CompiledPack {
+        let pack = try PackCompiler.compile(data: data, theme: theme, overrideExistingTokens: false).get()
+        guard BuiltInPacks.source(id: pack.id) == nil else {
+            throw PackValidationError("User pack id '\(pack.id)' cannot shadow built-in pack")
+        }
+        let laptop = PackCompiler.standardDisplayFixtures[0]
+        for mode in [PackMode.full, .compact] {
+            _ = try PackCompiler.resolveLayout(pack: pack, mode: mode, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
+        }
+        return pack
+    }
+
     public var activeTheme: PackTheme {
-        lock.lock(); defer { lock.unlock() }
-        return _activeTheme
+        lock.withLock { _activeTheme }
     }
 
     public init(packsDirectory: URL, sentinelDirectory: URL? = nil, theme: PackTheme = .default) {
         self.packsDirectory = packsDirectory
+        directory = JSONDirectory(root: packsDirectory, basename: "pack")
         self.sentinelURL = (sentinelDirectory ?? packsDirectory.deletingLastPathComponent()).appendingPathComponent("boot.sentinel")
         self._activeTheme = theme
-        compileBuiltInsLocked(theme: theme)
         reloadUserPacks()
     }
 
     public func setTheme(_ theme: PackTheme) {
-        lock.lock()
-        let changed = _activeTheme != theme
-        _activeTheme = theme
-        if changed {
-            compileBuiltInsLocked(theme: theme)
-            themedPackCache.removeAll()
-        }
-        lock.unlock()
-        if changed {
-            reloadUserPacks()
+        lock.withLock {
+            _activeTheme = theme
+            _ = catalogLocked(theme)
         }
     }
 
-    private func compileBuiltInsLocked(theme: PackTheme) {
-        var next: [String: PackDescriptor] = [:]
-        for src in BuiltInPacks.all {
-            if case .success(let compiled) = PackCompiler.compile(data: Data(src.json5.utf8), theme: theme) {
-                next[src.id] = PackDescriptor(id: src.id, name: src.name, description: src.description, isUserPack: false, fileURL: nil, pack: compiled)
-            }
+    private func catalogLocked(_ requested: PackTheme?) -> Catalog {
+        let theme = requested ?? _activeTheme
+        if let cached = catalogs[theme.themeKey], cached.theme == theme { return cached }
+        // Bound retained variants even if many custom themes are previewed.
+        if catalogs.count >= 16, catalogs[theme.themeKey] == nil,
+           let key = catalogs.keys.first(where: { $0 != _activeTheme.themeKey }) {
+            catalogs.removeValue(forKey: key)
         }
-        builtIns = next
-    }
-
-    private func fallbackDescriptorLocked() -> PackDescriptor {
-        if let preferred = builtIns[BuiltInPacks.defaultID] { return preferred }
-        return builtIns.values.first!
+        let catalog = Catalog(theme: theme, files: files)
+        catalogs[theme.themeKey] = catalog
+        return catalog
     }
 
     public var fallbackDescriptor: PackDescriptor {
-        lock.lock(); defer { lock.unlock() }
-        return fallbackDescriptorLocked()
+        lock.withLock { catalogLocked(nil).fallback }
     }
 
-    public var fallbackPack: CompiledPack {
-        fallbackDescriptor.pack
-    }
+    public var fallbackPack: CompiledPack { fallbackDescriptor.pack }
 
-    public func allDescriptors() -> [PackDescriptor] {
-        lock.lock(); defer { lock.unlock() }
-        let builtInOrder = BuiltInPacks.all.compactMap { builtIns[$0.id] }
-        let userList = userPacks.values.sorted { $0.id < $1.id }
-        return builtInOrder + userList
-    }
-
-    public func pack(id: String) -> PackDescriptor? {
-        lock.lock(); defer { lock.unlock() }
-        if let user = userPacks[id] { return user }
-        return builtIns[id]
-    }
-
-    public func resolveDescriptor(for id: String, bootFallback: Bool = false) -> PackDescriptor {
-        lock.lock(); defer { lock.unlock() }
-        if !bootFallback {
-            if let user = userPacks[id] { return user }
-            if let builtIn = builtIns[id] { return builtIn }
+    public func allDescriptors(theme: PackTheme? = nil) -> [PackDescriptor] {
+        lock.withLock {
+            let catalog = catalogLocked(theme)
+            return BuiltInPacks.all.compactMap { catalog.builtIns[$0.id] }
+                + catalog.users.values.map(\.descriptor).sorted { $0.id < $1.id }
         }
-        return fallbackDescriptorLocked()
     }
 
-    /// Resolves a compiled pack using an arbitrary per-display `PackTheme` (built-in or custom),
-    /// reusing the default theme cache when `theme == activeTheme` and caching alternate themes.
+    public func pack(id: String, theme: PackTheme? = nil) -> PackDescriptor? {
+        lock.withLock { catalogLocked(theme).descriptor(id) }
+    }
+
+    public func resolveDescriptor(for id: String, theme: PackTheme? = nil, bootFallback: Bool = false) -> PackDescriptor {
+        lock.withLock {
+            let catalog = catalogLocked(theme)
+            return bootFallback ? catalog.fallback : catalog.descriptor(id) ?? catalog.fallback
+        }
+    }
+
     public func resolvePack(for id: String, theme: PackTheme, bootFallback: Bool = false) -> (pack: CompiledPack, isUserPack: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        if theme == _activeTheme {
-            if !bootFallback {
-                if let user = userPacks[id] { return (user.pack, true) }
-                if let builtIn = builtIns[id] { return (builtIn.pack, false) }
-            }
-            let fb = fallbackDescriptorLocked()
-            return (fb.pack, fb.isUserPack)
-        }
-
-        let targetID: String
-        let isUser: Bool
-        let rawData: Data?
-        if !bootFallback, let userData = userPackSources[id], userPacks[id] != nil {
-            targetID = id
-            isUser = true
-            rawData = userData
-        } else if !bootFallback, let src = BuiltInPacks.source(id: id) {
-            targetID = id
-            isUser = false
-            rawData = Data(src.json5.utf8)
-        } else {
-            let fbID = BuiltInPacks.defaultID
-            targetID = fbID
-            isUser = false
-            rawData = BuiltInPacks.source(id: fbID).map { Data($0.json5.utf8) }
-        }
-
-        if let hit = themedPackCache.first(where: { $0.packID == targetID && $0.theme == theme }) {
-            return (hit.pack, isUser)
-        }
-        if let rawData,
-           case .success(let compiled) = PackCompiler.compile(data: rawData, theme: theme, overrideExistingTokens: !isUser) {
-            if themedPackCache.count >= 32 {
-                themedPackCache.removeFirst()
-            }
-            themedPackCache.append((packID: targetID, theme: theme, pack: compiled))
-            return (compiled, isUser)
-        }
-        let fb = fallbackDescriptorLocked()
-        return (fb.pack, fb.isUserPack)
+        let descriptor = resolveDescriptor(for: id, theme: theme, bootFallback: bootFallback)
+        return (descriptor.pack, descriptor.isUserPack)
     }
 
     public func fallbackPack(theme: PackTheme) -> CompiledPack {
-        resolvePack(for: BuiltInPacks.defaultID, theme: theme, bootFallback: true).pack
+        lock.withLock { catalogLocked(theme).fallback.pack }
     }
 
-    public func lastErrorSummary() -> String? {
-        lock.lock(); defer { lock.unlock() }
-        guard let first = lastErrors.keys.sorted().first, let msg = lastErrors[first] else { return nil }
-        return "\(first): \(msg)"
+    public func validationError(for id: String, theme: PackTheme) -> String? {
+        lock.withLock {
+            let catalog = catalogLocked(theme)
+            let url = catalog.users[id]?.descriptor.fileURL ?? files.first(where: { $0.id == id })?.url
+            return url.flatMap { catalog.errors[$0] }
+        }
+    }
+
+    public func lastErrorSummary(excludingPackIDs: Set<String> = []) -> String? {
+        lock.withLock {
+            if let directoryError { return directoryError }
+            let catalog = catalogLocked(nil)
+            for file in files {
+                if let id = file.id, excludingPackIDs.contains(id) { continue }
+                guard let error = catalog.errors[file.url],
+                      catalogs.values.allSatisfy({ $0.errors[file.url] != nil }) else { continue }
+                return "\(file.url.lastPathComponent): \(error)"
+            }
+            return nil
+        }
     }
 
     public func reloadUserPacks() {
-        let themeSnapshot = activeTheme
-        var discovered: [String: PackDescriptor] = [:]
-        var discoveredSources: [String: Data] = [:]
-        var errors: [String: String] = [:]
-        var failedPaths = Set<String>()
-        let fm = FileManager.default
-        if let items = try? fm.contentsOfDirectory(at: packsDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
-            var candidates: [URL] = []
-            for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let ext = item.pathExtension.lowercased()
-                if ["json", "json5", "jsonc"].contains(ext) {
-                    candidates.append(item)
-                } else if (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                    for name in ["pack.json5", "pack.json", "pack.jsonc"] {
-                        let candidate = item.appendingPathComponent(name)
-                        if fm.fileExists(atPath: candidate.path) {
-                            candidates.append(candidate)
-                            break
-                        }
-                    }
-                }
-            }
-            for file in candidates {
-                let label = file.lastPathComponent
-                do {
-                    let data = try PackCompiler.loadPackFile(at: file, withinRoot: packsDirectory)
-                    let compiled = try PackCompiler.compile(data: data, theme: themeSnapshot, overrideExistingTokens: false).get()
-                    guard BuiltInPacks.source(id: compiled.id) == nil else {
-                        errors[label] = "User pack id '\(compiled.id)' cannot shadow built-in pack"
-                        failedPaths.insert(file.standardizedFileURL.path)
-                        continue
-                    }
-                    // Pre-verify at least laptop geometry so invalid layout edits don't replace last-known-good.
-                    let laptop = PackCompiler.standardDisplayFixtures[0]
-                    _ = try PackCompiler.resolveLayout(pack: compiled, mode: .full, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
-                    _ = try PackCompiler.resolveLayout(pack: compiled, mode: .compact, displaySize: laptop.size, visibleRect: laptop.visibleRect, backingScale: laptop.backingScale)
-                    let desc = PackDescriptor(id: compiled.id, name: compiled.name, description: compiled.description, isUserPack: true, fileURL: file, pack: compiled)
-                    discovered[compiled.id] = desc
-                    discoveredSources[compiled.id] = data
-                } catch {
-                    errors[label] = error.localizedDescription
-                    failedPaths.insert(file.standardizedFileURL.path)
-                }
-            }
-        }
-        lock.lock()
-        // If setTheme changed the active theme while this reload was in flight, drop stale results.
-        guard _activeTheme == themeSnapshot else {
-            lock.unlock()
+        reloadLock.lock(); defer { reloadLock.unlock() }
+        let discovered: [PackFile]
+        do {
+            discovered = try directory.files().map { PackFile(url: $0.url, root: packsDirectory) }
+        } catch {
+            lock.withLock { directoryError = error.localizedDescription }
             return
         }
-        // Keep last-known-good ONLY for files that failed validation in this reload (never ghost renamed IDs).
-        for (id, prev) in lastGoodUserPacks where discovered[id] == nil {
-            if let file = prev.fileURL, failedPaths.contains(file.standardizedFileURL.path) {
-                discovered[id] = prev
-                if let prevData = lastGoodUserSources[id] {
-                    discoveredSources[id] = prevData
-                }
-            }
+        lock.withLock {
+            directoryError = nil
+            files = discovered
+            for key in catalogs.keys { catalogs[key]?.reload(discovered) }
+            _ = catalogLocked(nil)
         }
-        userPacks = discovered
-        userPackSources = discoveredSources
-        lastGoodUserPacks = discovered
-        lastGoodUserSources = discoveredSources
-        themedPackCache.removeAll()
-        lastErrors = errors
-        lock.unlock()
     }
 
     private static func stripBuiltInTokensBlock(from source: String) throws -> String {
@@ -239,10 +212,12 @@ public final class PackStore {
         return ns.replacingCharacters(in: match.range, with: comment)
     }
 
-    public func duplicatePack(id: String) throws -> (id: String, url: URL) {
+    public func duplicatePack(id: String, theme: PackTheme? = nil) throws -> (id: String, url: URL) {
         let baseSource: String
-        if let user = pack(id: id), user.isUserPack, let url = user.fileURL {
-            baseSource = try String(contentsOf: url, encoding: .utf8)
+        let targetTheme = theme ?? activeTheme
+        let data = lock.withLock { catalogLocked(targetTheme).users[id]?.data }
+        if let data, let source = String(data: data, encoding: .utf8) {
+            baseSource = source
         } else if let builtIn = BuiltInPacks.source(id: id) {
             baseSource = try Self.stripBuiltInTokensBlock(from: builtIn.json5)
         } else {
@@ -253,7 +228,7 @@ public final class PackStore {
         let basePrefix = String("my-\(stem)".prefix(42))
         var suffix = 1
         var newID = basePrefix
-        while pack(id: newID) != nil || FileManager.default.fileExists(atPath: packsDirectory.appendingPathComponent("\(newID).json5").path) {
+        while lock.withLock({ files.contains { $0.id == newID } }) || FileManager.default.fileExists(atPath: packsDirectory.appendingPathComponent("\(newID).json5").path) {
             suffix += 1
             newID = "\(basePrefix)-\(suffix)"
         }
@@ -264,7 +239,7 @@ public final class PackStore {
             throw PackValidationError("Could not rewrite pack id in duplicated source")
         }
         let updated = regex.stringByReplacingMatches(in: baseSource, range: match.range, withTemplate: "$1\(newID)$2")
-        let compiled = try PackCompiler.compile(data: Data(updated.utf8), theme: activeTheme, overrideExistingTokens: false).get()
+        let compiled = try Self.compileUserPack(Data(updated.utf8), theme: targetTheme)
         guard compiled.id == newID else {
             throw PackValidationError("Duplicated pack id mismatch")
         }
@@ -272,7 +247,7 @@ public final class PackStore {
         let tmp = packsDirectory.appendingPathComponent(".\(newID)-\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: tmp) }
         try Data(updated.utf8).write(to: tmp, options: .withoutOverwriting)
-        guard rename(tmp.path, target.path) == 0 else {
+        guard renamex_np(tmp.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         reloadUserPacks()
@@ -293,45 +268,12 @@ public final class PackStore {
     }
 
     public func startWatching(onChange: @escaping () -> Void) {
-        try? FileManager.default.createDirectory(at: packsDirectory, withIntermediateDirectories: true)
-        lock.lock()
-        defer { lock.unlock() }
-        self.onChange = onChange
-        guard source == nil else { return }
-        let fd = open(packsDirectory.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib], queue: queue)
-        src.setEventHandler { [weak self] in self?.scheduleReload() }
-        src.setCancelHandler { close(fd) }
-        source = src
-        src.resume()
-    }
-
-    private func scheduleReload() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard source != nil else { return }
-        debounce?.cancel()
-        let work = DispatchWorkItem { [weak self] in
+        directory.startWatching { [weak self] in
             guard let self else { return }
             self.reloadUserPacks()
-            self.lock.lock()
-            let cb = self.onChange
-            self.lock.unlock()
-            cb?()
+            onChange()
         }
-        debounce = work
-        queue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    public func stopWatching() {
-        lock.lock()
-        debounce?.cancel(); debounce = nil
-        let old = source; source = nil
-        onChange = nil
-        lock.unlock()
-        old?.cancel()
-    }
-
-    deinit { stopWatching() }
+    public func stopWatching() { directory.stopWatching() }
 }

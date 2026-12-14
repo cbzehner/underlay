@@ -286,7 +286,7 @@ def count_git_worktrees(roots: list[Path], max_repos: int = 48) -> tuple[int, in
     for repo in seen_dirs:
         try:
             proc = subprocess.run(
-                [git_exe, "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+                [git_exe, "-C", str(repo), "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
                 capture_output=True,
                 text=True,
                 timeout=1.5,

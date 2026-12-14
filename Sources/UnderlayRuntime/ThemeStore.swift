@@ -1,6 +1,5 @@
 import CoreFoundation
 import Darwin
-import Dispatch
 import Foundation
 
 // MARK: - Declarative Theme Validation & WCAG Linting
@@ -76,12 +75,8 @@ public enum ThemeCompiler {
     public static let brightWallpaper = RGBA8(r: 200, g: 204, b: 212)
 
     public static func loadThemeFile(at url: URL, withinRoot root: URL? = nil) throws -> Data {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        if let root {
-            let base = root.resolvingSymlinksInPath().standardizedFileURL.path
-            guard path.hasPrefix(base == "/" ? "/" : base + "/") else {
-                throw ThemeValidationError("Theme file escapes allowed themes directory")
-            }
+        guard let path = JSONDirectory.resolvedPath(for: url, within: root) else {
+            throw ThemeValidationError("Theme file escapes allowed themes directory")
         }
         let resolved = URL(fileURLWithPath: path)
         let values = try resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -433,20 +428,15 @@ public enum ThemeCompiler {
 
 public final class ThemeStore {
     public let themesDirectory: URL
-    private let queue = DispatchQueue(label: "UnderlayRuntime.ThemeStore")
+    private let directory: JSONDirectory
     private let lock = NSLock()
     private var userThemes: [String: PackTheme] = [:]
-    private var lastGoodUserThemes: [String: PackTheme] = [:]
     private var lastErrors: [String: String] = [:]
-    private var source: DispatchSourceFileSystemObject?
-    private var childSources: [String: DispatchSourceFileSystemObject] = [:]
-    private var watchedChildPaths: [String] = []
-    private var debounce: DispatchWorkItem?
-    private var onChange: (() -> Void)?
-    private static let maxWatchedChildNodes = 64
+    private let reloadLock = NSLock()
 
     public init(themesDirectory: URL) {
         self.themesDirectory = themesDirectory
+        directory = JSONDirectory(root: themesDirectory, basename: "theme")
         reloadUserThemes()
     }
 
@@ -486,33 +476,12 @@ public final class ThemeStore {
     }
 
     public func reloadUserThemes() {
+        reloadLock.lock(); defer { reloadLock.unlock() }
         var discovered: [String: PackTheme] = [:]
         var errors: [String: String] = [:]
         var failedPaths = Set<String>()
-        var childWatchTargets: [String] = []
-        let fm = FileManager.default
-        if let items = try? fm.contentsOfDirectory(at: themesDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
-            var candidates: [(label: String, url: URL)] = []
-            for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let ext = item.pathExtension.lowercased()
-                if ["json", "json5", "jsonc"].contains(ext) {
-                    candidates.append((item.lastPathComponent, item))
-                    childWatchTargets.append(item.path)
-                } else if (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                    childWatchTargets.append(item.path)
-                    for name in ["theme.json5", "theme.json", "theme.jsonc"] {
-                        let candidate = item.appendingPathComponent(name)
-                        if fm.fileExists(atPath: candidate.path) {
-                            candidates.append(("\(item.lastPathComponent)/\(name)", candidate))
-                            childWatchTargets.append(candidate.path)
-                            break
-                        }
-                    }
-                }
-            }
-            for entry in candidates {
-                let label = entry.label
-                let file = entry.url
+        do {
+            for (label, file) in try directory.files() {
                 do {
                     let data = try ThemeCompiler.loadThemeFile(at: file, withinRoot: themesDirectory)
                     let compiled = try ThemeCompiler.compile(data: data, fileURL: file).get()
@@ -527,123 +496,29 @@ public final class ThemeStore {
                     failedPaths.insert(file.standardizedFileURL.path)
                 }
             }
+        } catch {
+            lock.withLock { lastErrors = [themesDirectory.lastPathComponent: error.localizedDescription] }
+            return
         }
         lock.lock()
         // Keep last-known-good only for files that failed validation in this reload.
-        for (id, prev) in lastGoodUserThemes where discovered[id] == nil {
+        for (id, prev) in userThemes where discovered[id] == nil {
             if let file = prev.fileURL, failedPaths.contains(file.standardizedFileURL.path) {
                 discovered[id] = prev
             }
         }
         userThemes = discovered
-        lastGoodUserThemes = discovered
         lastErrors = errors
-        watchedChildPaths = Array(childWatchTargets.prefix(Self.maxWatchedChildNodes))
-        let isWatching = (source != nil)
-        let toRefresh = watchedChildPaths
         lock.unlock()
-        if isWatching {
-            refreshChildWatchers(paths: toRefresh)
-        }
     }
 
     public func startWatching(onChange: @escaping () -> Void) {
-        try? FileManager.default.createDirectory(at: themesDirectory, withIntermediateDirectories: true)
-        lock.lock()
-        self.onChange = onChange
-        let alreadyStarted = (source != nil)
-        if !alreadyStarted {
-            let fd = open(themesDirectory.path, O_EVTONLY | O_CLOEXEC)
-            if fd >= 0 {
-                let src = DispatchSource.makeFileSystemObjectSource(
-                    fileDescriptor: fd,
-                    eventMask: [.write, .rename, .delete, .attrib, .extend],
-                    queue: queue
-                )
-                src.setEventHandler { [weak self] in self?.scheduleReload() }
-                src.setCancelHandler { close(fd) }
-                source = src
-                src.resume()
-            }
-        }
-        let paths = watchedChildPaths
-        let active = (source != nil)
-        lock.unlock()
-        if active {
-            refreshChildWatchers(paths: paths)
-        }
-    }
-
-    private func refreshChildWatchers(paths: [String]) {
-        let desired = Set(paths)
-        lock.lock()
-        guard source != nil else {
-            lock.unlock()
-            return
-        }
-        var cancelled: [DispatchSourceFileSystemObject] = []
-        for (path, existing) in childSources where !desired.contains(path) {
-            cancelled.append(existing)
-            childSources.removeValue(forKey: path)
-        }
-        for path in paths where childSources[path] == nil {
-            let fd = open(path, O_EVTONLY | O_CLOEXEC)
-            guard fd >= 0 else { continue }
-            let src = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .rename, .delete, .attrib, .extend],
-                queue: queue
-            )
-            src.setEventHandler { [weak self] in
-                guard let self else { return }
-                let flags = src.data
-                if flags.contains(.delete) || flags.contains(.rename) {
-                    // Drop the stale file descriptor watcher so the next reload re-arms it on the new inode.
-                    self.lock.lock()
-                    if self.childSources[path] === src {
-                        self.childSources.removeValue(forKey: path)
-                    }
-                    self.lock.unlock()
-                    src.cancel()
-                }
-                self.scheduleReload()
-            }
-            src.setCancelHandler { close(fd) }
-            childSources[path] = src
-            src.resume()
-        }
-        lock.unlock()
-        cancelled.forEach { $0.cancel() }
-    }
-
-    private func scheduleReload() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard source != nil else { return }
-        debounce?.cancel()
-        let work = DispatchWorkItem { [weak self] in
+        directory.startWatching { [weak self] in
             guard let self else { return }
             self.reloadUserThemes()
-            self.lock.lock()
-            let cb = self.onChange
-            self.lock.unlock()
-            cb?()
+            onChange()
         }
-        debounce = work
-        queue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    public func stopWatching() {
-        lock.lock()
-        debounce?.cancel(); debounce = nil
-        let old = source; source = nil
-        let oldChildren = Array(childSources.values)
-        childSources.removeAll()
-        onChange = nil
-        lock.unlock()
-        old?.cancel()
-        oldChildren.forEach { $0.cancel() }
-    }
-
-    deinit { stopWatching() }
+    public func stopWatching() { directory.stopWatching() }
 }

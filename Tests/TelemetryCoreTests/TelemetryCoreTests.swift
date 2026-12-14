@@ -1486,6 +1486,17 @@ import Testing
         let evaluated = CodingAgentProbeLogic.evaluateAgentEventFeed(sample: .loaded(feed), wallUnixSeconds: now)
         #expect(evaluated.freshness == .live)
         #expect(evaluated.sessions.map(\.sessionId).sorted() == ["s-claude-1", "s-codex-cwd", "s-dead-pid", "s-remote"])
+        let initial = CodingAgentProbeLogic.notableHookStates(sample: .loaded(feed), wallUnixSeconds: now)
+        #expect(initial == ["s-claude-1": .waitingApproval, "s-dead-pid": .waitingApproval, "s-remote": .waitingInput])
+        var changed = feed
+        changed.sessions[1].state = .thinking
+        changed.sessions[0].updatedAtUnixSeconds = now
+        #expect(CodingAgentProbeLogic.notableHookStates(sample: .loaded(changed), wallUnixSeconds: now) == initial)
+        changed.sessions[0].state = .idle
+        #expect(CodingAgentProbeLogic.notableHookStates(sample: .loaded(changed), wallUnixSeconds: now) != initial)
+        changed.sessions[0].state = .error
+        #expect(CodingAgentProbeLogic.notableHookStates(sample: .loaded(changed), wallUnixSeconds: now) != initial)
+        #expect(CodingAgentProbeLogic.notableHookStates(sample: .missing, wallUnixSeconds: now).isEmpty)
 
         // Merge with Tier-1 processes:
         // - PID 4100 matches exact pid+startAbstime -> upgraded to .hook + .approval
@@ -1658,5 +1669,169 @@ import Testing
             Issue.record("Expected 0755 feeds directory to be rejected")
             return
         }
+    }
+
+    @Test func codingAgentHookMergePassOrderingAndGroupingHonesty() throws {
+        let now = 1_765_240_500.0
+        let repoPath = "/Users/dev/work/shared"
+
+        // 1. Exact PID hook must reserve its process before PID-less worktree hooks run,
+        // so a lower-severity PID match does not overwrite a higher-severity PID-less worktree match
+        // AND a PID-less worktree match cannot steal a row that has an exact PID hook.
+        let pidRow = CodingAgentRow(
+            key: ProcessKey(pid: 5100, startAbstime: 7001),
+            agent: .claude, worktree: "shared", state: .idle,
+            cpuPercent: 1.0, footprintBytes: 120 * 1_048_576, worktreePath: repoPath
+        )
+        let otherRow = CodingAgentRow(
+            key: ProcessKey(pid: 5200, startAbstime: 7002),
+            agent: .claude, worktree: "shared", state: .idle,
+            cpuPercent: 1.0, footprintBytes: 110 * 1_048_576, worktreePath: repoPath
+        )
+        let pidIdleHook = RawAgentEventEntry(
+            sessionId: "s-pid-idle", agent: .claude, pid: 5100, startAbstime: 7001,
+            worktree: repoPath, state: .idle, updatedAtUnixSeconds: now - 1
+        )
+        let worktreeApprovalHook = RawAgentEventEntry(
+            sessionId: "s-wt-approval", agent: .claude, pid: nil, startAbstime: nil,
+            worktree: repoPath, state: .waitingApproval, toolName: "Bash", summary: "Approve Bash",
+            updatedAtUnixSeconds: now - 2
+        )
+        let mergedTwo = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(pidRow, repoPath), (otherRow, repoPath)],
+            hookSessions: [pidIdleHook, worktreeApprovalHook],
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [5100: 7001, 5200: 7002]
+        )
+        #expect(mergedTwo.count == 2)
+        let row5100 = try #require(mergedTwo.first { $0.row.key.pid == 5100 }?.row)
+        let row5200 = try #require(mergedTwo.first { $0.row.key.pid == 5200 }?.row)
+        #expect(row5100.state == .idle && row5100.sessionId == "s-pid-idle")
+        #expect(row5200.state == .approval && row5200.sessionId == "s-wt-approval")
+
+        // When only PID 5100 exists, its exact PID hook owns PID 5100 and the PID-less approval hook
+        // stays intact as a separate synthetic hook row instead of being overwritten by the lower-severity PID hook.
+        let mergedOne = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(pidRow, repoPath)],
+            hookSessions: [pidIdleHook, worktreeApprovalHook],
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [5100: 7001]
+        )
+        #expect(mergedOne.count == 2)
+        #expect(mergedOne.contains { $0.row.sessionId == "s-wt-approval" && $0.row.state == .approval })
+        #expect(mergedOne.contains { $0.row.key.pid == 5100 && $0.row.sessionId == "s-pid-idle" })
+
+        // 2. Tier-1 actively burning CPU overrides a stale `.waitingInput` hook (>15s old) so Codex
+        // starting a new turn after `agent-turn-complete` does not stay pinned on INPUT.
+        let activeCodex = CodingAgentRow(
+            key: ProcessKey(pid: 6100, startAbstime: 8001),
+            agent: .codex, worktree: "app", state: .active,
+            cpuPercent: 45.0, footprintBytes: 220 * 1_048_576, worktreePath: "/Users/dev/work/app"
+        )
+        let staleTurnComplete = RawAgentEventEntry(
+            sessionId: "codex-turn-1", agent: .codex, pid: 6100, startAbstime: 8001,
+            worktree: "/Users/dev/work/app", state: .waitingInput, summary: "Turn complete",
+            updatedAtUnixSeconds: now - 30
+        )
+        let activeOverride = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(activeCodex, "/Users/dev/work/app")],
+            hookSessions: [staleTurnComplete],
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [6100: 8001]
+        )
+        #expect(activeOverride.count == 1)
+        #expect(activeOverride[0].row.state == .active)
+        #expect(activeOverride[0].row.source == .heuristic)
+        #expect(activeOverride[0].row.hookSummary == nil)
+
+        var tool = staleTurnComplete
+        tool.sessionId = "new-turn"
+        tool.state = .tool
+        tool.updatedAtUnixSeconds = now - 1
+        for hooks in [[staleTurnComplete, tool], [tool, staleTurnComplete]] {
+            let rows = CodingAgentProbeLogic.mergeHookEvents(
+                entries: [(activeCodex, activeCodex.worktreePath)], hookSessions: hooks, wallUnixSeconds: now
+            )
+            #expect(rows.count == 1)
+            #expect(rows.first?.row.sessionId == "new-turn")
+            #expect(rows.first?.row.state == .running)
+        }
+        // If the process probe cannot read cwd, the accepted session owns the path too.
+        var anonymous = activeCodex
+        anonymous.worktree = "--"
+        anonymous.worktreePath = nil
+        var moved = tool
+        moved.worktree = "/work/current"
+        let movedRows = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(anonymous, nil)], hookSessions: [staleTurnComplete, moved], wallUnixSeconds: now
+        )
+        #expect(movedRows.first?.row.worktree == "current")
+        #expect(movedRows.first?.row.worktreePath == moved.worktree)
+        #expect(movedRows.first?.rawCwd == moved.worktree)
+        var wrongAgent = tool
+        wrongAgent.agent = .claude
+        let rejected = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(activeCodex, activeCodex.worktreePath)], hookSessions: [wrongAgent], wallUnixSeconds: now
+        )
+        #expect(rejected.first?.row == activeCodex)
+
+        var boundary = staleTurnComplete
+        boundary.updatedAtUnixSeconds = now - 15
+        let fresh = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(activeCodex, activeCodex.worktreePath)], hookSessions: [boundary], wallUnixSeconds: now
+        )
+        #expect(fresh.first?.row.state == .input)
+
+        // Fresh `.waitingInput` hook (<= 15s) or idle process still honors the hook `.input` state.
+        let idleCodex = CodingAgentRow(
+            key: ProcessKey(pid: 6100, startAbstime: 8001),
+            agent: .codex, worktree: "app", state: .waiting,
+            cpuPercent: 0.4, footprintBytes: 220 * 1_048_576, worktreePath: "/Users/dev/work/app"
+        )
+        let idleHonored = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(idleCodex, "/Users/dev/work/app")],
+            hookSessions: [staleTurnComplete],
+            wallUnixSeconds: now,
+            liveProcessStartTimes: [6100: 8001]
+        )
+        #expect(idleHonored[0].row.state == .input && idleHonored[0].row.source == .hook)
+        var otherCodex = idleCodex
+        otherCodex.key = ProcessKey(pid: 6101, startAbstime: 8002)
+        var sharedTurn = staleTurnComplete
+        sharedTurn.pid = nil
+        sharedTurn.startAbstime = nil
+        let shared = CodingAgentProbeLogic.mergeHookEvents(
+            entries: [(activeCodex, activeCodex.worktreePath), (otherCodex, otherCodex.worktreePath)],
+            hookSessions: [sharedTurn], wallUnixSeconds: now
+        )
+        #expect(shared.count == 2)
+        #expect(shared.last?.row.sessionId == sharedTurn.sessionId)
+
+        // 3. groupAgentRows must keep `.source`, `hookToolName`, `hookSummary`, and `sessionId`
+        // strictly tied to the winning representative row.
+        let stalledHeuristic = CodingAgentRow(
+            key: ProcessKey(pid: 7100, startAbstime: 9101),
+            agent: .claude, worktree: "shared", state: .stalled,
+            cpuPercent: 99.0, footprintBytes: 400 * 1_048_576,
+            source: .heuristic, worktreePath: repoPath
+        )
+        let idleHookSibling = CodingAgentRow(
+            key: ProcessKey(pid: 7200, startAbstime: 9102),
+            agent: .claude, worktree: "shared", state: .idle,
+            cpuPercent: 0.2, footprintBytes: 100 * 1_048_576,
+            source: .hook, hookToolName: "Read", hookSummary: "Finished", sessionId: "s-sibling",
+            worktreePath: repoPath
+        )
+        let grouped = CodingAgentProbeLogic.groupAgentRows([
+            (stalledHeuristic, repoPath),
+            (idleHookSibling, repoPath),
+        ])
+        #expect(grouped.count == 1)
+        #expect(grouped[0].state == .stalled)
+        #expect(grouped[0].source == .heuristic)
+        #expect(grouped[0].hookToolName == nil)
+        #expect(grouped[0].hookSummary == nil)
+        #expect(grouped[0].sessionId == nil)
+        #expect(grouped[0].instanceCount == 2)
     }
 }

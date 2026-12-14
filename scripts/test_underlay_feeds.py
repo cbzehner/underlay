@@ -102,6 +102,29 @@ round-trip min/avg/max/stddev = 11.200/12.850/14.900/1.512 ms
             self.assertEqual(runtime, "OrbStack")
             self.assertEqual(count, 2)
 
+    def test_count_git_worktrees_passes_no_optional_locks(self) -> None:
+        from unittest import mock
+
+        captured_cmds: list[list[str]] = []
+
+        class FakeProc:
+            returncode = 0
+            stdout = " M README.md\n"
+
+        def fake_run(cmd, **_kwargs):
+            captured_cmds.append(list(cmd))
+            return FakeProc()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "demo-repo"
+            (repo / ".git").mkdir(parents=True)
+            with mock.patch.object(MOD.shutil, "which", return_value="/usr/bin/git"), \
+                 mock.patch.object(MOD.subprocess, "run", side_effect=fake_run):
+                total, dirty = MOD.count_git_worktrees([Path(tmp)])
+                self.assertEqual((total, dirty), (1, 1))
+                self.assertEqual(len(captured_cmds), 1)
+                self.assertIn("--no-optional-locks", captured_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main()

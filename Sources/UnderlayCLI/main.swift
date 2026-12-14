@@ -917,13 +917,16 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
             exit(allPassed ? 0 : 1)
         } else if command == "calibrate" {
             var configURL = UnderlayConfig.defaultConfigURL()
+            var explicitConfig = false
             var i = 0
             while i < options.count {
                 let tok = options[i]; i += 1
                 if tok == "--json" { continue }
                 if tok == "--config" {
                     guard i < options.count else { throw PackValidationError("Missing value for --config") }
-                    configURL = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath); i += 1
+                    configURL = URL(fileURLWithPath: (options[i] as NSString).expandingTildeInPath)
+                    explicitConfig = true
+                    i += 1
                 } else {
                     throw PackValidationError("Unknown calibrate option '\(tok)'")
                 }
@@ -949,6 +952,9 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                         errors.append("Cannot read config \(configURL.path): \(error.localizedDescription)")
                     }
                 }
+            } else if explicitConfig {
+                configStatus = "missing"
+                errors.append("Config file not found: \(configURL.path)")
             }
             let configExists = (configStatus == "loaded")
             let packsDir = UnderlayConfig.defaultPacksDirectoryURL(configURL: configURL)
@@ -960,9 +966,6 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
             let defaultTheme = themeStore.resolveTheme(forKey: cfg.themeSpec.resolve(isDarkAppearance: isDarkAppearance))
             let packStore = PackStore(packsDirectory: packsDir, sentinelDirectory: configURL.deletingLastPathComponent(), theme: defaultTheme)
 
-            if let packErr = packStore.lastErrorSummary() {
-                errors.append("Pack validation error: \(packErr)")
-            }
             for file in themeStore.errorsByFile().keys.sorted() {
                 if let msg = themeStore.errorsByFile()[file] {
                     errors.append("Theme error (\(file)): \(msg)")
@@ -1024,6 +1027,8 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
 
             var displayReports: [[String: Any]] = []
             var aggregate = ResourceEstimate()
+            var anyDisplayLayoutFailed = false
+            var reportedPackIDs = Set<String>()
             for (idx, did) in liveDisplays.enumerated() {
                 let bounds = CGDisplayBounds(did)
                 let mode = CGDisplayCopyDisplayMode(did)
@@ -1057,10 +1062,17 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                     "theme": resolvedTheme.themeKey,
                 ]
                 if case .pack(let packID, let packMode) = assignment {
-                    if packStore.pack(id: packID) == nil {
-                        warnings.append("Display \(idx) assigns unknown pack '\(packID)'; Underlay falls back to '\(BuiltInPacks.defaultID)'")
+                    let pack = packStore.resolveDescriptor(for: packID, theme: resolvedTheme).pack
+                    if let error = packStore.validationError(for: packID, theme: resolvedTheme) {
+                        let message = "Display \(idx) cannot use '\(packID)' with '\(themeKey)' — \(error)"
+                        errors.append(message)
+                        report["error"] = message
+                        // Measure the fallback the user will see. An invalid assignment
+                        // is a separate error from a layout that cannot be measured.
+                        reportedPackIDs.insert(packID)
+                    } else if pack.id != packID {
+                        warnings.append("Display \(idx) assigns unknown pack '\(packID)'; Underlay falls back to '\(pack.id)'")
                     }
-                    let pack = packStore.resolvePack(for: packID, theme: resolvedTheme).pack
                     let size = PackSize(width: max(320, Double(bounds.width)), height: max(200, Double(bounds.height)))
                     // Approximate macOS menu-bar inset headlessly so visibleRect stays closer to NSScreen.visibleFrame.
                     let menuBarInset: Double = (isBuiltIn && (Int(bounds.height.rounded()) == 1117 || Int(bounds.height.rounded()) == 982)) ? 37.0 : 25.0
@@ -1073,8 +1085,9 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                         report["panels"] = plan.panels.count
                         report["expandedLayers"] = plan.resources.expandedLayers
                         report["ownedRasterMB"] = (Double(plan.resources.ownedRasterBytes) / 1_048_576.0 * 100).rounded() / 100
-                        report["ok"] = true
+                        report["ok"] = report["error"] == nil
                     } catch {
+                        anyDisplayLayoutFailed = true
                         report["ok"] = false
                         report["error"] = error.localizedDescription
                         errors.append("Display \(idx) layout failed for \(assignment.serialized): \(error.localizedDescription)")
@@ -1085,73 +1098,48 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                 }
                 displayReports.append(report)
             }
-            let displaysMeasured = (cgStatus == .success && !liveDisplays.isEmpty)
-            let aggregateOverBudget = !displaysMeasured || PackCompiler.exceedsAggregateBudget(aggregate)
+            if let packErr = packStore.lastErrorSummary(excludingPackIDs: reportedPackIDs) {
+                errors.append("Pack validation error: \(packErr)")
+            }
+            let maxRasterMB = Double(PackCompiler.maxAggregateRasterBytes) / 1_048_576.0
+            let displaysMeasured = (cgStatus == .success && !liveDisplays.isEmpty && !anyDisplayLayoutFailed)
+            let aggregateWithinBudget = displaysMeasured && !PackCompiler.exceedsAggregateBudget(aggregate)
             if displaysMeasured && PackCompiler.exceedsAggregateBudget(aggregate) {
                 errors.append(String(
-                    format: "Aggregate display budget exceeded (%.2f MiB / 48.00 MiB, %d / %d layers)",
+                    format: "Aggregate display budget exceeded (%.2f MiB / %.2f MiB, %d / %d layers)",
                     Double(aggregate.ownedRasterBytes) / 1_048_576.0,
+                    maxRasterMB,
                     aggregate.expandedLayers,
                     PackCompiler.maxAggregateExpandedLayers
                 ))
             }
 
             // Check feeds directory and known optional feed files with HardenedFeedReader.
-            var feedsDirStatus = "missing"
-            var dirSt = stat()
-            if lstat(feedsDir.path, &dirSt) == 0 {
-                if (dirSt.st_mode & S_IFMT) == S_IFLNK {
-                    feedsDirStatus = "symlinkRejected"
-                    errors.append("Feeds directory \(feedsDir.path) is a symlink (must be a real 0700 directory)")
-                } else if (dirSt.st_mode & S_IFMT) != S_IFDIR {
-                    feedsDirStatus = "notDirectory"
-                    errors.append("Feeds path \(feedsDir.path) is not a directory")
-                } else if dirSt.st_uid != geteuid() || (dirSt.st_mode & 0o077) != 0 {
-                    feedsDirStatus = "permissionDenied"
-                    errors.append("Feeds directory \(feedsDir.path) has loose permissions (fix: chmod 700 \(feedsDir.path))")
-                } else {
-                    feedsDirStatus = "ok"
-                }
+            let directoryStatus = LocalFeed.directoryStatus(at: feedsDir)
+            let feedsDirStatus = directoryStatus.rawValue
+            switch directoryStatus {
+            case .missing, .ok: break
+            case .symlinkRejected: errors.append("Feeds directory \(feedsDir.path) is a symlink (must be a real 0700 directory)")
+            case .notDirectory: errors.append("Feeds path \(feedsDir.path) is not a directory")
+            case .permissionDenied: errors.append("Check access to \(feedsDir.path) and its parents. The feeds directory must belong to you with mode 0700.")
+            case .ioError: errors.append("Cannot read feeds directory \(feedsDir.path)")
             }
-            let knownFeeds = [
-                DarwinAgentEventFeedProbe.feedFilename,
-                "ai-quotas.json",
-                DarwinDevPulseFeedProbe.feedFilename,
-                "net-rtt.json",
-            ]
             var feedReports: [[String: Any]] = []
-            for fname in knownFeeds {
-                let res = HardenedFeedReader.read(directoryPath: feedsDir.path, filename: fname)
-                let status: String
-                switch res {
-                case .data(let d, _):
-                    status = "live"
-                    feedReports.append(["file": fname, "status": status, "bytes": d.count])
-                case .unchanged:
-                    status = "live"
-                    feedReports.append(["file": fname, "status": status])
-                case .missing:
-                    status = "missing"
-                    feedReports.append(["file": fname, "status": status])
-                case .permissionDenied(let reason):
-                    status = "permissionDenied"
-                    feedReports.append(["file": fname, "status": status, "reason": reason])
-                    if feedsDirStatus == "ok" {
-                        if reason.lowercased().contains("writable") {
-                            errors.append("Feed \(fname) rejected: \(reason) (fix: chmod 600 \(feedsDir.appendingPathComponent(fname).path))")
-                        } else {
-                            errors.append("Feed \(fname) rejected: \(reason) (replace with an owner-only regular file)")
-                        }
+            for feed in LocalFeed.allCases {
+                let result = feed.inspect(in: feedsDir)
+                var entry: [String: Any] = ["file": feed.filename, "status": result.status.rawValue]
+                entry["bytes"] = result.bytes
+                entry["reason"] = result.reason
+                feedReports.append(entry)
+                let reason = result.reason ?? result.status.rawValue
+                switch result.status {
+                case .live, .missing, .stale: break
+                case .invalid, .tooLarge: errors.append("Feed \(feed.filename) rejected: \(reason)")
+                case .permissionDenied:
+                    if directoryStatus == .ok {
+                        errors.append("Feed \(feed.filename) rejected: \(reason). Use a regular file you own with mode 0600.")
                     }
-                case .tooLarge:
-                    status = "tooLarge"
-                    feedReports.append(["file": fname, "status": status, "reason": "exceeds 64 KiB cap"])
-                    errors.append("Feed \(fname) exceeds 64 KiB limit")
-                case .ioError(let code):
-                    status = "ioError"
-                    let reason = String(cString: strerror(code))
-                    feedReports.append(["file": fname, "status": status, "reason": reason])
-                    warnings.append("Feed \(fname) I/O error: \(reason)")
+                case .ioError: warnings.append("Feed \(feed.filename) I/O error: \(reason)")
                 }
             }
 
@@ -1199,10 +1187,10 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                     "aggregateBudget": [
                         "measured": displaysMeasured,
                         "ownedRasterMB": (Double(aggregate.ownedRasterBytes) / 1_048_576.0 * 100).rounded() / 100,
-                        "maxRasterMB": Double(PackCompiler.maxAggregateRasterBytes) / 1_048_576.0,
+                        "maxRasterMB": maxRasterMB,
                         "expandedLayers": aggregate.expandedLayers,
                         "maxLayers": PackCompiler.maxAggregateExpandedLayers,
-                        "withinBudget": !aggregateOverBudget,
+                        "withinBudget": aggregateWithinBudget,
                     ],
                     "themes": themeReports,
                     "feeds": [
@@ -1218,9 +1206,10 @@ if let command = commandArgs.first, ["metrics", "list-packs", "list-themes", "th
                 print("  Config:   \(configURL.path) (\(configStatus))")
                 print("  Theme:    \(cfg.themeSpec.serialized) (\(isDarkAppearance ? "dark" : "light") appearance)  Quiet=\(cfg.quietMode ? "on" : "off")  Peek=\(cfg.peekHotkey?.serialized ?? "off")  MenuBar=\(cfg.menubarFormat?.rawTemplate ?? "off")")
                 print("  Cadence:  AC \(cfg.intervalAcMs)ms (rec \(recommendedAcMs)ms)  Battery \(cfg.intervalBatteryMs)ms (rec \(recommendedBatteryMs)ms)  Cores=\(cores)  Power=\(onBattery ? "battery" : "AC")\(lpm ? " (LPM)" : "")")
-                print(String(format: "  Displays: %d active  Aggregate %.2f / 48.00 MiB raster  %d / %d layers (excludes Dock inset)",
+                print(String(format: "  Displays: %d active  Aggregate %.2f / %.2f MiB raster  %d / %d layers (excludes Dock inset)",
                              displayReports.count,
                              Double(aggregate.ownedRasterBytes) / 1_048_576.0,
+                             maxRasterMB,
                              aggregate.expandedLayers,
                              PackCompiler.maxAggregateExpandedLayers))
                 for d in displayReports {

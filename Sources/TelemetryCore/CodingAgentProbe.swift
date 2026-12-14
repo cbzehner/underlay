@@ -328,6 +328,7 @@ public enum CodingAgentProbeLogic {
     public static let maxFutureSkewSeconds = 300.0
     public static let maxHookSessions = 32
     public static let stalledHookOverrideFreshnessSeconds = 60.0
+    public static let inputHookActiveOverrideAgeSeconds = 15.0
 
     public static func sanitize(_ text: String, maxLength: Int = 48) -> String {
         let stripped = String(String.UnicodeScalarView(text.unicodeScalars.map { scalar in
@@ -544,12 +545,6 @@ public enum CodingAgentProbeLogic {
                     if acc.worktreePath == nil {
                         acc.worktreePath = row.worktreePath ?? entry.rawCwd
                     }
-                    if acc.source == .heuristic && rowIsHook {
-                        acc.source = .hook
-                        if acc.hookToolName == nil { acc.hookToolName = row.hookToolName }
-                        if acc.hookSummary == nil { acc.hookSummary = row.hookSummary }
-                        if acc.sessionId == nil { acc.sessionId = row.sessionId }
-                    }
                 }
                 acc.cpuSum += row.cpuPercent
                 acc.memSum &+= row.footprintBytes
@@ -740,6 +735,21 @@ public enum CodingAgentProbeLogic {
         }
     }
 
+    /// Keep session identity before process grouping and the display row limit are applied.
+    public static func notableHookStates(
+        sample: RawAgentEventFeedSample?, wallUnixSeconds: Double?
+    ) -> [String: AgentHookEventState] {
+        let events = evaluateAgentEventFeed(sample: sample, wallUnixSeconds: wallUnixSeconds)
+        var states: [String: AgentHookEventState] = [:]
+        for event in events.sessions {
+            switch event.state {
+            case .waitingApproval, .waitingInput, .error: states[event.sessionId] = event.state
+            case .thinking, .tool, .idle, .done: break
+            }
+        }
+        return states
+    }
+
     /// Merges fresh Tier-2 hook events into Tier-1 process entries without losing CPU/footprint telemetry
     /// or creating ghost rows for exited or recycled local PIDs.
     public static func mergeHookEvents(
@@ -762,85 +772,93 @@ public enum CodingAgentProbeLogic {
             return a.sessionId < b.sessionId
         }
 
-        func applyHook(_ hook: RawAgentEventEntry, to index: Int) {
-            guard let hookActivity = hook.state.activityState else { return }
-            var row = merged[index].row
+        func canApply(_ hook: RawAgentEventEntry, to row: CodingAgentRow) -> Bool {
             let age = wallUnixSeconds.map { $0 - hook.updatedAtUnixSeconds } ?? 0
-            // Keep Tier-1 stalled runaway flag if the hook hasn't reported a fresh update recently
-            // and isn't itself reporting approval/error.
-            let finalState: CodingAgentActivityState
-            if row.state == .stalled && hookActivity != .approval && hookActivity != .error
-                && age > stalledHookOverrideFreshnessSeconds {
-                finalState = .stalled
-            } else {
-                finalState = hookActivity
+            // A new turn can begin without a start hook. An old turn-complete event
+            // must not win over either live CPU activity or a fresh tool event.
+            if hook.state == .waitingInput && (row.state == .active || row.state == .running) {
+                return age <= inputHookActiveOverrideAgeSeconds
             }
-            row.state = finalState
+            if row.state == .stalled && hook.state != .waitingApproval && hook.state != .error {
+                return age <= stalledHookOverrideFreshnessSeconds
+            }
+            return true
+        }
+
+        func applyHook(_ hook: RawAgentEventEntry, to index: Int) {
+            var row = merged[index].row
+            // The path belongs to the same session as the status and tool name.
+            guard let activity = hook.state.activityState, canApply(hook, to: row) else { return }
+            claimedIndices.insert(index)
+            row.state = activity
             row.source = .hook
             row.hookToolName = hook.toolName
             row.hookSummary = hook.summary
             row.sessionId = hook.sessionId
-            if let wtPath = hook.worktree {
-                if row.worktree == "--" || row.worktree.isEmpty {
-                    row.worktree = worktreeLabel(from: wtPath)
-                }
-                if row.worktreePath == nil {
-                    row.worktreePath = wtPath
-                }
-                if merged[index].rawCwd == nil {
-                    merged[index].rawCwd = wtPath
-                }
+            if let path = hook.worktree {
+                if row.worktree == "--" || row.worktree.isEmpty { row.worktree = worktreeLabel(from: path) }
+                if row.worktreePath == nil { row.worktreePath = path }
+                if merged[index].rawCwd == nil { merged[index].rawCwd = path }
             }
             merged[index].row = row
         }
 
+        // Pass 1: Reserve exact PID (+ optional startAbstime) matches strictly against original Tier-1 rows
+        // before worktree matching runs, so a PID-less hook cannot steal a PID-bound row and a lower-severity
+        // PID hook cannot overwrite a row already claimed by a higher-severity hook.
+        var reservedIndices = Set<Int>()
+        var remainingHooks: [RawAgentEventEntry] = []
+        remainingHooks.reserveCapacity(orderedHooks.count)
         for hook in orderedHooks {
-            guard let hookActivity = hook.state.activityState else { continue }
-
-            // 1. Exact PID (+ optional startAbstime) match strictly against original Tier-1 process entries.
-            if let hookPid = hook.pid {
-                if let matchIdx = (0..<originalCount).first(where: { merged[$0].row.key.pid == hookPid }) {
-                    let r = merged[matchIdx].row
-                    if let expectedStart = hook.startAbstime, expectedStart > 0, r.key.startAbstime > 0,
-                       r.key.startAbstime != expectedStart {
-                        // PID was recycled by a different process; reject before worktree or synthetic fallback.
-                        continue
-                    }
-                    claimedIndices.insert(matchIdx)
-                    applyHook(hook, to: matchIdx)
-                    continue
-                }
-                // If we have a complete live PID table, verify both liveness and startAbstime match.
-                if let liveProcessStartTimes {
-                    guard let liveStart = liveProcessStartTimes[hookPid] else {
-                        continue
-                    }
-                    if let expectedStart = hook.startAbstime, expectedStart > 0, liveStart > 0,
-                       liveStart != expectedStart {
-                        continue
-                    }
-                }
-            }
-
-            // 2. Match by (agent, normalized worktree path) strictly against unclaimed original Tier-1 rows.
-            let normHookCwd = normalizePath(hook.worktree)
-            if let normHookCwd,
-               let matchIdx = (0..<originalCount).first(where: { idx in
-                   guard !claimedIndices.contains(idx) else { return false }
-                   let r = merged[idx].row
-                   guard r.agent == hook.agent else { return false }
-                   if let procCwd = normalizePath(merged[idx].rawCwd ?? r.worktreePath), procCwd == normHookCwd {
-                       return true
-                   }
-                   return false
-               }) {
-                claimedIndices.insert(matchIdx)
-                applyHook(hook, to: matchIdx)
+            guard hook.state.activityState != nil else { continue }
+            guard let hookPid = hook.pid else {
+                remainingHooks.append(hook)
                 continue
             }
+            if let matchIdx = (0..<originalCount).first(where: { merged[$0].row.key.pid == hookPid }) {
+                let r = merged[matchIdx].row
+                guard r.agent == hook.agent else { continue }
+                if let expectedStart = hook.startAbstime, expectedStart > 0, r.key.startAbstime > 0,
+                   r.key.startAbstime != expectedStart {
+                    // PID was recycled by a different process; reject before worktree or synthetic fallback.
+                    continue
+                }
+                reservedIndices.insert(matchIdx)
+                if !claimedIndices.contains(matchIdx) {
+                    applyHook(hook, to: matchIdx)
+                }
+                continue
+            }
+            // If we have a complete live PID table, verify both liveness and startAbstime match.
+            if let liveProcessStartTimes {
+                guard let liveStart = liveProcessStartTimes[hookPid] else {
+                    continue
+                }
+                if let expectedStart = hook.startAbstime, expectedStart > 0, liveStart > 0,
+                   liveStart != expectedStart {
+                    continue
+                }
+            }
+            remainingHooks.append(hook)
+        }
 
-            // 3. No Tier-1 process matched (e.g. PID-less remote/container session, or live PID
-            // wrapped in a shell not yet classified as an agent). Add an honest hook-backed row.
+        // Pass 2: Match remaining hooks by (agent, normalized worktree path) against unclaimed original rows,
+        // or append an honest synthetic hook-backed row.
+        for hook in remainingHooks {
+            guard let hookActivity = hook.state.activityState else { continue }
+            let normHookCwd = normalizePath(hook.worktree)
+            if let normHookCwd {
+                let candidates = (0..<originalCount).filter { idx in
+                    guard !reservedIndices.contains(idx), !claimedIndices.contains(idx) else { return false }
+                    let row = merged[idx].row
+                    return row.agent == hook.agent && normalizePath(merged[idx].rawCwd ?? row.worktreePath) == normHookCwd
+                }
+                if let match = candidates.first(where: { canApply(hook, to: merged[$0].row) }) ?? candidates.first {
+                    applyHook(hook, to: match)
+                    continue
+                }
+            }
+
             let pid = hook.pid ?? 0
             let startAbs = hook.startAbstime ?? 0
             let wtLabel = worktreeLabel(from: normHookCwd)

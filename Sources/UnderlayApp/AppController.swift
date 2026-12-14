@@ -62,6 +62,24 @@ struct CLIOptions {
     }
 }
 
+extension PeekHotkeySpec {
+    var menuKeyEquivalent: String {
+        switch keyName {
+        case "space": return " "
+        case "tab": return "\t"
+        case "grave": return "`"
+        case "minus": return "-"
+        case "equal": return "="
+        default:
+            if keyName.hasPrefix("f"), let index = Int(keyName.dropFirst()), (1...12).contains(index),
+               let scalar = UnicodeScalar(Int(NSEvent.SpecialKey.f1.rawValue) + index - 1) {
+                return String(scalar)
+            }
+            return keyName
+        }
+    }
+}
+
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let options: CLIOptions
     let configURL: URL
@@ -103,18 +121,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastEvaluatedByPack: [PackEvalKey: EvaluatedRules] = [:]
     private var eventJournal = EventJournal(capacity: EventJournal.defaultCapacity)
     private var currentAssessment = AttentionAssessment()
+    private var currentAlerts: [PeekInspection] = []
     private var pauseStartedMonotonicNs: UInt64?
     private var pauseStartedReason: PauseReason?
     private var pendingResumeInfo: (gapSeconds: Double, reason: PauseReason)?
     private var pendingPostPauseHoldExpiry = false
     private let hotkeyMonitor = HotkeyMonitor()
-    private let peekController = PeekHUDController()
+    let peekController = PeekHUDController()
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var routeStore: SCDynamicStore?
     private var routeRunLoopSource: CFRunLoopSource?
     private var lastSentinelTriggerNs: UInt64 = 0
     private var pendingSentinelWork: DispatchWorkItem?
-    private var pendingSentinelSource: String?
+    private var pendingSentinelSources: Set<String> = []
+    // Updated on main after a sample is accepted. Clearing a hidden surface's rows
+    // must not discard the evidence needed to clear an outstanding alert.
+    private(set) var lastHookStates: [String: AgentHookEventState] = [:]
     private var sentinelFollowUpWork: DispatchWorkItem?
     private var sentinelTouchedEngine = false
     private var lastFrameObservedGroups: MetricGroup? = nil
@@ -295,7 +317,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         initialBurstWork?.cancel(); initialBurstWork = nil
-        pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSource = nil
+        pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSources.removeAll()
         sentinelFollowUpWork?.cancel(); sentinelFollowUpWork = nil
         timer?.cancel(); timer = nil
         memoryPressureSource?.cancel(); memoryPressureSource = nil
@@ -568,7 +590,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installFeedsEventWatcher(preserveLastFingerprint: Bool = false) {
         stopFeedsEventWatcher()
         let path = feedsDirectoryURL.path
-        let fd = open(path, O_EVTONLY | O_CLOEXEC)
+        let fd = open(path, O_EVTONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
         if fd >= 0 {
             if !preserveLastFingerprint {
                 lastAgentEventsFingerprint = currentAgentEventsFingerprint()
@@ -579,6 +601,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 queue: tickQueue
             )
             src.setEventHandler { [weak self] in
+                if !src.data.intersection([.delete, .rename]).isEmpty {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.installFeedsEventWatcher(preserveLastFingerprint: true)
+                    }
+                }
                 self?.scheduleAgentEventsCheck()
             }
             src.setCancelHandler { close(fd) }
@@ -639,16 +666,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 let nextFp = self.currentAgentEventsFingerprint()
                 guard nextFp != self.lastAgentEventsFingerprint else { return }
-                self.lastAgentEventsFingerprint = nextFp
+                let gen = self.generation
                 let currentDecision = PowerPolicy.decide(state: self.state, config: self.config)
                 if case .active = currentDecision, self.getActiveCapabilities().contains(.codingAgents) {
-                    let gen = self.generation
                     let onBattery = self.state.isOnBattery
                     self.tickQueue.async { [weak self] in
                         self?.emitSample(runProcNow: true, allowPurgeable: false, gen: gen, onBattery: onBattery)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.generation == gen else { return }
+                            self.lastAgentEventsFingerprint = nextFp
+                        }
                     }
                 } else if case .paused(.occluded) = currentDecision {
-                    self.triggerOccludedSentinelProbe(source: "agent-events")
+                    let feeds = self.feedsDirectoryURL
+                    self.tickQueue.async { [weak self] in
+                        let feed = DarwinAgentEventFeedProbe(directoryURL: feeds).readRawAgentEventFeed()
+                        let states = CodingAgentProbeLogic.notableHookStates(
+                            sample: feed, wallUnixSeconds: Date().timeIntervalSince1970
+                        )
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.generation == gen,
+                                  self.currentAgentEventsFingerprint() == nextFp else { return }
+                            self.lastAgentEventsFingerprint = nextFp
+                            if states != self.lastHookStates {
+                                self.triggerOccludedSentinelProbe(source: "agent-events")
+                            }
+                        }
+                    }
                 }
             }
             self.feedsWatcherDebounce = work
@@ -707,29 +751,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func triggerOccludedSentinelProbe(source: String) {
-        guard replaySnapshots == nil,
+        triggerOccludedSentinelProbe(sources: [source])
+    }
+
+    private func triggerOccludedSentinelProbe(sources: Set<String>) {
+        guard !sources.isEmpty,
+              replaySnapshots == nil,
               case .paused(.occluded) = PowerPolicy.decide(state: state, config: config) else { return }
         let nowNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
         let cooldownNs: UInt64 = 5_000_000_000
         if lastSentinelTriggerNs > 0 && nowNs > lastSentinelTriggerNs {
             let elapsed = nowNs - lastSentinelTriggerNs
             if elapsed < cooldownNs {
-                // Coalesce burst notifications into one trailing probe instead of dropping late critical alerts.
-                if let existing = pendingSentinelSource {
-                    if Self.sentinelPriority(source) >= Self.sentinelPriority(existing) {
-                        pendingSentinelSource = source
-                    }
-                } else {
-                    pendingSentinelSource = source
-                }
+                // Coalesce burst notifications by unioning sources so e.g. agent-events never drops thermal follow-up.
+                pendingSentinelSources.formUnion(sources)
                 if pendingSentinelWork == nil {
                     let remainingMs = max(50, Int((cooldownNs - elapsed) / 1_000_000))
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
-                        let nextSource = self.pendingSentinelSource ?? source
+                        let nextSources = self.pendingSentinelSources
                         self.pendingSentinelWork = nil
-                        self.pendingSentinelSource = nil
-                        self.triggerOccludedSentinelProbe(source: nextSource)
+                        self.pendingSentinelSources.removeAll()
+                        self.triggerOccludedSentinelProbe(sources: nextSources)
                     }
                     pendingSentinelWork = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(remainingMs), execute: work)
@@ -737,19 +780,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
         }
+        let allSources = pendingSentinelSources.union(sources)
         pendingSentinelWork?.cancel()
         pendingSentinelWork = nil
-        pendingSentinelSource = nil
+        pendingSentinelSources.removeAll()
         lastSentinelTriggerNs = nowNs
-        runOccludedSentinelSample(source: source, allowCpuFollowUp: source == "thermal")
+        let primarySource = allSources.max { a, b in
+            let pa = Self.sentinelPriority(a), pb = Self.sentinelPriority(b)
+            return pa != pb ? pa < pb : a > b
+        } ?? "thermal"
+        runOccludedSentinelSample(
+            primarySource: primarySource,
+            includeCodingAgents: allSources.contains("agent-events"),
+            allowCpuFollowUp: allSources.contains("thermal")
+        )
     }
 
-    private func runOccludedSentinelSample(source: String, allowCpuFollowUp: Bool) {
+    private func runOccludedSentinelSample(primarySource: String, includeCodingAgents: Bool, allowCpuFollowUp: Bool) {
         let onBattery = state.isOnBattery
         let gen = generation
         var sentinelCaps: SampleCapabilities = [.coreFast, .processes, .power, .networkRoute]
         var sentinelGroups: MetricGroup = [.coreFast, .processes, .power, .networkRoute]
-        if source == "agent-events" {
+        if includeCodingAgents {
             sentinelCaps.insert(.codingAgents)
             sentinelGroups.insert(.codingAgents)
         }
@@ -776,6 +828,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 netRttHistory: self.engine.netRttHistory.orderedElements(),
                 packError: self.packStore.lastErrorSummary()
             )
+            let hookStates = self.engine.sampledHookStates
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == gen else { return }
                 let frame = self.frameWithIgnored(rawFrame)
@@ -788,19 +841,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let followUp = DispatchWorkItem { [weak self] in
                         guard let self, self.generation == gen else { return }
                         self.sentinelFollowUpWork = nil
-                        self.runOccludedSentinelSample(source: source, allowCpuFollowUp: false)
+                        self.runOccludedSentinelSample(
+                            primarySource: primarySource,
+                            includeCodingAgents: includeCodingAgents,
+                            allowCpuFollowUp: false
+                        )
                     }
                     self.sentinelFollowUpWork = followUp
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350), execute: followUp)
                     return
                 }
-                let combined = self.evaluatePacksAndFoldJournal(
-                    frame: frame,
-                    sentinelSource: source,
-                    observedGroups: sentinelGroups
-                )
-                self.currentAssessment = combined
-                self.updateStatusIcon()
+                self.recordAttention(frame: frame, hookStates: hookStates, sentinelSource: primarySource, observedGroups: sentinelGroups)
             }
         }
     }
@@ -1192,11 +1243,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 snap.processes?.runaways.removeAll { $0.key == key }
             }
             if let frame = lastFrame {
-                currentAssessment = evaluatePacksAndFoldJournal(
-                    frame: frame,
-                    observedGroups: lastFrameObservedGroups
-                )
+                recordAttention(frame: frame, hookStates: nil, observedGroups: lastFrameObservedGroups)
             }
+        }
+        updateStatusIcon()
+    }
+
+    func recordAttention(
+        frame: RenderFrame, hookStates: [String: AgentHookEventState]?,
+        sentinelSource: String? = nil, observedGroups: MetricGroup? = nil
+    ) {
+        if let hookStates { lastHookStates = hookStates }
+        currentAssessment = evaluatePacksAndFoldJournal(frame: frame, sentinelSource: sentinelSource, observedGroups: observedGroups)
+        // A covered display drops the live tables. Preserve the detail from the
+        // observation that produced each alert until its group is sampled again.
+        currentAlerts = currentAssessment.signals.map { signal in
+            if let observedGroups, let group = signal.metricGroup, !observedGroups.isSuperset(of: group),
+               let previous = currentAlerts.first(where: { $0.event.sourceKey == signal.sourceKey }) {
+                return previous
+            }
+            let metric = currentAssessment.provenance.first { $0.sourceKey == signal.sourceKey }?.metric
+            return PeekInspection(signal: signal, frame: frame, metric: metric)
         }
         updateStatusIcon()
     }
@@ -1430,12 +1497,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 packError: packStore.lastErrorSummary()
             )
         }
+        let hookStates = engine.sampledHookStates
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == gen else { return }
             let frame = self.frameWithIgnored(rawFrame)
             self.lastFrame = frame; self.lastFrameObservedGroups = nil; self.ticks += 1
-            self.currentAssessment = self.evaluatePacksAndFoldJournal(frame: frame)
-            self.updateStatusIcon()
+            self.recordAttention(frame: frame, hookStates: hookStates)
             self.updateStatusTitle(frame: frame)
             if self.sentinelTicksRemaining > 0 {
                 self.sentinelTicksRemaining -= 1
@@ -1465,12 +1532,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func reschedule() {
         let next = PowerPolicy.decide(state: state, config: config)
+        if next == .paused(.occluded), decision == next {
+            // No sampling timer to change. Preserve queued agent and thermal work.
+            scheduledOnBattery = state.isOnBattery
+            return
+        }
         guard next != decision || state.isOnBattery != scheduledOnBattery else { return }
         let prevDecision = decision
         decision = next; scheduledOnBattery = state.isOnBattery; generation += 1
         updateFeedDemand(decisionOverride: next)
         initialBurstWork?.cancel(); initialBurstWork = nil
-        pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSource = nil
+        pendingSentinelWork?.cancel(); pendingSentinelWork = nil; pendingSentinelSources.removeAll()
         sentinelFollowUpWork?.cancel(); sentinelFollowUpWork = nil
         timer?.cancel(); timer = nil
         guard case let .active(interval, leeway) = next else {
@@ -1480,6 +1552,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     pauseStartedMonotonicNs = DarwinSystemProbe.monotonicContinuousNanoseconds()
                 }
                 pauseStartedReason = reason
+                if reason == .occluded {
+                    // An active feed sample may have been invalidated by this transition.
+                    if feedsWatcherSource != nil { scheduleAgentEventsCheck() }
+                } else {
+                    lastHookStates.removeAll()
+                }
             }
             clearStaleProcessSnapshot()
             clearStalePowerSnapshot()
@@ -1496,6 +1574,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 packEvaluators.values.forEach { $0.reset() }
                 lastEvaluatedByPack.removeAll()
                 currentAssessment = AttentionAssessment()
+                currentAlerts.removeAll()
                 updateStatusIcon()
             }
             return
@@ -1564,393 +1643,389 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         blits += 1; if renderTimes.count < 10_000 { renderTimes.append(duration) }
     }
 
+    // MARK: - Menu bar
+
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
-        let impact = selfImpact(sinceLaunch: false)
-        let statusLine: String
-        if case let .paused(reason) = PowerPolicy.decide(state: state, config: config) {
-            statusLine = String(format: "%@ · %.0f MiB", reason.label, impact.0)
+        if menu !== self.menu {
+            populateIntegrations(menu)
+            return
+        }
+
+        let screens = NSScreen.screens.compactMap(DisplayIdentity.init)
+        let allDisabled = !screens.isEmpty && screens.allSatisfy { assignment(for: $0) == .off }
+        if allDisabled && !state.isHidden {
+            addTo(menu, "Choose a view to show the dashboard", nil)
+        } else if case let .paused(reason) = PowerPolicy.decide(state: state, config: config) {
+            addTo(menu, reason == .occluded ? "Dashboard covered · Sampling paused" : reason.label, nil)
         } else if let q = lastFrame?.snapshot.quantized {
-            statusLine = String(format: "CPU %d%% · MEM %d%% (%@) · %.0f MiB", q.cpuPercent, q.memoryPercent, q.memoryPressure.label, impact.0)
+            addTo(menu, "CPU \(q.cpuPercent)%    Memory \(q.memoryPercent)%", nil)
         } else {
-            statusLine = String(format: "Starting telemetry · %.0f MiB", impact.0)
+            addTo(menu, "Starting telemetry…", nil)
         }
-        add(statusLine, nil)
-        let peekTitle: String
-        let peekTip: String
-        switch hotkeyMonitor.status {
-        case .registered(let spec):
-            peekTitle = peekController.isVisible ? "Hide Peek HUD (\(spec.displayString))" : "Peek HUD (\(spec.displayString))"
-            peekTip = "Hold \(spec.displayString) to glance without stealing focus; tap \(spec.displayString) to lock open with keyboard navigation and Rewind."
-        case .conflict(let spec, let status):
-            peekTitle = peekController.isVisible ? "Hide Peek HUD (Shortcut Unavailable)" : "Peek HUD (Shortcut Unavailable: \(spec.displayString))"
-            peekTip = "Could not register \(spec.displayString) (OSStatus \(status)). Change peek_hotkey in ~/.config/underlay/config."
-        case .disabled:
-            peekTitle = peekController.isVisible ? "Hide Peek HUD" : "Peek HUD"
-            peekTip = "Global shortcut disabled (peek_hotkey = off). Click to open interactive HUD."
-        }
-        add(peekTitle, #selector(togglePeekHUD), toolTip: peekTip)
-        if let err = packStore.lastErrorSummary() {
-            add("⚠ Pack Error: \(err.prefix(64))", nil)
-        }
-        if let themeErr = themeStore.lastErrorSummary() {
-            add("⚠ Theme Error: \(themeErr.prefix(64))", nil)
-        }
-        if bootFallbackTriggered {
-            add("Recovered to built-in Workstation after unclean exit", nil)
-        }
-
-        let cachedRunaways = activeRunaways(verifyAlive: false)
-        let culprits = activeRunaways(verifyAlive: true)
-        if cachedRunaways.count != culprits.count {
-            let aliveKeys = Set(culprits.map(\.key))
-            for stale in cachedRunaways where !aliveKeys.contains(stale.key) {
-                removeRunawayFromLastFrame(stale.key)
-            }
-        }
-        let nonRunawaySignals = currentAssessment.signals.filter { $0.sourceKey != "sys:runaway" && $0.sourceKey != "sys:wakeups" }
-        if !culprits.isEmpty || !nonRunawaySignals.isEmpty {
-            menu.addItem(.separator())
-            add(currentAssessment.level == .needsYou ? "Needs Attention" : "Active Highlights", nil)
-            let cores = Double(lastFrame?.logicalCoreCount ?? max(1, ProcessInfo.processInfo.processorCount))
-            func populateCulpritActions(_ target: NSMenu, row: ProcessRow) {
-                let canQuit = Self.canSafelySignal(row: row)
-                let quitItem = NSMenuItem(
-                    title: "Quit \(row.name) (SIGTERM)…",
-                    action: canQuit ? #selector(confirmQuitProcess(_:)) : nil,
-                    keyEquivalent: ""
-                )
-                quitItem.target = self
-                quitItem.isEnabled = canQuit
-                quitItem.representedObject = row
-                if !canQuit { quitItem.toolTip = "Owned by another user or protected macOS system process" }
-                target.addItem(quitItem)
-
-                let copyItem = NSMenuItem(title: "Copy \"kill \(row.key.pid)\"", action: #selector(copyKillCommand(_:)), keyEquivalent: "")
-                copyItem.target = self
-                copyItem.representedObject = row
-                target.addItem(copyItem)
-
-                let ignoreItem = NSMenuItem(title: "Ignore for This Run", action: #selector(ignoreRunawayProcess(_:)), keyEquivalent: "")
-                ignoreItem.target = self
-                ignoreItem.representedObject = row
-                target.addItem(ignoreItem)
-            }
-            if culprits.count == 1, let row = culprits.first {
-                let macPct = row.cpuPercent / cores
-                let coresVal = row.cpuPercent / 100.0
-                let memStr = formatBytes(Double(row.footprintBytes))
-                add("● \(row.name) · \(formatRunawayTag(row))", nil)
-                add(String(format: "   PID %d · %.2fc (%.1f%% Mac) · %@", row.key.pid, coresVal, macPct, memStr), nil)
-                populateCulpritActions(menu, row: row)
-            } else if culprits.count > 1 {
-                for row in culprits.prefix(3) {
-                    let macPct = row.cpuPercent / cores
-                    let title = String(format: "● %@ · %@ (%.1f%% Mac)", row.name, formatRunawayTag(row), macPct)
-                    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                    let sub = NSMenu(title: row.name)
-                    addTo(sub, String(format: "PID %d · %.2fc · %@", row.key.pid, row.cpuPercent / 100.0, formatBytes(Double(row.footprintBytes))), nil)
-                    sub.addItem(.separator())
-                    populateCulpritActions(sub, row: row)
-                    item.submenu = sub
-                    menu.addItem(item)
-                }
-            }
-            for sig in nonRunawaySignals.prefix(4) {
-                let marker = sig.level == .needsYou ? "●" : "◦"
-                let item = NSMenuItem(title: "\(marker) \(sig.title)", action: #selector(copyTextItem(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = "\(sig.title) — \(sig.detail)"
-                item.toolTip = "Why: \(sig.detail)\nClick to copy."
-                menu.addItem(item)
-            }
-        }
+        let culprits = verifiedRunaways()
+        addAlerts(to: menu, culprits: culprits)
+        addConfigurationIssues(to: menu, screens: screens)
         menu.addItem(.separator())
-
-        let recentCount = eventJournal.events.count
-        let recentTitle = recentCount > 0 ? "Recent Events (\(recentCount))" : "Recent Events"
-        let recentItem = NSMenuItem(title: recentTitle, action: nil, keyEquivalent: "")
-        let recentMenu = NSMenu(title: "Recent Events")
+        let peek = addTo(menu, peekController.isVisible ? "Close Peek" : "Peek", #selector(togglePeekHUD))
+        if case .registered(let shortcut) = hotkeyMonitor.status {
+            peek.keyEquivalent = shortcut.menuKeyEquivalent
+            var modifiers: NSEvent.ModifierFlags = []
+            if shortcut.modifiers.contains(.control) { modifiers.insert(.control) }
+            if shortcut.modifiers.contains(.option) { modifiers.insert(.option) }
+            if shortcut.modifiers.contains(.shift) { modifiers.insert(.shift) }
+            if shortcut.modifiers.contains(.command) { modifiers.insert(.command) }
+            peek.keyEquivalentModifierMask = modifiers
+            peek.toolTip = "Tap \(shortcut.displayString) to inspect. Hold for a quick look."
+        }
+        let recent = submenu("Recent Activity", in: menu)
         if eventJournal.events.isEmpty {
-            addTo(recentMenu, "No notable events yet", nil)
+            addTo(recent, "No recent activity", nil)
         } else {
             for event in eventJournal.events.suffix(12).reversed() {
-                let line = event.formattedLine()
-                let item = NSMenuItem(title: line, action: #selector(copyTextItem(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = event.detail.map { "\(line) — \($0)" } ?? line
-                var tipParts: [String] = []
-                if let detail = event.detail, !detail.isEmpty { tipParts.append("Why: \(detail)") }
-                if let bm = event.bookmark {
-                    var snap = "CPU \(bm.cpuPercent)% · MEM \(bm.memoryPercent)% (\(bm.memoryPressure.label))"
-                    if let name = bm.topCulpritName, let cpu = bm.topCulpritCpuPct {
-                        snap += " · Top: \(name) \(Int(cpu.rounded()))%"
-                    }
-                    tipParts.append(snap)
-                }
-                tipParts.append("Click to copy.")
-                item.toolTip = tipParts.joined(separator: "\n")
-                recentMenu.addItem(item)
+                addTo(recent, event.formattedLine(), #selector(inspectItem(_:)), toolTip: event.detail, value: PeekInspection(event: event))
             }
-            recentMenu.addItem(.separator())
-            addTo(recentMenu, "Clear Recent Events", #selector(clearEventJournal))
+            recent.addItem(.separator())
+            addTo(recent, "Clear Recent Activity", #selector(clearEventJournal))
         }
-        recentItem.submenu = recentMenu
-        menu.addItem(recentItem)
         menu.addItem(.separator())
+        addDisplayChoices(to: menu, screens: screens)
+        populateSettings(submenu("Settings", in: menu), screens: screens, culprits: culprits)
+        menu.addItem(.separator())
+        if !allDisabled || state.isHidden {
+            addTo(menu, state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden), key: "h")
+        }
+        addTo(menu, "Quit Underlay", #selector(quit), key: "q")
+    }
 
-        let descriptors = packStore.allDescriptors()
-        let screens = NSScreen.screens.compactMap { DisplayIdentity(screen: $0) }
+    private func verifiedRunaways() -> [ProcessRow] {
+        let culprits = activeRunaways(verifyAlive: true)
+        let aliveKeys = Set(culprits.map(\.key))
+        for stale in activeRunaways() where !aliveKeys.contains(stale.key) {
+            removeRunawayFromLastFrame(stale.key)
+        }
+        return culprits
+    }
 
-        func populateDisplayMenu(_ targetMenu: NSMenu, identity: DisplayIdentity) {
-            let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
-            let activePackID: String
-            let activeMode: PackMode?
+    func addAlerts(to menu: NSMenu, culprits: [ProcessRow]) {
+        var alerts = currentAlerts
+        if !culprits.isEmpty {
+            alerts.removeAll { alert in
+                let key = alert.event.sourceKey
+                return key == "sys:runaway" || key == "sys:wakeups"
+                    || currentAssessment.provenance.contains { $0.sourceKey == key && $0.metric == .procSentinelState }
+            }
+        }
+        for row in culprits {
+            let signal = AttentionSignal(
+                sourceKey: "process:\(row.key.pid)", panelID: nil, level: row.flag == .wakeups ? .notice : .needsYou,
+                title: "\(row.name) · PID \(row.key.pid) · \(formatRunawayTag(row))",
+                detail: "PID \(row.key.pid) · \(formatBytes(Double(row.footprintBytes)))"
+            )
+            alerts.append(PeekInspection(signal: signal, frame: lastFrame, metric: nil, process: row.key))
+        }
+        var shown = Set<String>()
+        var more: NSMenu?
+        for alert in alerts.sorted(by: { $0.event.level > $1.event.level }) {
+            let event = alert.event
+            guard shown.insert(event.summary).inserted else { continue }
+            if shown.count == 4 { more = submenu("More Alerts", in: menu) }
+            let mark = event.level == .needsYou ? "●" : "◦"
+            addTo(more ?? menu, "\(mark) \(event.summary)", #selector(inspectItem(_:)), toolTip: event.detail, value: alert)
+        }
+    }
+
+    @objc func inspectItem(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject as? PeekInspection else { return }
+        peekController.inspect(selection)
+    }
+
+    private func assignment(for display: DisplayIdentity) -> DisplayAssignment {
+        assignmentOverride ?? config.resolveAssignment(displayUUID: display.uuid, isBuiltIn: display.isBuiltIn)
+    }
+
+    private func addConfigurationIssues(to menu: NSMenu, screens: [DisplayIdentity]) {
+        if bootFallbackTriggered {
+            addTo(menu, "Using Workstation after an interrupted launch", #selector(openPacksFolder))
+        }
+        var packError: String?
+        for screen in screens {
+            guard case .pack(let id, _) = assignment(for: screen) else { continue }
+            let theme = resolvedTheme(for: screen)
+            if let error = packStore.validationError(for: id, theme: theme) {
+                packError = "\(id) · \(error)"
+                break
+            }
+            if packStore.pack(id: id, theme: theme) == nil {
+                packError = "Missing view “\(id)” · Showing Workstation"
+                break
+            }
+        }
+        if let error = packError ?? packStore.lastErrorSummary() {
+            addTo(menu, "⚠ \(error.prefix(64))", #selector(openPacksFolder), toolTip: error)
+        }
+        if let error = themeStore.lastErrorSummary() {
+            addTo(menu, "⚠ \(error.prefix(64))", #selector(openThemesFolder), toolTip: error)
+        }
+        if case .conflict(let spec, _) = hotkeyMonitor.status {
+            addTo(menu, "Shortcut \(spec.displayString) unavailable · Edit Config…", #selector(openConfig))
+        }
+    }
+
+    private struct ViewChoice {
+        let display: DisplayIdentity
+        let assignment: DisplayAssignment
+    }
+
+    private struct ThemeChoice {
+        let display: DisplayIdentity?
+        let key: String
+    }
+
+    private func addDisplayChoices(to menu: NSMenu, screens: [DisplayIdentity]) {
+        let several = screens.count > 1
+        let views = several ? submenu("View", in: menu) : menu
+        let themes = several ? submenu("Theme", in: menu) : menu
+        for display in screens {
+            let current = assignment(for: display)
+            let theme = resolvedTheme(for: display)
+            let id: String
+            let mode: PackMode?
+            let summary: String
             switch current {
-            case .pack(let id, let mode):
-                activePackID = packStore.resolveDescriptor(for: id, bootFallback: bootFallbackTriggered).id
-                activeMode = mode
+            case .pack(let packID, let size):
+                id = packID
+                mode = size
+                let name = packStore.resolveDescriptor(for: id, theme: theme, bootFallback: bootFallbackTriggered).name
+                summary = size == .compact ? "\(name) · Compact" : name
             case .off:
-                activePackID = BuiltInPacks.defaultID
-                activeMode = nil
+                id = BuiltInPacks.defaultID
+                mode = nil
+                summary = "Off"
             }
-            for mode in PackMode.allCases {
-                let item = NSMenuItem(title: mode.label, action: #selector(selectAssignment(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(activePackID):\(mode.rawValue)"]
-                item.state = (activeMode == mode) ? .on : .off
-                targetMenu.addItem(item)
+            let view = submenu("\(several ? display.name : "View") — \(summary)", in: views)
+            func choice(_ title: String, _ assignment: DisplayAssignment, checked: Bool, tip: String? = nil) {
+                addTo(view, title, #selector(selectAssignment(_:)), checked: checked, toolTip: tip,
+                      value: ViewChoice(display: display, assignment: assignment))
             }
-            let offItem = NSMenuItem(title: "Off", action: #selector(selectAssignment(_:)), keyEquivalent: "")
-            offItem.target = self
-            offItem.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "off"]
-            offItem.state = (current == .off) ? .on : .off
-            targetMenu.addItem(offItem)
-            targetMenu.addItem(.separator())
+            let descriptors = packStore.allDescriptors(theme: theme)
+            for descriptor in descriptors {
+                choice(descriptor.name, .pack(id: descriptor.id, mode: mode ?? .full),
+                       checked: mode != nil && descriptor.id == id, tip: descriptor.description)
+            }
+            view.addItem(.separator())
+            for size in PackMode.allCases {
+                // Size is independent of the effective fallback during a broken or missing edit.
+                choice(size.label, .pack(id: id, mode: size), checked: size == mode)
+            }
+            if several { choice("Off on This Display", .off, checked: current == .off) }
 
-            let modeForPack = activeMode ?? .full
-            let builtIns = descriptors.filter { !$0.isUserPack }
-            let userPacks = descriptors.filter { $0.isUserPack }
-            for desc in builtIns {
-                let item = NSMenuItem(title: desc.name, action: #selector(selectAssignment(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
-                item.state = (activeMode != nil && activePackID == desc.id) ? .on : .off
-                targetMenu.addItem(item)
-            }
-            if !userPacks.isEmpty {
-                targetMenu.addItem(.separator())
-                for desc in userPacks {
-                    let item = NSMenuItem(title: "\(desc.name) (Custom)", action: #selector(selectAssignment(_:)), keyEquivalent: "")
-                    item.target = self
-                    item.representedObject = [identity.uuid ?? "", identity.isBuiltIn ? "1" : "0", "\(desc.id):\(modeForPack.rawValue)"]
-                    item.state = (activeMode != nil && activePackID == desc.id) ? .on : .off
-                    targetMenu.addItem(item)
-                }
+            let spec = themeOverride ?? config.resolveThemeSpec(displayUUID: display.uuid, isBuiltIn: display.isBuiltIn)
+            let label = spec.isAdaptive ? "\(theme.name) (Auto)" : theme.name
+            let themeMenu = submenu("\(several ? display.name : "Theme") — \(label)", in: themes)
+            let hasOverride = display.uuid.flatMap { config.displayThemes[$0.uppercased()] } != nil
+                || (display.isBuiltIn ? config.builtInTheme : config.externalTheme) != nil
+            for candidate in themeStore.allThemes() {
+                addTo(themeMenu, candidate.name, #selector(selectTheme(_:)), checked: candidate.themeKey == theme.themeKey,
+                      toolTip: candidate.description, value: ThemeChoice(display: several || hasOverride ? display : nil, key: candidate.themeKey))
             }
         }
+    }
 
-        if screens.count == 1, let only = screens.first {
-            // Single display: zero submenus — 1-click mode toggle + 1-click view switching!
-            populateDisplayMenu(menu, identity: only)
-        } else {
-            // Multiple displays: 1-level submenu per display with live view/mode inline.
-            for identity in screens {
-                let current = assignmentOverride ?? config.resolveAssignment(displayUUID: identity.uuid, isBuiltIn: identity.isBuiltIn)
-                let summary: String
-                switch current {
-                case .off: summary = "Off"
-                case .pack(let id, let mode):
-                    let packName = packStore.resolveDescriptor(for: id, bootFallback: bootFallbackTriggered).name
-                    summary = "\(packName) · \(mode == .full ? "Full" : "Compact")"
-                }
-                let item = NSMenuItem(title: "\(identity.name) — \(summary)", action: nil, keyEquivalent: "")
-                let sub = NSMenu(title: identity.name)
-                populateDisplayMenu(sub, identity: identity)
-                item.submenu = sub
-                menu.addItem(item)
-            }
-        }
-
-        menu.addItem(.separator())
-        let hasPerDisplayThemeOverrides = themeOverride == nil
-            && (config.builtInTheme != nil || config.externalTheme != nil || !config.displayThemes.isEmpty)
-        let activeSpec = themeOverride ?? config.themeSpec
-        let activeThemeKey = activeSpec.resolve(isDarkAppearance: isDarkAppearance)
-        let activeTheme = themeStore.resolveTheme(forKey: activeThemeKey)
-        let themeLabel: String
-        if hasPerDisplayThemeOverrides {
-            themeLabel = "Theme — Per-Display"
-        } else if activeSpec.isAdaptive {
-            themeLabel = "Theme — \(activeTheme.name) (Auto)"
-        } else {
-            themeLabel = "Theme — \(activeTheme.name)"
-        }
-        let themeItem = NSMenuItem(title: themeLabel, action: nil, keyEquivalent: "")
-        let themeMenu = NSMenu(title: "Theme")
-        if hasPerDisplayThemeOverrides {
-            addTo(themeMenu, "Per-display theme overrides active (selecting a theme applies to all)", nil)
-            themeMenu.addItem(.separator())
-        }
-        let builtInThemes = PackTheme.all
-        let customThemes = themeStore.userThemeList()
-        for theme in builtInThemes {
-            let item = NSMenuItem(title: theme.name, action: #selector(selectTheme(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = theme.themeKey
-            item.state = (!hasPerDisplayThemeOverrides && theme.themeKey == activeTheme.themeKey) ? .on : .off
-            item.toolTip = theme.description
-            themeMenu.addItem(item)
-        }
-        if !customThemes.isEmpty {
-            themeMenu.addItem(.separator())
-            for theme in customThemes {
-                let item = NSMenuItem(title: "\(theme.name) (Custom)", action: #selector(selectTheme(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = theme.themeKey
-                item.state = (!hasPerDisplayThemeOverrides && theme.themeKey == activeTheme.themeKey) ? .on : .off
-                item.toolTip = theme.description.isEmpty ? "Custom theme in ~/.config/underlay/themes" : theme.description
-                themeMenu.addItem(item)
-            }
-        }
-        themeItem.submenu = themeMenu
-        menu.addItem(themeItem)
-
-        let customItem = NSMenuItem(title: "Customize", action: nil, keyEquivalent: "")
-        let customMenu = NSMenu(title: "Customize")
-        addTo(customMenu, "Duplicate & Edit Current View…", #selector(duplicateCurrentPack))
-        addTo(customMenu, "Open Packs Folder…", #selector(openPacksFolder))
-        addTo(customMenu, "Open Themes Folder…", #selector(openThemesFolder))
-        customMenu.addItem(.separator())
-        addTo(customMenu, "Restore Default (Workstation · Terminal)", #selector(restoreDefaultPack))
-        customItem.submenu = customMenu
-        menu.addItem(customItem)
-
-        let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
-        let settingsMenu = NSMenu(title: "Settings")
-        addTo(settingsMenu, "Calm Mode (Dim Nominal Panels)", #selector(toggleQuietMode), checked: config.quietMode, toolTip: "Softens nominal panels via leaf colors while keeping alerts vivid. Automatically bypassed when macOS Increase Contrast is enabled.")
-        addTo(settingsMenu, "Pause on Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
-        addTo(settingsMenu, "Show AI Quotas as Remaining (% Left)", #selector(toggleAIQuotasDisplay), checked: config.aiQuotasDisplay == .remaining, toolTip: "Switch AI Quotas table bars and percentages between % Used and % Left.")
-        addTo(settingsMenu, "Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture, toolTip: "Uses NSWindow.sharingType = .none (best effort on macOS). Use Hide Underlay to completely remove desktop surfaces.")
-
-        let mbItem = NSMenuItem(title: "Menu Bar Telemetry", action: nil, keyEquivalent: "")
-        let mbMenu = NSMenu(title: "Menu Bar Telemetry")
-        let offMB = NSMenuItem(title: "Off (Icon Only)", action: #selector(selectMenuBarFormat(_:)), keyEquivalent: "")
-        offMB.target = self
-        offMB.representedObject = ""
-        offMB.state = (config.menubarFormat == nil) ? .on : .off
-        mbMenu.addItem(offMB)
-        mbMenu.addItem(.separator())
-        var matchedPreset = false
+    private func populateSettings(_ settingsMenu: NSMenu, screens: [DisplayIdentity], culprits: [ProcessRow]) {
+        addTo(settingsMenu, "Dim Quiet Panels", #selector(toggleQuietMode), checked: config.quietMode,
+              toolTip: "Keep alerts bright. macOS Increase Contrast overrides this setting.")
+        addTo(settingsMenu, "Pause in Low Power Mode", #selector(toggleLowPower), checked: config.pauseOnLowPower)
+        addTo(settingsMenu, "Show AI Quota Remaining", #selector(toggleAIQuotasDisplay), checked: config.aiQuotasDisplay == .remaining)
+        addTo(settingsMenu, "Exclude from Screen Capture (Best Effort)", #selector(toggleCapture), checked: config.hideInScreenCapture,
+              toolTip: "Some capture tools can still show the dashboard. Use Hide Underlay to remove it.")
+        let mbMenu = submenu("Menu Bar Telemetry", in: settingsMenu)
+        addTo(mbMenu, "Icon Only", #selector(selectMenuBarFormat(_:)), checked: config.menubarFormat == nil, value: "")
         for preset in MenuBarFormatSpec.presets {
-            let item = NSMenuItem(title: preset.label, action: #selector(selectMenuBarFormat(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.template
-            let isSelected = (config.menubarFormat?.rawTemplate == preset.template)
-            if isSelected { matchedPreset = true }
-            item.state = isSelected ? .on : .off
-            item.toolTip = preset.template
-            mbMenu.addItem(item)
+            addTo(mbMenu, preset.label, #selector(selectMenuBarFormat(_:)), checked: config.menubarFormat?.rawTemplate == preset.template,
+                  toolTip: preset.template, value: preset.template)
         }
-        if let custom = config.menubarFormat, !matchedPreset {
-            mbMenu.addItem(.separator())
-            let customMB = NSMenuItem(title: "Custom: \(custom.rawTemplate)", action: nil, keyEquivalent: "")
-            customMB.state = .on
-            mbMenu.addItem(customMB)
+        if let custom = config.menubarFormat, !MenuBarFormatSpec.presets.contains(where: { $0.template == custom.rawTemplate }) {
+            addTo(mbMenu, "Custom Format…", #selector(openConfig), checked: true, toolTip: custom.rawTemplate)
         }
-        mbItem.submenu = mbMenu
-        settingsMenu.addItem(mbItem)
-
-        let isBundledApp = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
-        let loginStatus = isBundledApp ? SMAppService.mainApp.status : .notFound
-        let loginEnabled = (loginStatus == .enabled)
-        let loginTitle = (loginStatus == .requiresApproval)
-            ? "Launch at Login (Approve in System Settings…)"
-            : "Launch at Login"
-        let loginItem = NSMenuItem(
-            title: loginTitle,
-            action: isBundledApp ? #selector(toggleLaunchAtLogin) : nil,
-            keyEquivalent: ""
-        )
-        loginItem.target = self
-        loginItem.isEnabled = isBundledApp
-        loginItem.state = loginEnabled ? .on : .off
-        if !isBundledApp {
-            loginItem.toolTip = "Launch at Login is available when running from Underlay.app."
-        } else if loginStatus == .requiresApproval {
-            loginItem.toolTip = "Click to open System Settings -> General -> Login Items to re-enable Underlay."
-        } else {
-            loginItem.toolTip = "Uses macOS ServiceManagement (SMAppService.mainApp) with zero background helpers or TCC prompts."
-        }
-        settingsMenu.addItem(loginItem)
-
+        let bundled = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+        let status = bundled ? SMAppService.mainApp.status : .notFound
+        let loginTitle = status == .requiresApproval ? "Approve Launch at Login…" : "Launch at Login"
+        addTo(settingsMenu, loginTitle, bundled ? #selector(toggleLaunchAtLogin) : nil, checked: status == .enabled,
+              toolTip: bundled ? nil : "Available when running Underlay.app.")
         settingsMenu.addItem(.separator())
+        let integrations = submenu("Integrations", in: settingsMenu)
+        integrations.delegate = self
+        if !culprits.isEmpty {
+            let processes = submenu("Process Actions", in: settingsMenu)
+            for row in culprits.prefix(3) {
+                let target = submenu("\(row.name) · PID \(row.key.pid)", in: processes)
+                addTo(target, "Ignore for This Run", #selector(ignoreRunawayProcess(_:)), value: row)
+                addTo(target, "Copy Quit Command", #selector(copyKillCommand(_:)), value: row)
+                let canQuit = Self.canSafelySignal(row: row)
+                addTo(target, "Quit \(row.name)…", canQuit ? #selector(confirmQuitProcess(_:)) : nil,
+                      toolTip: canQuit ? nil : "This process is protected or belongs to another user.", value: row)
+            }
+        }
+        let active = screens.filter { assignment(for: $0) != .off }
+        if let only = active.first, active.count == 1 {
+            addTo(settingsMenu, "Duplicate & Edit Current View…", #selector(duplicateCurrentPack(_:)), value: only)
+        } else if !active.isEmpty {
+            let duplicate = submenu("Duplicate & Edit View", in: settingsMenu)
+            for screen in active {
+                addTo(duplicate, screen.name, #selector(duplicateCurrentPack(_:)), value: screen)
+            }
+        }
+        addTo(settingsMenu, "Open Views Folder…", #selector(openPacksFolder))
+        addTo(settingsMenu, "Open Themes Folder…", #selector(openThemesFolder))
         addTo(settingsMenu, "Open Config File…", #selector(openConfig))
-        settingsItem.submenu = settingsMenu
-        menu.addItem(settingsItem)
-
-        menu.addItem(.separator())
-        add(state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden), key: "h")
-        add("Quit Underlay", #selector(quit), key: "q")
+        addTo(settingsMenu, "Restore Workstation & Terminal…", #selector(restoreDefaultPack))
+        settingsMenu.addItem(.separator())
+        let impact = selfImpact(sinceLaunch: false)
+        addTo(settingsMenu, String(format: "Underlay uses %.0f MiB", impact.0), nil)
     }
 
-    func add(_ title: String, _ action: Selector?, checked: Bool = false, key: String = "", toolTip: String? = nil) {
-        addTo(menu, title, action, checked: checked, key: key, toolTip: toolTip)
+    private func populateIntegrations(_ menu: NSMenu) {
+        // Read only when this submenu opens, never on a timer or on every status click.
+        for feed in LocalFeed.allCases {
+            let report = feed.inspect(in: feedsDirectoryURL)
+            let name: String
+            switch feed {
+            case .agents: name = "Agent Alerts"
+            case .quotas: name = "AI Quotas"
+            case .builds: name = "Containers & Worktrees"
+            case .latency: name = "Network Latency"
+            }
+            let state: String
+            switch report.status {
+            case .live: state = "Connected"
+            case .missing: state = "No Data"
+            case .stale: state = "Out of Date"
+            case .permissionDenied: state = "Check Permissions"
+            case .tooLarge, .invalid, .ioError: state = "Check File"
+            }
+            addTo(menu, "\(name) — \(state)…", #selector(showIntegration(_:)), toolTip: report.reason, value: feed)
+        }
     }
-    func addTo(_ targetMenu: NSMenu, _ title: String, _ action: Selector?, checked: Bool = false, key: String = "", toolTip: String? = nil) {
+
+    @objc private func showIntegration(_ sender: NSMenuItem) {
+        guard let feed = sender.representedObject as? LocalFeed else { return }
+        let alert = NSAlert()
+        alert.messageText = String(sender.title.dropLast())
+        let report = feed.inspect(in: feedsDirectoryURL)
+        var instructions: String
+        switch report.status {
+        case .permissionDenied:
+            instructions = "Check that you own the feeds folder and can access its parent folders. Use mode 0700 for the folder and 0600 for a regular file. Links are unsupported."
+        case .invalid, .tooLarge, .ioError:
+            instructions = report.reason ?? "Check the local file."
+        case .live, .missing, .stale:
+            switch feed {
+            case .agents:
+                instructions = "Run a preview command in Terminal to see how to connect Claude Code approvals or Codex turn notifications. The preview leaves your settings unchanged."
+            case .quotas:
+                instructions = "Point your quota exporter at this file. Underlay reads local usage totals and never needs your API key. See Optional local feeds in the README for the file format."
+            case .builds:
+                instructions = "Use the optional underlay-feeds.py collector with --feeds dev-pulse to report local containers and Git worktrees."
+            case .latency:
+                instructions = "The optional underlay-feeds.py collector uses --feeds net-rtt to ping 1.1.1.1. Choose a different destination with --rtt-target."
+            }
+        }
+        let file = feedsDirectoryURL.appendingPathComponent(feed.filename)
+        alert.informativeText = "\(instructions)\n\n\(file.path)"
+        alert.addButton(withTitle: "Done")
+        let preview = feed == .agents && report.status != .permissionDenied
+        if preview {
+            alert.addButton(withTitle: "Copy Claude Preview")
+            alert.addButton(withTitle: "Copy Codex Preview")
+        } else {
+            alert.addButton(withTitle: "Copy File Path")
+        }
+        let result = alert.runModal()
+        guard result == .alertSecondButtonReturn || result == .alertThirdButtonReturn else { return }
+        var text = file.path
+        if preview {
+            let cli = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("underlay-cli").path ?? "underlay-cli"
+            let agent = result == .alertSecondButtonReturn ? "claude" : "codex"
+            text = "\(AgentHookInstaller.shellQuoted(cli)) agent install \(agent)"
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func submenu(_ title: String, in parent: NSMenu) -> NSMenu {
+        let menu = NSMenu(title: title)
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = menu
+        parent.addItem(item)
+        return menu
+    }
+
+    @discardableResult
+    private func addTo(_ menu: NSMenu, _ title: String, _ action: Selector?, checked: Bool = false,
+                       key: String = "", toolTip: String? = nil, value: Any? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.target = self; item.isEnabled = action != nil; item.state = checked ? .on : .off; item.toolTip = toolTip
-        targetMenu.addItem(item)
+        item.target = self
+        item.isEnabled = action != nil
+        item.state = checked ? .on : .off
+        item.toolTip = toolTip
+        item.representedObject = value
+        menu.addItem(item)
+        return item
     }
 
     func save() { do { try config.saveAtomically(to: configURL) } catch { NSLog("Cannot save Underlay config: %@", error.localizedDescription) } }
 
     @objc func selectAssignment(_ sender: NSMenuItem) {
-        guard let values = sender.representedObject as? [String], values.count == 3,
-              let parsed = DisplayAssignment.parse(values[2]) else { return }
-        assignmentOverride = nil; bootFallbackTriggered = false
-        if !values[0].isEmpty { config.setAssignment(parsed, forDisplayUUID: values[0]) }
-        else if values[1] == "1" { config.builtInAssignment = parsed }
-        else { config.externalAssignment = parsed }
-        save(); rebuildDisplays(); peekController.invalidateCanvas()
+        guard let choice = sender.representedObject as? ViewChoice else { return }
+        applyAssignment(choice.assignment, to: choice.display)
     }
 
-    @objc func selectTheme(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              ThemeSpec.isValidThemeKey(raw) else { return }
-        themeOverride = nil
-        config.themeSpec = .fixed(raw)
-        config.builtInTheme = nil
-        config.externalTheme = nil
-        config.displayThemes.removeAll()
-        packStore.setTheme(themeStore.resolveTheme(forKey: raw))
+    private func applyAssignment(_ assignment: DisplayAssignment, to display: DisplayIdentity) {
+        assignmentOverride = nil
+        bootFallbackTriggered = false
+        if let uuid = display.uuid { config.setAssignment(assignment, forDisplayUUID: uuid) }
+        else if display.isBuiltIn { config.builtInAssignment = assignment }
+        else { config.externalAssignment = assignment }
         save()
         rebuildDisplays()
         peekController.invalidateCanvas()
     }
 
-    @objc func duplicateCurrentPack() {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let identity = screen.flatMap { DisplayIdentity(screen: $0) }
-        let matched = identity.flatMap { id in controllers.first { $0.identity.displayID == id.displayID } } ?? controllers.first
-        let activeID = matched?.pack.id ?? BuiltInPacks.defaultID
-        let activeMode = matched?.mode ?? .full
-        do {
-            let (newID, url) = try packStore.duplicatePack(id: activeID)
-            assignmentOverride = nil; bootFallbackTriggered = false
-            if let identity {
-                if let uuid = identity.uuid { config.setAssignment(.pack(id: newID, mode: activeMode), forDisplayUUID: uuid) }
-                else if identity.isBuiltIn { config.builtInAssignment = .pack(id: newID, mode: activeMode) }
-                else { config.externalAssignment = .pack(id: newID, mode: activeMode) }
-                save()
-            }
-            rebuildDisplays()
-            peekController.invalidateCanvas()
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            NSWorkspace.shared.open(url)
-        } catch {
-            NSLog("Cannot duplicate Underlay pack: %@", error.localizedDescription)
+    @objc func selectTheme(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? ThemeChoice else { return }
+        themeOverride = nil
+        let spec = ThemeSpec.fixed(choice.key)
+        if let display = choice.display {
+            if let uuid = display.uuid { config.setTheme(spec, forDisplayUUID: uuid) }
+            else if display.isBuiltIn { config.builtInTheme = spec }
+            else { config.externalTheme = spec }
+        } else {
+            config.themeSpec = spec
         }
+        packStore.setTheme(defaultResolvedTheme())
+        save()
+        rebuildDisplays()
+        peekController.invalidateCanvas()
+    }
+
+    @objc func duplicateCurrentPack(_ sender: NSMenuItem) {
+        guard let display = sender.representedObject as? DisplayIdentity else { return }
+        do {
+            if let url = try duplicateCurrentView(on: display) { NSWorkspace.shared.open(url) }
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    func duplicateCurrentView(on display: DisplayIdentity) throws -> URL? {
+        guard case .pack(let id, let mode) = assignment(for: display) else { return nil }
+        let theme = resolvedTheme(for: display)
+        let visible = controllers.first { $0.identity.displayID == display.displayID }
+        let source = packStore.resolveDescriptor(for: visible?.pack.id ?? id, theme: theme, bootFallback: bootFallbackTriggered)
+        let (newID, url) = try packStore.duplicatePack(id: source.id, theme: theme)
+        applyAssignment(.pack(id: newID, mode: mode), to: display)
+        return url
     }
 
     @objc func openPacksFolder() {
@@ -1964,6 +2039,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func restoreDefaultPack() {
+        let alert = NSAlert()
+        alert.messageText = "Restore Workstation and Terminal?"
+        alert.informativeText = "This resets the view and theme on every display. Your custom files stay in place."
+        alert.addButton(withTitle: "Restore Defaults")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
         assignmentOverride = nil; themeOverride = nil; bootFallbackTriggered = false
         config.themeSpec = .default
         config.builtInTheme = nil
@@ -1986,12 +2067,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func clearEventJournal() {
         eventJournal.clearHistory()
-    }
-    @objc func copyTextItem(_ sender: NSMenuItem) {
-        guard let text = sender.representedObject as? String else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
+        pushUpdateToPeek(frame: lastFrame)
     }
     @objc func toggleAIQuotasDisplay() {
         config.aiQuotasDisplay = (config.aiQuotasDisplay == .used) ? .remaining : .used
@@ -2155,11 +2231,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let existing = lastFrame {
             let updated = frameWithIgnored(existing)
             lastFrame = updated
-            currentAssessment = evaluatePacksAndFoldJournal(
-                frame: updated,
-                observedGroups: lastFrameObservedGroups
-            )
-            updateStatusIcon()
+            recordAttention(frame: updated, hookStates: nil, observedGroups: lastFrameObservedGroups)
             let quiet = effectiveQuietMode
             for controller in controllers where !controller.isOccluded {
                 let evaluated = lastEvaluatedByPack[PackEvalKey(controller.pack)]

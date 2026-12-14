@@ -259,8 +259,8 @@ public enum AgentHookParser {
         case "PostToolUse", "UserPromptSubmit":
             state = .thinking
         case "PostToolUseFailure":
-            state = .error
-            summary = toolName.map { "\($0) failed" } ?? "Tool error"
+            state = .thinking
+            summary = toolName.map { "\($0) failed" } ?? "Tool failed"
         case "Notification":
             switch notificationType {
             case "permission_prompt":
@@ -389,8 +389,8 @@ public enum AgentHookInstaller {
     }
 
     /// Returns true only when `command` is a standalone Underlay Claude hook invocation
-    /// (`<executable> agent-event --from-claude-hook`) with no chained shell commands or extra flags.
-    public static func isStandaloneUnderlayClaudeCommand(_ command: String) -> Bool {
+    /// (`<underlay-cli> agent-event --from-claude-hook`) with no chained shell commands or extra flags.
+    public static func isStandaloneUnderlayClaudeCommand(_ command: String, cliPath: String? = nil) -> Bool {
         guard !command.contains("\n"), !command.contains("\r") else { return false }
         let trimmed = command.trimmingCharacters(in: .whitespaces)
         let suffix = " " + claudeHookMarker
@@ -398,9 +398,11 @@ public enum AgentHookInstaller {
         let exePart = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
         guard !exePart.isEmpty else { return false }
 
+        let resolvedExe: String
         if exePart.hasPrefix("'") {
             guard exePart.count >= 2, exePart.hasSuffix("'") else { return false }
             let chars = Array(exePart)
+            var unescaped = ""
             var idx = 1
             let end = chars.count - 1
             while idx < end {
@@ -411,27 +413,38 @@ public enum AgentHookInstaller {
                           chars[idx + 3] == "'" else {
                         return false
                     }
+                    unescaped.append("'")
                     idx += 4
                 } else {
+                    unescaped.append(chars[idx])
                     idx += 1
                 }
             }
-            return true
-        }
-
-        if exePart.hasPrefix("\"") {
+            resolvedExe = unescaped
+        } else if exePart.hasPrefix("\"") {
             guard exePart.count >= 2, exePart.hasSuffix("\"") else { return false }
             let inner = exePart.dropFirst().dropLast()
             for ch in inner {
                 if ch == "\"" || ch == "`" || ch == "$" || ch == "\\" { return false }
             }
-            return true
+            resolvedExe = String(inner)
+        } else {
+            let forbidden = CharacterSet.whitespacesAndNewlines.union(
+                CharacterSet(charactersIn: ";&|<>()`$\"'\\=*?[]#~!")
+            )
+            guard exePart.unicodeScalars.allSatisfy({ !forbidden.contains($0) }) else { return false }
+            resolvedExe = exePart
         }
 
-        let forbidden = CharacterSet.whitespacesAndNewlines.union(
-            CharacterSet(charactersIn: ";&|<>()`$\"'\\=*?[]#~!")
-        )
-        return exePart.unicodeScalars.allSatisfy { !forbidden.contains($0) }
+        guard !resolvedExe.isEmpty else { return false }
+        let base = (resolvedExe as NSString).lastPathComponent
+        if base == "underlay-cli" {
+            return true
+        }
+        if let cliPath, !cliPath.isEmpty, resolvedExe == cliPath {
+            return true
+        }
+        return false
     }
 
     /// Validates `existingData` (if present) and returns a safe JSON preview of only the
@@ -500,7 +513,7 @@ public enum AgentHookInstaller {
                 }
                 let filteredInner = inner.filter { hookItem in
                     guard let cmd = hookItem["command"] as? String else { return true }
-                    return !isStandaloneUnderlayClaudeCommand(cmd)
+                    return !isStandaloneUnderlayClaudeCommand(cmd, cliPath: cliPath)
                 }
                 if filteredInner.isEmpty {
                     continue

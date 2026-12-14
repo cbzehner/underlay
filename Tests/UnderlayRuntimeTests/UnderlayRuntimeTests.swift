@@ -138,6 +138,26 @@ import Testing
         }
     }
 
+    @Test func workstationKeepsAgentsFirstAndTheMapSecondary() throws {
+        let pack = try PackCompiler.compileTarget("builtin:workstation")
+        for display in PackCompiler.standardDisplayFixtures {
+            for hidden: Set<String> in [[], ["aiQuotas"]] {
+                let plan = try PackCompiler.resolveLayout(
+                    pack: pack, mode: .full, displaySize: display.size, visibleRect: display.visibleRect,
+                    backingScale: display.backingScale, hiddenPanels: hidden
+                )
+                let agents = try #require(plan.panels.first { $0.panel.id == "agents" })
+                let atlas = try #require(plan.panels.first { $0.panel.id == "egressAtlas" })
+                let builds = try #require(plan.panels.first { $0.panel.id == "devPulse" })
+                #expect(agents.rect.y < atlas.rect.y)
+                #expect(agents.rect.width * agents.rect.height > atlas.rect.width * atlas.rect.height)
+                #expect(builds.widgets.contains { $0.widget.kind == .table })
+                #expect(plan.panels.count == 9 - hidden.count)
+                #expect(!PackCompiler.exceedsAggregateBudget(plan.resources))
+            }
+        }
+    }
+
     @Test func rejectsUnknownKeyAndBadBinding() throws {
         let source = try #require(BuiltInPacks.source(id: "overview"))
         let badKey = source.json5.replacingOccurrences(of: "color: '$ok'", with: "colr: '$ok'")
@@ -2542,7 +2562,7 @@ import Testing
 
         let claudeFail = Data(#"{"session_id":"c-99","hook_event_name":"PostToolUseFailure","tool_name":"Edit"}"#.utf8)
         let parsedFail = try AgentHookParser.parseClaudeHook(data: claudeFail, nowUnixSeconds: now)
-        #expect(parsedFail.state == .error && parsedFail.toolName == "Edit")
+        #expect(parsedFail.state == .thinking && parsedFail.toolName == "Edit" && parsedFail.summary == "Edit failed")
 
         let codexComplete = Data(#"{"type":"agent-turn-complete","thread-id":"t-7","cwd":"/tmp/wt-b"}"#.utf8)
         let parsedCodex = try AgentHookParser.parseCodexHook(data: codexComplete, nowUnixSeconds: now)
@@ -2572,6 +2592,10 @@ import Testing
         #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand(compoundCommand))
         #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand("./pre.sh && underlay-cli agent-event --from-claude-hook"))
         #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand("FOO=1 underlay-cli agent-event --from-claude-hook"))
+        #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand("logger agent-event --from-claude-hook"))
+        #expect(!AgentHookInstaller.isStandaloneUnderlayClaudeCommand("/usr/bin/env agent-event --from-claude-hook"))
+        #expect(AgentHookInstaller.isStandaloneUnderlayClaudeCommand("/custom/bin/my-underlay agent-event --from-claude-hook", cliPath: "/custom/bin/my-underlay"))
+        #expect(MetricID.procAgentState.summary.contains("approval") && MetricID.procAgentState.summary.contains("error"))
 
         let merged1 = try AgentHookInstaller.mergeClaudeSettings(existingData: existingSettings, cliPath: "/Applications/Underlay.app/Contents/MacOS/underlay-cli")
         let merged2 = try AgentHookInstaller.mergeClaudeSettings(existingData: merged1, cliPath: "/Applications/Underlay.app/Contents/MacOS/underlay-cli")
@@ -2650,13 +2674,16 @@ import Testing
         #expect(sysAssess.signals.first?.title.contains("Agent needs approval") == true)
         #expect(sysAssess.signals.first?.title.contains("Bash") == true)
 
-        // PeekHitMap shows [HOOK], Reveal Dir for approvalRow, no Copy kill for PID-less remoteInputRow
+        // A request to approve a tool must not offer to kill the agent.
         let fixture = PackCompiler.standardDisplayFixtures[0]
         let plan = try PackCompiler.resolveLayout(pack: pack, mode: .full, displaySize: fixture.size, visibleRect: fixture.visibleRect, backingScale: fixture.backingScale)
         let hitMap = PeekHitMap.build(plan: plan, frame: frame, evaluated: eval)
         let claudeTarget = try #require(hitMap.targets.first { $0.kind == .row && $0.title.contains("claude") })
         #expect(claudeTarget.attentionLevel == .needsYou)
         #expect(claudeTarget.subtitle?.contains("[HOOK] APPROVAL") == true)
+        #expect(claudeTarget.actions.first?.label == "Copy Details")
+        #expect(!claudeTarget.actions.contains { $0.isDestructive })
+        #expect(!claudeTarget.actions.contains { if case .copy(_, let text) = $0 { return text.hasPrefix("kill ") }; return false })
         #expect(claudeTarget.actions.contains { if case .revealPath(_, let p) = $0 { return p == "/Users/dev/underlay" }; return false })
         let remoteTarget = try #require(hitMap.targets.first { $0.kind == .row && $0.title.contains("remote-api") })
         #expect(remoteTarget.attentionLevel == .notice)
@@ -3033,5 +3060,240 @@ import Testing
 
         let parsedOff = UnderlayConfig.parse("menubar_format = off\n")
         #expect(parsedOff.menubarFormat == nil)
+
+        // 5. Large compact counts (100.0M) and multi-day durations (152h 23m) fit without `~` truncation.
+        let wideSpec = try #require(MenuBarFormatSpec.parse("{ai.todayTokens:count} · {ai.feedAgeSec:duration}"))
+        let wideRendered = wideSpec.renderFixedWidth { m in
+            switch m {
+            case .aiTodayTokens: return .number(100_000_000)
+            case .aiFeedAgeSec: return .number(152 * 3600 + 23 * 60)
+            default: return .unavailable
+            }
+        }
+        #expect(wideRendered.count == wideSpec.fixedCharacterCount)
+        #expect(!wideRendered.contains("~"))
+        #expect(wideRendered.contains("100.0M"))
+        #expect(wideRendered.contains("152h 23m"))
+    }
+
+    @Test func localFeedStatusDistinguishesPermissionsMissingAndStaleData() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("feeds")
+        let file = dir.appendingPathComponent(LocalFeed.agents.filename)
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(LocalFeed.directoryStatus(at: dir) == .missing)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        #expect(LocalFeed.directoryStatus(at: dir) == .ok)
+        #expect(LocalFeed.agents.inspect(in: dir).status == .missing)
+        try Data("{}".utf8).write(to: file)
+        #expect(LocalFeed.agents.inspect(in: dir).status == .invalid)
+        let entry = RawAgentEventEntry(sessionId: "desk", agent: .claude, state: .waitingApproval, updatedAtUnixSeconds: 100, ttlSeconds: 60)
+        try AgentEventStore.record(entry: entry, feedsDirectory: dir, nowUnixSeconds: 100)
+        #expect(LocalFeed.agents.inspect(in: dir, now: 110).status == .live)
+        #expect(LocalFeed.agents.inspect(in: dir, now: 200).status == .stale)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: dir)
+        #expect(LocalFeed.directoryStatus(at: link) == .symlinkRejected)
+        #expect(LocalFeed.agents.inspect(in: link).status == .permissionDenied)
+        if geteuid() != 0 {
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path) }
+            #expect(LocalFeed.directoryStatus(at: dir) == .permissionDenied)
+        }
+    }
+
+    @Test func menuBarPreservesExistingFullWidthTemplateOnSave() throws {
+        let template = "Agents {proc.agentCount:count} | Tokens {ai.todayTokens:count} | Age {ai.feedAgeSec:duration} | {cpu.total:pct0}"
+        let config = UnderlayConfig.parse("menubar_format = \(template)\n")
+        #expect(UnderlayConfig.parse(config.serialize()).menubarFormat?.rawTemplate == template)
+    }
+
+    @Test func watchedFolderCanBeRemovedAndRestoredAfterAReload() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let themes = root.appendingPathComponent("themes")
+        let removed = root.appendingPathComponent("removed")
+        try FileManager.default.createDirectory(at: themes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = "{ schemaVersion: 1, id: 'desk', name: 'Desk', extends: 'terminal' }"
+        try Data(source.utf8).write(to: themes.appendingPathComponent("desk.json5"))
+        let store = ThemeStore(themesDirectory: themes)
+        try #require(store.theme(forKey: "desk") != nil)
+        let gone = DispatchSemaphore(value: 0)
+        let restored = DispatchSemaphore(value: 0)
+        store.startWatching {
+            if store.theme(forKey: "desk") == nil { gone.signal() }
+            else { restored.signal() }
+        }
+        defer { store.stopWatching() }
+        try FileManager.default.moveItem(at: themes, to: removed)
+        try #require(gone.wait(timeout: .now() + 2) == .success)
+        try FileManager.default.moveItem(at: removed, to: themes)
+        #expect(restored.wait(timeout: .now() + 2) == .success)
+        #expect(store.theme(forKey: "desk")?.name == "Desk")
+    }
+
+    @Test func nestedViewReloadsInPlaceAndAfterReplacement() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("desk")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = folder.appendingPathComponent("pack.json5")
+        let source = try #require(BuiltInPacks.source(id: "overview")?.json5)
+        func version(_ id: String) -> Data {
+            Data(source.replacingOccurrences(of: "id: 'overview'", with: "id: '\(id)'").utf8)
+        }
+        try version("one").write(to: file)
+        let store = PackStore(packsDirectory: root)
+        try #require(store.pack(id: "one") != nil)
+        let edited = DispatchSemaphore(value: 0)
+        let replaced = DispatchSemaphore(value: 0)
+        let reedited = DispatchSemaphore(value: 0)
+        store.startWatching {
+            if store.pack(id: "two") != nil { edited.signal() }
+            if store.pack(id: "six") != nil { replaced.signal() }
+            if store.pack(id: "ten") != nil { reedited.signal() }
+        }
+        defer { store.stopWatching() }
+        func edit(_ id: String) throws {
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.write(contentsOf: version(id))
+            try handle.close()
+        }
+        try edit("two")
+        try #require(edited.wait(timeout: .now() + 2) == .success)
+        try version("six").write(to: file, options: .atomic)
+        try #require(replaced.wait(timeout: .now() + 2) == .success)
+        try edit("ten")
+        #expect(reedited.wait(timeout: .now() + 2) == .success)
+        #expect(store.pack(id: "six") == nil)
+    }
+
+    @Test func themeWatcherFollowsOnlyAnInDirectoryTarget() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let themes = root.appendingPathComponent("themes")
+        try FileManager.default.createDirectory(at: themes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = themes.appendingPathComponent(".colors")
+        let theme = "{ schemaVersion: 1, id: 'desk', name: 'One', extends: 'terminal' }"
+        try Data(theme.utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: themes.appendingPathComponent("desk.json5"), withDestinationURL: target)
+        let store = ThemeStore(themesDirectory: themes)
+        #expect(store.theme(forKey: "desk")?.name == "One")
+        let changed = DispatchSemaphore(value: 0)
+        store.startWatching {
+            if store.theme(forKey: "desk")?.name == "Two" { changed.signal() }
+        }
+        defer { store.stopWatching() }
+        let file = try FileHandle(forWritingTo: target)
+        try file.write(contentsOf: Data(theme.replacingOccurrences(of: "One", with: "Two").utf8))
+        try file.close()
+        #expect(changed.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test func packStorePerDisplayCustomTokensAndThemeStoreInvalidDirErrors() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("underlay-p5-hardening-\(UUID().uuidString)", isDirectory: true)
+        let packsDir = root.appendingPathComponent("packs", isDirectory: true)
+        try FileManager.default.createDirectory(at: packsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // User theme defining a custom token `$brand` not present in default `terminal` theme.
+        let brandThemeJSON = """
+        {
+          schemaVersion: 1,
+          id: 'brand-desk',
+          name: 'Brand Desk',
+          extends: 'terminal',
+          tokens: {
+            brand: '#7cd4f5ff',
+          },
+        }
+        """
+        let brandTheme = try ThemeCompiler.compile(data: Data(brandThemeJSON.utf8)).get()
+
+        // User pack referencing `$brand` fails compilation against default `terminal` theme,
+        // but must still compile and resolve cleanly when requested for a display using `brand-desk`.
+        let brandPackJSON = """
+        {
+          schemaVersion: 1,
+          id: 'brand-pack',
+          name: 'Brand Pack',
+          panels: {
+            cpu: {
+              module: 'cpu',
+              accent: '$brand',
+            },
+          },
+          layouts: {
+            full: { regions: [{ anchor: 'fill', inset: 12, areas: ['cpu'] }] },
+            compact: { regions: [{ anchor: 'top', inset: 10, width: '100%', height: 60, areas: ['cpu'] }] },
+          },
+        }
+        """
+        try Data(brandPackJSON.utf8).write(to: packsDir.appendingPathComponent("brand-pack.json5"))
+
+        let packStore = PackStore(packsDirectory: packsDir, sentinelDirectory: root, theme: PackTheme.theme(for: .terminal))
+        // Default theme cannot compile `$brand`, so resolving against `brand-desk` must succeed.
+        let resolvedBrand = packStore.resolvePack(for: "brand-pack", theme: brandTheme)
+        #expect(resolvedBrand.isUserPack)
+        #expect(resolvedBrand.pack.id == "brand-pack")
+        #expect(resolvedBrand.pack.themeStyle.themeKey == "brand-desk")
+        #expect(packStore.lastErrorSummary() == nil)
+        #expect(packStore.pack(id: "brand-pack", theme: brandTheme)?.name == "Brand Pack")
+        #expect(packStore.allDescriptors(theme: brandTheme).contains { $0.id == "brand-pack" })
+        #expect(packStore.resolveDescriptor(for: "brand-pack", theme: brandTheme).pack == resolvedBrand.pack)
+        #expect(packStore.validationError(for: "brand-pack", theme: brandTheme) == nil)
+        let copy = try packStore.duplicatePack(id: "brand-pack", theme: brandTheme)
+        #expect(packStore.pack(id: copy.id, theme: brandTheme)?.isUserPack == true)
+        #expect(packStore.pack(id: copy.id) == nil)
+        try FileManager.default.removeItem(at: copy.url)
+        packStore.reloadUserPacks()
+
+        // Resolving `brand-pack` against an alternate theme that ALSO lacks `$brand` (e.g. `quake`)
+        // must fall back to Workstation compiled with `quake` (NOT default `terminal`).
+        let quakeTheme = PackTheme.theme(for: .quake)
+        let resolvedFallback = packStore.resolvePack(for: "brand-pack", theme: quakeTheme)
+        #expect(!resolvedFallback.isUserPack)
+        #expect(resolvedFallback.pack.id == BuiltInPacks.defaultID)
+        #expect(resolvedFallback.pack.themeStyle.themeKey == "quake")
+        #expect(packStore.validationError(for: "brand-pack", theme: quakeTheme)?.contains("$brand") == true)
+        #expect(packStore.validationError(for: "not-here", theme: quakeTheme) == nil)
+
+        let file = packsDir.appendingPathComponent("brand-pack.json5")
+        func save(_ source: String) throws -> CompiledPack {
+            try Data(source.utf8).write(to: file, options: .atomic)
+            packStore.reloadUserPacks()
+            return packStore.resolvePack(for: "brand-pack", theme: brandTheme).pack
+        }
+        let plain = brandPackJSON.replacingOccurrences(of: "$brand", with: "$ink")
+            .replacingOccurrences(of: "Brand Pack", with: "Plain")
+        #expect(try save(plain).name == "Plain")
+        #expect(try save(brandPackJSON).name == "Brand Pack")
+        #expect(try save("{").name == "Brand Pack")
+        #expect(packStore.lastErrorSummary() != nil)
+        let tooSmall = brandPackJSON.replacingOccurrences(of: "height: 60", with: "height: 5")
+            .replacingOccurrences(of: "Brand Pack", with: "Invalid")
+        #expect(try save(tooSmall).name == "Brand Pack")
+        #expect(packStore.lastErrorSummary() != nil)
+        let renamed = brandPackJSON.replacingOccurrences(of: "brand-pack", with: "renamed")
+        #expect(try save(renamed).id == BuiltInPacks.defaultID)
+        #expect(packStore.resolvePack(for: "renamed", theme: brandTheme).isUserPack)
+        try FileManager.default.removeItem(at: file)
+        packStore.reloadUserPacks()
+        #expect(!packStore.resolvePack(for: "renamed", theme: brandTheme).isUserPack)
+        #expect(try save(tooSmall).id == BuiltInPacks.defaultID)
+        #expect(packStore.lastErrorSummary(excludingPackIDs: ["brand-pack"]) == nil)
+        try Data("{invalid".utf8).write(to: packsDir.appendingPathComponent("zzz-other.json5"))
+        packStore.reloadUserPacks()
+        #expect(packStore.lastErrorSummary(excludingPackIDs: ["brand-pack"])?.contains("zzz-other.json5") == true)
+
+        // ThemeStore must surface directory enumeration errors (e.g. regular file passed as themes dir),
+        // while keeping an absent directory error-free.
+        let missingStore = ThemeStore(themesDirectory: root.appendingPathComponent("does-not-exist", isDirectory: true))
+        #expect(missingStore.errorsByFile().isEmpty)
+
+        let regularFile = root.appendingPathComponent("not-a-dir.txt")
+        try Data("hello".utf8).write(to: regularFile)
+        let badDirStore = ThemeStore(themesDirectory: regularFile)
+        #expect(!badDirStore.errorsByFile().isEmpty)
     }
 }

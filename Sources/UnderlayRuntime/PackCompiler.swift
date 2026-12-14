@@ -64,12 +64,8 @@ public enum PackCompiler {
     ]
 
     public static func loadPackFile(at url: URL, withinRoot root: URL? = nil) throws -> Data {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        if let root {
-            let base = root.resolvingSymlinksInPath().standardizedFileURL.path
-            guard path.hasPrefix(base == "/" ? "/" : base + "/") else {
-                throw PackValidationError("Pack file escapes allowed root directory")
-            }
+        guard let path = JSONDirectory.resolvedPath(for: url, within: root) else {
+            throw PackValidationError("Pack file escapes allowed root directory")
         }
         let resolved = URL(fileURLWithPath: path)
         let values = try resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
