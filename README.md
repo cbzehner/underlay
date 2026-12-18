@@ -2,7 +2,7 @@
 
 Underlay shows live system, network, build, and coding-agent activity between your wallpaper and Finder icons. It runs on Apple Silicon with macOS 14 or later. The app uses Swift and AppKit and needs no privileged helper or permission prompts.
 
-Open Underlay to see **Workstation**. Agents and builds sit at the top. Click the menu-bar icon for current CPU and memory use. If an agent needs approval, click its alert to inspect that session in **Peek**. You still approve the request in your agent.
+Open Underlay to see **Workstation**. Agents and builds sit at the top. Click the menu-bar icon for current CPU and memory use, plus your AI quotas when a quota feed is connected. If an agent needs approval, click its alert to inspect that session in **Peek**. You still approve the request in your agent.
 
 - **Hold** `⌃⌥U` for a quick look over another app. Release to dismiss.
 - **Tap** `⌃⌥U` or choose **Peek** to keep it open. Click a row or use the arrow keys to inspect it. Press `Esc` to close.
@@ -124,6 +124,10 @@ Set `menubar_format` (or pick a preset under **Settings → Menu Bar Telemetry**
 Run `underlay-cli calibrate` for a one-shot local check of your active display raster budgets, theme WCAG contrast, feed directory permissions, and recommended polling intervals. Toggle **Settings → Launch at Login** when running from `Underlay.app` (uses native `SMAppService.mainApp` with zero TCC prompts or background helpers).
 
 Set `ai_quotas_display = remaining` (or toggle **Settings → Show AI Quota Remaining** in the menu bar) to flip the AI Quotas table between `% Used` and `% Left`.
+
+When `ai-quotas.json` has data, the menu-bar menu shows the same AI Quotas table in the current theme. Underlay reads the file each time the menu opens, so the table also works while the dashboard is covered, as long as your exporter keeps writing the file. Pick **Settings → Menu Bar Telemetry → AI Quota Peak** to keep the highest usage next to the icon while Underlay is active.
+
+![AI Quotas in the menu-bar menu](docs/screenshots/menu-ai-quotas.png)
 
 ### Custom views (JSON5 packs) and themes
 

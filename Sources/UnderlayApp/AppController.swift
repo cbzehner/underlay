@@ -98,6 +98,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var renderedDisplayIDs: Set<CGDirectDisplayID> = []
     var statusItem: NSStatusItem?
     let menu = NSMenu()
+    private var quotaMenuPanel: QuotaMenuPanel?
     var timer: DispatchSourceTimer?
     var initialBurstWork: DispatchWorkItem?
     var decision: ScheduleDecision?
@@ -1666,6 +1667,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let culprits = verifiedRunaways()
         addAlerts(to: menu, culprits: culprits)
         addConfigurationIssues(to: menu, screens: screens)
+        addQuotaPanel(to: menu)
         menu.addItem(.separator())
         let peek = addTo(menu, peekController.isVisible ? "Close Peek" : "Peek", #selector(togglePeekHUD))
         if case .registered(let shortcut) = hotkeyMonitor.status {
@@ -1696,6 +1698,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addTo(menu, state.isHidden ? "Show Underlay" : "Hide Underlay", #selector(toggleHidden), key: "h")
         }
         addTo(menu, "Quit Underlay", #selector(quit), key: "q")
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        quotaMenuPanel?.teardown()
+        quotaMenuPanel = nil
+    }
+
+    private func addQuotaPanel(to menu: NSMenu) {
+        // Sampling stops while the dashboard is covered, so the menu reads the feed itself.
+        let raw = DarwinAIQuotaProbe(directoryURL: feedsDirectoryURL).readRawAIQuotas()
+        let quotas = AIQuotaProbeLogic.buildSnapshot(raw: raw, monotonicNs: 0, wallUnixSeconds: Date().timeIntervalSince1970)
+        guard quotas.status.freshness == .live || quotas.status.freshness == .stale,
+              let screen = statusItem?.button?.window?.screen ?? NSScreen.main,
+              let panel = QuotaMenuPanel(
+                  quotas: quotas, theme: resolvedTheme(for: DisplayIdentity(screen: screen)),
+                  display: config.aiQuotasDisplay, screen: screen
+              ) else { return }
+        quotaMenuPanel = panel
+        menu.addItem(.separator())
+        let item = NSMenuItem()
+        item.view = panel.view
+        menu.addItem(item)
     }
 
     private func verifiedRunaways() -> [ProcessRow] {
