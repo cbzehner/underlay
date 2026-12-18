@@ -78,6 +78,45 @@ struct UnderlayAppTests {
         }
     }
 
+    @Test func menuShowsTheQuotaPanelOnlyWhenTheFeedHasData() throws {
+        guard ProcessInfo.processInfo.environment["UNDERLAY_FEEDS_DIR"] == nil, NSScreen.main != nil else { return }
+        try withApp { app in
+            app.menuWillOpen(app.menu)
+            #expect(app.menu.items.allSatisfy { $0.view == nil })
+
+            let feeds = app.configURL.deletingLastPathComponent().appendingPathComponent("feeds")
+            try FileManager.default.createDirectory(at: feeds, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let feed = """
+            {"schemaVersion": 1, "generatedAt": \(Date().timeIntervalSince1970), "providers": [
+              {"name": "Claude work", "window": "5h", "usedFraction": 0.28},
+              {"name": "Codex team", "window": "7d", "usedFraction": 0.41}
+            ]}
+            """
+            let file = feeds.appendingPathComponent("ai-quotas.json")
+            try Data(feed.utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+
+            app.menuWillOpen(app.menu)
+            #expect(app.menu.items.filter { $0.view != nil }.count == 1)
+        }
+    }
+
+    @Test func quotaPanelRendersInEveryThemeAndGrowsWithItsRows() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { return }
+        let themes = ThemeStore(themesDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        func height(providers: Int, theme: PackTheme) throws -> CGFloat {
+            let rows = (0..<providers).map { AIQuotaProviderRow(id: "p\($0)", name: "Provider \($0)", window: "7d", usedFraction: 0.4, paceLevel: .onPace) }
+            let quotas = AIQuotaSnapshot(providers: rows, burnState: .nominal, status: DomainStatus(freshness: .live))
+            let panel = try #require(QuotaMenuPanel(quotas: quotas, theme: theme, display: .used, screen: screen))
+            defer { panel.teardown() }
+            return panel.view.frame.height
+        }
+        for theme in themes.allThemes() {
+            #expect(try height(providers: 6, theme: theme) > height(providers: 1, theme: theme))
+        }
+    }
+
     @Test func menuDoesNotOfferToHideAnAlreadyDisabledDashboard() throws {
         try withApp { app in
             guard !NSScreen.screens.isEmpty else { return }

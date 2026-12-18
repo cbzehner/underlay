@@ -13,6 +13,7 @@ public struct MenuBarFormatSpec: Equatable, Hashable, Codable, Sendable {
         ("CPU & Memory", "CPU {cpu.total:pct0} MEM {memory.usedFraction:pct0}"),
         ("CPU, Memory & Power", "{cpu.total:pct0} · {memory.usedFraction:pct0} · {power.systemWatts:watts}"),
         ("Agents & CPU", "AG {proc.agentCount:count} · CPU {cpu.total:pct0}"),
+        ("AI Quota Peak", "AI {ai.maxUsedFraction:pct0}"),
     ]
 
     public let rawTemplate: String
